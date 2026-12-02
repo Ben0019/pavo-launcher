@@ -112,7 +112,7 @@ public final class PerfTuneService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         // Satisfy startForegroundService() before any early stop below.
-        if (!ServiceNotifications.hosted()) {
+        if (ServiceNotifications.needsForeground(intent)) {
             startForeground(NOTIFICATION_ID, notification(false, false));
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
         }

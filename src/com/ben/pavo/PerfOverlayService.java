@@ -1066,7 +1066,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!ServiceNotifications.hosted()) {
+        if (ServiceNotifications.needsForeground(intent)) {
             startForeground(NOTIFICATION_ID, buildNotification());
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
         }

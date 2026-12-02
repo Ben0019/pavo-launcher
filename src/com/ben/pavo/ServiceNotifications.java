@@ -51,16 +51,36 @@ final class ServiceNotifications {
 
     private ServiceNotifications() {}
 
+    /** Set on intents sent with startForegroundService(): the service must call startForeground(). */
+    private static final String EXTRA_FOREGROUND = "com.ben.pavo.EXTRA_FOREGROUND_START";
+
     /** Start without a foreground-service contract when a11y keeps us alive. */
     static void start(Context context, android.content.Intent intent) {
         if (context == null || intent == null) return;
         if (PavoA11yService.isConnected()) {
             context.startService(intent);
         } else if (android.os.Build.VERSION.SDK_INT >= 26) {
+            intent.putExtra(EXTRA_FOREGROUND, true);
             context.startForegroundService(intent);
         } else {
             context.startService(intent);
         }
+    }
+
+    /**
+     * Whether onStartCommand() has to call startForeground().
+     *
+     * <p>The caller chose startForegroundService() or startService() when the
+     * accessibility service was (or was not) connected. By the time the service
+     * runs that can have changed, so asking hosted() again is a race: if the
+     * binding came up in between, startForeground() was skipped for a service
+     * started with startForegroundService() and Android killed the app with
+     * ForegroundServiceDidNotStartInTimeException. The intent remembers the
+     * choice; a missing intent (sticky restart) falls back to hosted().</p>
+     */
+    static boolean needsForeground(android.content.Intent intent) {
+        if (intent != null && intent.getBooleanExtra(EXTRA_FOREGROUND, false)) return true;
+        return !hosted();
     }
 
     /**

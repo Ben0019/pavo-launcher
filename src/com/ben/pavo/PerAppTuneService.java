@@ -105,7 +105,7 @@ public final class PerAppTuneService extends Service {
             return START_NOT_STICKY;
         }
         if (!prefs.tunerServicesEnabled()) {
-            if (!ServiceNotifications.hosted()) {
+            if (ServiceNotifications.needsForeground(intent)) {
                 startForeground(NOTIFICATION_ID, notification("Tuner services are off"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
@@ -113,14 +113,14 @@ public final class PerAppTuneService extends Service {
             return START_NOT_STICKY;
         }
         if (!store.hasOverrides()) {
-            if (!ServiceNotifications.hosted()) {
+            if (ServiceNotifications.needsForeground(intent)) {
                 startForeground(NOTIFICATION_ID, notification("Global tuner settings"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (!ServiceNotifications.hosted()) {
+        if (ServiceNotifications.needsForeground(intent)) {
             startForeground(NOTIFICATION_ID, notification("Watching foreground apps"));
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
         }
