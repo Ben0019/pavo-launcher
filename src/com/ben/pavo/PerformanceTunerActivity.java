@@ -672,15 +672,10 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
-                // Opens the Auto TDP window: on/off, target frame rate and mode.
-                new AutoTdpDialog(PerformanceTunerActivity.this, prefs, accent,
-                        PavoGlassActivity.largestGlassPanel(rootView),
-                        new Runnable() {
-                            @Override
-                            public void run() {
-                                updateAutoChip();
-                            }
-                        }).show();
+                boolean next = !prefs.autoTdpShadow();
+                prefs.setAutoTdpShadow(next);
+                if (next) AutoTdpShadow.start(PerformanceTunerActivity.this);
+                updateAutoChip();
             }
         });
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(

@@ -135,9 +135,8 @@ Status: phase 1 is done (`AutoTdpController`, `AutoTdpParams`, rule tests and a
 closed-loop simulator in `tools/test`, run with `tools/test/run.sh`). Phase 2
 (shadow mode) is in: `AutoTdpShadow` runs the controller against the real FPS,
 temperatures and utilisation while a game is in front and logs what it would do
-(`adb logcat -s PavoAutoTdp`), applying nothing. The `AUTO` chip in the Performance Tuner header opens the Auto TDP window
-(`AutoTdpDialog`): on/off (off by default), target frame rate (30/40/60/120) and
-mode (Efficient/Balanced/Smooth), saved globally. It reads the overlay's
+(`adb logcat -s PavoAutoTdp`), applying nothing. It is switched on with the
+`AUTO` chip in the Performance Tuner header (off by default), reads the overlay's
 sample through `PerfStatsHub` (the FPS script keeps static state, so there must be
 one sampler) and falls back to its own sampler when the overlay is not running.
 Note that the device keeps its real caps, so FPS does not react to the virtual
