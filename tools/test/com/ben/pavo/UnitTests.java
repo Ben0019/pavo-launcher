@@ -2,8 +2,8 @@ package com.ben.pavo;
 
 /** Plain-Java checks for the fan logic. Run with tools/test/run.sh. */
 public final class UnitTests {
-    private static int failures;
-    private static int checks;
+    static int failures;
+    static int checks;
 
     public static void main(String[] args) {
         fanTempGuard();
@@ -12,11 +12,13 @@ public final class UnitTests {
         controllerSpikeIsIgnored();
         controllerRiseAndFallAreRateLimited();
         controllerSeedKeepsCurrentDutyOnFirstTick();
+        AutoTdpTests.run();
+        AutoTdpSimTests.run();
         System.out.println(checks + " checks, " + failures + " failed");
         if (failures > 0) System.exit(1);
     }
 
-    private static void check(boolean ok, String what) {
+    static void check(boolean ok, String what) {
         checks++;
         if (!ok) {
             failures++;

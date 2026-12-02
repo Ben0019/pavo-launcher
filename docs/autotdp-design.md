@@ -131,6 +131,11 @@ writers to catch regressions in decisions (not an FPS predictor).
 
 ## 7. Phases
 
+Status: phase 1 is done (`AutoTdpController`, `AutoTdpParams`, rule tests and a
+closed-loop simulator in `tools/test`, run with `tools/test/run.sh`). Nothing
+reads the device or writes caps yet; phases 0 (shared sampler) and 2 onwards are
+still to do.
+
 0. Prerequisites: shared sampler, GPU cap drift check in `PerfTuneService`, unit
    test runner, `AutoTdpParams`.
 1. `AutoTdpController` plus unit tests and the simulator. No device writes.
