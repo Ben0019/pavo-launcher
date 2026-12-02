@@ -219,6 +219,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                     @Override
                     public void run() {
                         final PerfStats stats = sampler.sample(PerfOverlayService.this, wantFps);
+                        PerfStatsHub.publish(stats, wantFps);
                         main.post(new Runnable() {
                             @Override
                             public void run() {

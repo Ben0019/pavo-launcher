@@ -131,6 +131,7 @@ public final class PerfTuneService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        AutoTdpShadow.start(this);
         // A previous process may have died mid-pulse; never inherit a stuck boost.
         boostActive = false;
         PerfTuner.setSchedBoost(false);
@@ -147,6 +148,7 @@ public final class PerfTuneService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        AutoTdpShadow.stop();
         handler.removeCallbacksAndMessages(null);
         // Never leave WALT boosted if the hold is killed mid-pulse.
         PerfTuner.setSchedBoost(false);

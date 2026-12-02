@@ -132,9 +132,16 @@ writers to catch regressions in decisions (not an FPS predictor).
 ## 7. Phases
 
 Status: phase 1 is done (`AutoTdpController`, `AutoTdpParams`, rule tests and a
-closed-loop simulator in `tools/test`, run with `tools/test/run.sh`). Nothing
-reads the device or writes caps yet; phases 0 (shared sampler) and 2 onwards are
-still to do.
+closed-loop simulator in `tools/test`, run with `tools/test/run.sh`). Phase 2
+(shadow mode) is in: `AutoTdpShadow` runs the controller against the real FPS,
+temperatures and utilisation while a game is in front and logs what it would do
+(`adb logcat -s PavoAutoTdp`), applying nothing. It is switched on with the
+`AUTO` chip in the Performance Tuner header (off by default), reads the overlay's
+sample through `PerfStatsHub` (the FPS script keeps static state, so there must be
+one sampler) and falls back to its own sampler when the overlay is not running.
+Note that the device keeps its real caps, so FPS does not react to the virtual
+trims: the log shows FPS validity and stability, headroom and which rules would
+fire, not how the game responds to lower caps. Live mode (phase 3) is still to do.
 
 0. Prerequisites: shared sampler, GPU cap drift check in `PerfTuneService`, unit
    test runner, `AutoTdpParams`.
