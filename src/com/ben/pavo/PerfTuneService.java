@@ -353,7 +353,8 @@ public final class PerfTuneService extends Service {
         boolean drifted = PerfTuner.capsDrifted(state.efficiency,
                 cfg.p0Max, cfg.p0Min, cfg.p0Gov)
                 || PerfTuner.capsDrifted(state.performance,
-                cfg.p6Max, cfg.p6Min, cfg.p6Gov);
+                cfg.p6Max, cfg.p6Min, cfg.p6Gov)
+                || PerfTuner.gpuCapsDrifted(state.gpu, cfg.gpuMax, cfg.gpuMin);
         if (!key.equals(staticKey) || drifted
                 || (!hot && now - lastStaticApplyAt >= 30000L)) {
             PerfTuner.Root.ensure();

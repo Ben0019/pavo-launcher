@@ -761,6 +761,26 @@ final class PerfTuner {
         return false;
     }
 
+    /**
+     * GPU counterpart of {@link #capsDrifted}: true when the vendor lifted the
+     * GPU max cap above the target, or raised its minimum above it. A cap that
+     * is lower than the target is the firmware thermal service and is left alone.
+     */
+    static boolean gpuCapsDrifted(Gpu g, int max, int min) {
+        if (g == null || g.freqs.length == 0) return false;
+        DeviceProfile p = profile();
+        String base = p.gpuPath == null ? "" : p.gpuPath;
+        if (base.isEmpty()) return false;
+        int lo = Math.max(g.freqs[0], min);
+        int wantMax = snap(g.freqs, Math.max(lo, max));
+        int wantMin = snap(g.freqs, lo);
+        String dir = p.kgsl ? base + "/devfreq" : base;
+        int liveMax = readIntQuiet(dir + "/max_freq");
+        if (liveMax > 0 && liveMax > wantMax) return true;
+        int liveMin = readIntQuiet(dir + "/min_freq");
+        return liveMin > wantMin;
+    }
+
     private static int[] readInts(String path) {
         String text = readText(path);
         if (text == null) return new int[0];
