@@ -35,6 +35,7 @@ public final class PerAppFanService extends Service {
     private String lastKey = "";
     private int lastCurveDuty = -1;
     private final FanCurveController curveController = new FanCurveController();
+    private final FanTempGuard tempGuard = new FanTempGuard();
     private String lastNotificationText = "";
     private FanProfileStore store;
     private Prefs prefs;
@@ -113,8 +114,8 @@ public final class PerAppFanService extends Service {
                 startForeground(NOTIFICATION_ID, notification("Global fan profile"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
-            applyGlobalOnce();
-            stopSelf();
+            // Root writes block on a binder call: never on the main thread.
+            stopAndRestoreGlobal();
             return START_NOT_STICKY;
         }
         if (!ServiceNotifications.hosted()) {
@@ -212,18 +213,24 @@ public final class PerAppFanService extends Service {
                 lastCurveDuty = -1;
                 curveController.reset();
             }
-            float[] temps = PerfTuner.temperatures();
+            // Raw junction sensors, like the other fan loops, so a per-app
+            // profile follows the same temperature the global curve does.
+            float[] temps = PerfTuner.readTemperaturesRaw();
             float temp = FanCurve.sourceTemp(temps[0], temps[1], prefs.fanTempSource());
-            if (temp <= 0f) temp = 40f;
+            temp = tempGuard.resolve(temp);
             curveController.setResponse(prefs.fanResponse());
             int duty = curveController.next(activeCurve, temp,
                     SystemClock.uptimeMillis(), false,
                     profile.mode == FanProfile.MODE_HOLD);
+            // Same write path as the global loops: the vendor provider holds a
+            // steady duty without the audible mode-switch ramp.
             if (duty >= 0) {
-                PerfTuner.setFanManual(duty);
+                if (!VendorFan.setPercent(duty)) PerfTuner.setFanManual(duty);
                 lastCurveDuty = duty;
             } else if (PerfTuner.fanManualDrifted(this, curveController.applied())) {
-                PerfTuner.setFanManual(curveController.applied());
+                if (!VendorFan.setPercent(curveController.applied())) {
+                    PerfTuner.setFanManual(curveController.applied());
+                }
             }
             lastApplyOk = true;
             return true;

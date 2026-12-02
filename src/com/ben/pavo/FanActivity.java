@@ -113,6 +113,7 @@ public final class FanActivity extends PavoGlassActivity {
     private int manualPct;
     private String curve;
     private final FanCurveController curveController = new FanCurveController();
+    private final FanTempGuard tempGuard = new FanTempGuard();
     private final TextView[] responseChips = new TextView[4];
     private boolean polling;
     private boolean suppress;
@@ -153,7 +154,7 @@ public final class FanActivity extends PavoGlassActivity {
                     float[] temps = PerfTuner.readTemperaturesRaw();
                     float temp = FanCurve.sourceTemp(temps[0], temps[1],
                             new Prefs(FanActivity.this).fanTempSource());
-                    if (temp <= 0f) temp = 40f;
+                    temp = tempGuard.resolve(temp);
                     curveController.setResponse(new Prefs(FanActivity.this).fanResponse());
                     int duty = curveController.next(currentCurve, temp,
                             SystemClock.uptimeMillis());

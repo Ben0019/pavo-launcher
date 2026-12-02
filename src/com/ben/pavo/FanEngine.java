@@ -24,6 +24,7 @@ final class FanEngine {
     private static int lastDuty = -1;
     private static String lastCurve = "";
     private static final FanCurveController controller = new FanCurveController();
+    private static final FanTempGuard tempGuard = new FanTempGuard();
     private static boolean manualHeld;
     private static boolean modeNormalized;
     private static long startedAt;
@@ -50,6 +51,7 @@ final class FanEngine {
             }
             running = true;
             controlTemp = 0f;
+            tempGuard.reset();
             startedAt = SystemClock.uptimeMillis();
             lastDuty = -1;
             manualHeld = false;
@@ -123,7 +125,7 @@ final class FanEngine {
             float source = FanCurve.sourceTemp(temps[0], temps[1], prefs.fanTempSource());
             float temp = Math.max(source, 0f);
             boolean warmup = SystemClock.uptimeMillis() - startedAt < 3000L;
-            if (temp <= 0f) temp = 40f;
+            temp = tempGuard.resolve(temp);
             String curve = high ? FanCurve.flat(100)
                     : smart ? FanCurve.SMART
                     : hold ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())

@@ -128,7 +128,7 @@ final class FanCurveController {
     synchronized int next(String curve, float rawMaxTemp, long nowMs,
                           boolean responsive, boolean fastRelease) {
         float raw = rawMaxTemp > 0f ? rawMaxTemp : 40f;
-        window[samples % 3] = raw;
+        window[samples % window.length] = raw;
         samples++;
         // A single hot sample from one core is a burst, not heat in the heatsink.
         // Use a five-sample median in every mode so Smart cannot chase a spike.

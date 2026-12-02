@@ -21,8 +21,10 @@ import java.util.concurrent.Executors;
 
 /**
  * Keeps the user's CPU/GPU clock caps applied while the vendor performance
- * service tries to restore its own values. A thermal guard backs off above
- * 72 C so this never overrides cooling.
+ * service tries to restore its own values. The thermal limit (Prefs
+ * perfHoldLimitC, 95 C by default) only stops the periodic re-apply; the caps
+ * themselves stay in place, because lifting them when hot would raise the
+ * clocks and make the heat worse.
  */
 public final class PerfTuneService extends Service {
 
@@ -71,6 +73,7 @@ public final class PerfTuneService extends Service {
     private final long[] prevCoreIdle = new long[8];
     private boolean coreBaseline;
     private long lastKickAt;
+    private long lastKickCheckAt;
     private boolean boostActive;
     private long boostAt;
 
@@ -201,7 +204,7 @@ public final class PerfTuneService extends Service {
                                 // undone before it can be seen in the clocks.
                                 // The poll only reads nodes; no shell is spawned
                                 // unless the caps actually moved.
-                                delay = (hot || lastTempC >= 60f) ? 20L : 500L;
+                                delay = (hot || lastTempC >= 60f) ? 100L : 500L;
                             }
                             schedule(delay);
                         }
@@ -433,6 +436,10 @@ public final class PerfTuneService extends Service {
         if (boostActive) return;
         long now = SystemClock.uptimeMillis();
         if (now - lastKickAt < KICK_COOLDOWN_MS) return;
+        // The hold loop can tick every 60 ms; one /proc/stat read every half
+        // second is plenty to see a saturated cluster.
+        if (now - lastKickCheckAt < 500L) return;
+        lastKickCheckAt = now;
         String stat = readText("/proc/stat");
         if (stat == null) return;
 

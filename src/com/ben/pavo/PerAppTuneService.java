@@ -82,7 +82,9 @@ public final class PerAppTuneService extends Service {
         Intent intent = new Intent(context, PerAppTuneService.class);
         intent.setAction(ACTION_REFRESH);
         try {
-            context.startService(intent);
+            // startService() is refused from the background on Android 12+, so
+            // use the same path as start() and let the service post its row.
+            ServiceNotifications.start(context, intent);
         } catch (Throwable ignored) {
         }
     }

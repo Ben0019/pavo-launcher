@@ -33,6 +33,7 @@ public final class FanCurveService extends Service {
     private int lastDuty = -1;
     private String lastCurve = "";
     private final FanCurveController controller = new FanCurveController();
+    private final FanTempGuard tempGuard = new FanTempGuard();
     private boolean manualHeld;
     private boolean modeNormalized;
     private long startedAt;
@@ -86,8 +87,11 @@ public final class FanCurveService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_DISABLE.equals(action)) {
-            prefs.setFanAppMode(PerfTuner.FAN_SMART);
-            PerfTuner.setFanMode(this, PerfTuner.FAN_SMART);
+            // A real off switch: Smart is itself a managed mode that this
+            // service drives, so selecting it would just restart the loop on the
+            // next launch. Turn Pavo fan control off and hand the fan back.
+            prefs.setFanControlEnabled(false);
+            FanControl.release(this);
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -115,7 +119,9 @@ public final class FanCurveService extends Service {
             handler.removeCallbacks(tick);
             handler.post(tick);
         }
-        return START_NOT_STICKY;
+        // Sticky: if the system reclaims the process the loop must come back,
+        // otherwise the blower stays at whatever duty was written last.
+        return START_STICKY;
     }
 
     private final Runnable tick = new Runnable() {
@@ -144,7 +150,7 @@ public final class FanCurveService extends Service {
             float hal = FanCurve.sourceTemp(temps[0], temps[1], prefs.fanTempSource());
             float temp = Math.max(hal, 0f);
             boolean warmup = SystemClock.uptimeMillis() - startedAt < 3000L;
-            if (temp <= 0f) temp = 40f;
+            temp = tempGuard.resolve(temp);
             // Smart used to be the firmware's own curve, which reacts slowly.
             // Driving the built-in smart curve here makes it as responsive as
             // the user's curve mode.
@@ -211,7 +217,7 @@ public final class FanCurveService extends Service {
                 .setOnlyAlertOnce(true)
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(this, R.drawable.ic_perf),
-                        "USE SMART", disable).build())
+                        Loc.s(this, "FAN OFF"), disable).build())
                 .build();
     }
 
@@ -219,6 +225,23 @@ public final class FanCurveService extends Service {
     public void onDestroy() {
         active = false;
         running = false;
+        // Hand the blower back to the firmware curve on the way out, unless the
+        // accessibility engine took over the loop or the user picked a mode
+        // (OFF/LOW/MANUAL) that is applied separately.
+        final Context app = getApplicationContext();
+        Prefs prefs = new Prefs(app);
+        int selected = prefs.fanAppMode();
+        boolean managed = selected == FanActivity.MODE_CURVE || FanCurve.isPresetMode(selected)
+                || selected == FanActivity.MODE_HOLD
+                || selected == PerfTuner.FAN_SMART || selected == PerfTuner.FAN_HIGH;
+        if (managed && prefs.fanControlEnabled() && !FanEngine.isRunning()) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    PerfTuner.setFanMode(app, PerfTuner.FAN_SMART);
+                }
+            }, "PavoFanRelease").start();
+        }
         if (handler != null) handler.removeCallbacksAndMessages(null);
         if (thread != null) thread.quitSafely();
         super.onDestroy();
