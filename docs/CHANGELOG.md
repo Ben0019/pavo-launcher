@@ -2,6 +2,23 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.50 — 02 Dec 2026
+
+### Control switches
+
+- Fan Control and Performance Tuner each have an ON/OFF switch. Turning one off stops its services and hands that hardware back to the firmware or another app.
+- Releasing fan control now really hands the fan back; a watchdog restores it if the control loop dies.
+
+### Fixes
+
+- Services remember how they were started, so the foreground notification can never be skipped.
+- Performance Tuner re-applies its hold when the vendor lifts the GPU cap.
+- Fan and tuner fixes from the service audit (stale writes, restore handling, per-app profiles).
+
+### Tests
+
+- Plain-Java unit tests for the fan logic, runnable from `tools/test/run.sh` (19 checks).
+
 ## 1.0.49 — 24 Nov 2026
 
 ### Liquid glass
