@@ -793,6 +793,14 @@ final class Prefs {
 
     int autoTdpTargetFps() { return clamp(sp.getInt("auto_tdp_target_fps", 60), 20, 240); }
 
+    void setAutoTdpTargetFps(int value) {
+        sp.edit().putInt("auto_tdp_target_fps", clamp(value, 20, 240)).apply();
+    }
+
+    void setAutoTdpBias(int value) {
+        sp.edit().putInt("auto_tdp_bias", clamp(value, 0, 2)).apply();
+    }
+
     int autoTdpBias() { return clamp(sp.getInt("auto_tdp_bias", 1), 0, 2); }
 
     boolean perfHoldEnabled() { return sp.getBoolean("perf_hold_enabled", true); }

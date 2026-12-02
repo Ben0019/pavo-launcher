@@ -2080,7 +2080,9 @@
     "FAN ON": "VĚTRÁK ZAPNUTO",
     "FAN OFF": "VĚTRÁK VYPNUTO",
     "TUNER ON": "TUNER ZAPNUTO",
-    "TUNER OFF": "TUNER VYPNUTO"
+    "TUNER OFF": "TUNER VYPNUTO",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: zapisuje do protokolu, co by Auto TDP udělalo. Zatím se nic neprovádí."
   },
   "da": {
     "Quick Controls": "Hurtigbetjening",
@@ -4163,7 +4165,9 @@
     "FAN ON": "VENTILATOR PÅ",
     "FAN OFF": "VENTILATOR SLUKKET",
     "TUNER ON": "TUNER PÅ",
-    "TUNER OFF": "TUNER SLUKKET"
+    "TUNER OFF": "TUNER SLUKKET",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: logger, hvad Auto TDP ville gøre. Intet anvendes endnu."
   },
   "de": {
     "Quick Controls": "Schnellsteuerung",
@@ -6246,7 +6250,9 @@
     "FAN ON": "LÜFTER AN",
     "FAN OFF": "LÜFTER AUS",
     "TUNER ON": "TUNER AN",
-    "TUNER OFF": "TUNER AUS"
+    "TUNER OFF": "TUNER AUS",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: protokolliert, was Auto TDP tun würde. Es wird noch nichts angewendet."
   },
   "el": {
     "Quick Controls": "Γρήγοροι έλεγχοι",
@@ -8329,7 +8335,9 @@
     "FAN ON": "ΑΝΕΜΙΣΤΗΡΑΣ ΕΝΕΡΓΟ",
     "FAN OFF": "ΑΝΕΜΙΣΤΗΡΑΣ ΑΝΕΝΕΡΓΟ",
     "TUNER ON": "ΡΥΘΜΙΣΗ ΕΝΕΡΓΟ",
-    "TUNER OFF": "ΡΥΘΜΙΣΗ ΑΝΕΝΕΡΓΟ"
+    "TUNER OFF": "ΡΥΘΜΙΣΗ ΑΝΕΝΕΡΓΟ",
+    "AUTO TDP": "ΑΥΤΟΜΑΤΟ TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: καταγράφει τι θα έκανε το Auto TDP. Δεν εφαρμόζεται τίποτα ακόμα."
   },
   "es": {
     "Quick Controls": "Controles rápidos",
@@ -10412,7 +10420,9 @@
     "FAN ON": "VENTILADOR ENCENDIDO",
     "FAN OFF": "VENTILADOR APAGADO",
     "TUNER ON": "AJUSTE ENCENDIDO",
-    "TUNER OFF": "AJUSTE APAGADO"
+    "TUNER OFF": "AJUSTE APAGADO",
+    "AUTO TDP": "AUTOMÁTICO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: registra lo que haría Auto TDP. Todavía no se aplica nada."
   },
   "fi": {
     "Quick Controls": "Pika-asetukset",
@@ -12495,7 +12505,9 @@
     "FAN ON": "TUULETIN PÄÄLLÄ",
     "FAN OFF": "TUULETIN POIS",
     "TUNER ON": "VIRITIN PÄÄLLÄ",
-    "TUNER OFF": "VIRITIN POIS"
+    "TUNER OFF": "VIRITIN POIS",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: kirjaa, mitä Auto TDP tekisi. Mitään ei vielä oteta käyttöön."
   },
   "fr": {
     "Quick Controls": "Contrôles rapides",
@@ -14578,7 +14590,9 @@
     "FAN ON": "VENTILATEUR ACTIVÉ",
     "FAN OFF": "VENTILATEUR DÉSACTIVÉ",
     "TUNER ON": "TUNER ACTIVÉ",
-    "TUNER OFF": "TUNER DÉSACTIVÉ"
+    "TUNER OFF": "TUNER DÉSACTIVÉ",
+    "AUTO TDP": "AUTOMATIQUE TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Bêta : enregistre ce que ferait Auto TDP. Rien n'est encore appliqué."
   },
   "he": {
     "Quick Controls": "בקרות מהירות",
@@ -16661,7 +16675,9 @@
     "FAN ON": "מְנִיפָה פעיל",
     "FAN OFF": "מְנִיפָה כבוי",
     "TUNER ON": "כוונון פעיל",
-    "TUNER OFF": "כוונון כבוי"
+    "TUNER OFF": "כוונון כבוי",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "בטא: רושם את מה ש-Auto TDP היה עושה. עדיין לא מופעל דבר."
   },
   "hu": {
     "Quick Controls": "Gyorsvezérlők",
@@ -18744,7 +18760,9 @@
     "FAN ON": "VENTILÁTOR BE",
     "FAN OFF": "VENTILÁTOR KI",
     "TUNER ON": "TUNER BE",
-    "TUNER OFF": "TUNER KI"
+    "TUNER OFF": "TUNER KI",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Béta: naplózza, mit tenne az Auto TDP. Egyelőre semmit nem alkalmaz."
   },
   "id": {
     "Quick Controls": "Kontrol Cepat",
@@ -20827,7 +20845,9 @@
     "FAN ON": "KIPAS AKTIF",
     "FAN OFF": "KIPAS MATI",
     "TUNER ON": "TUNER AKTIF",
-    "TUNER OFF": "TUNER MATI"
+    "TUNER OFF": "TUNER MATI",
+    "AUTO TDP": "OTOMATIS TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: mencatat apa yang akan dilakukan Auto TDP. Belum ada yang diterapkan."
   },
   "it": {
     "Quick Controls": "Controlli rapidi",
@@ -22910,7 +22930,9 @@
     "FAN ON": "VENTOLA ACCESO",
     "FAN OFF": "VENTOLA SPENTO",
     "TUNER ON": "TUNER ACCESO",
-    "TUNER OFF": "TUNER SPENTO"
+    "TUNER OFF": "TUNER SPENTO",
+    "AUTO TDP": "AUTOMATICO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: registra cosa farebbe Auto TDP. Per ora non viene applicato nulla."
   },
   "ja": {
     "Quick Controls": "クイックコントロール",
@@ -24993,7 +25015,9 @@
     "FAN ON": "ファン オン",
     "FAN OFF": "ファン オフ",
     "TUNER ON": "チューナー オン",
-    "TUNER OFF": "チューナー オフ"
+    "TUNER OFF": "チューナー オフ",
+    "AUTO TDP": "オート TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "ベータ版：Auto TDP が行う内容を記録します。まだ何も適用されません。"
   },
   "ko": {
     "Quick Controls": "빠른 컨트롤",
@@ -27076,7 +27100,9 @@
     "FAN ON": "팬 켬",
     "FAN OFF": "팬 끔",
     "TUNER ON": "튜너 켬",
-    "TUNER OFF": "튜너 끔"
+    "TUNER OFF": "튜너 끔",
+    "AUTO TDP": "자동 TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "베타: Auto TDP가 수행할 작업을 기록합니다. 아직 아무것도 적용되지 않습니다."
   },
   "nb": {
     "Quick Controls": "Hurtigkontroller",
@@ -29159,7 +29185,9 @@
     "FAN ON": "VIFTE PÅ",
     "FAN OFF": "VIFTE AV",
     "TUNER ON": "TUNER PÅ",
-    "TUNER OFF": "TUNER AV"
+    "TUNER OFF": "TUNER AV",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: logger hva Auto TDP ville gjort. Ingenting brukes ennå."
   },
   "nl": {
     "Quick Controls": "Snelle bediening",
@@ -31242,7 +31270,9 @@
     "FAN ON": "VENTILATOR AAN",
     "FAN OFF": "VENTILATOR UIT",
     "TUNER ON": "TUNER AAN",
-    "TUNER OFF": "TUNER UIT"
+    "TUNER OFF": "TUNER UIT",
+    "AUTO TDP": "AUTOMATISCH TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Bèta: legt vast wat Auto TDP zou doen. Er wordt nog niets toegepast."
   },
   "pl": {
     "Quick Controls": "Szybkie sterowanie",
@@ -33325,7 +33355,9 @@
     "FAN ON": "WENTYLATOR WŁ.",
     "FAN OFF": "WENTYLATOR WYŁĄCZONY",
     "TUNER ON": "TUNER WŁ.",
-    "TUNER OFF": "TUNER WYŁĄCZONY"
+    "TUNER OFF": "TUNER WYŁĄCZONY",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: zapisuje w dzienniku, co zrobiłoby Auto TDP. Na razie nic nie jest stosowane."
   },
   "pt": {
     "Quick Controls": "Controles rápidos",
@@ -35408,7 +35440,9 @@
     "FAN ON": "VENTILADOR LIGADO",
     "FAN OFF": "VENTILADOR DESLIGADO",
     "TUNER ON": "TUNER LIGADO",
-    "TUNER OFF": "TUNER DESLIGADO"
+    "TUNER OFF": "TUNER DESLIGADO",
+    "AUTO TDP": "AUTOMÁTICO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: regista o que o Auto TDP faria. Ainda nada é aplicado."
   },
   "ro": {
     "Quick Controls": "Comenzi rapide",
@@ -37491,7 +37525,9 @@
     "FAN ON": "VENTILATOR PORNIT",
     "FAN OFF": "VENTILATOR OPRIT",
     "TUNER ON": "TUNER PORNIT",
-    "TUNER OFF": "TUNER OPRIT"
+    "TUNER OFF": "TUNER OPRIT",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: înregistrează ce ar face Auto TDP. Încă nu se aplică nimic."
   },
   "ru": {
     "Quick Controls": "Быстрое управление",
@@ -39574,7 +39610,9 @@
     "FAN ON": "ВЕНТИЛЯТОР ВКЛ.",
     "FAN OFF": "ВЕНТИЛЯТОР ВЫКЛ.",
     "TUNER ON": "ТЮНЕР ВКЛ.",
-    "TUNER OFF": "ТЮНЕР ВЫКЛ."
+    "TUNER OFF": "ТЮНЕР ВЫКЛ.",
+    "AUTO TDP": "АВТО TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Бета: записывает, что сделал бы Auto TDP. Пока ничего не применяется."
   },
   "sv": {
     "Quick Controls": "Snabbkontroller",
@@ -41657,7 +41695,9 @@
     "FAN ON": "FLÄKT PÅ",
     "FAN OFF": "FLÄKT AV",
     "TUNER ON": "TUNER PÅ",
-    "TUNER OFF": "TUNER AV"
+    "TUNER OFF": "TUNER AV",
+    "AUTO TDP": "AUTO TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: loggar vad Auto TDP skulle göra. Inget tillämpas ännu."
   },
   "th": {
     "Quick Controls": "การควบคุมด่วน",
@@ -43740,7 +43780,9 @@
     "FAN ON": "พัดลม เปิด",
     "FAN OFF": "พัดลม ปิด",
     "TUNER ON": "จูนเนอร์ เปิด",
-    "TUNER OFF": "จูนเนอร์ ปิด"
+    "TUNER OFF": "จูนเนอร์ ปิด",
+    "AUTO TDP": "อัตโนมัติ TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "เบต้า: บันทึกสิ่งที่ Auto TDP จะทำ ยังไม่มีการนำไปใช้จริง"
   },
   "tr": {
     "Quick Controls": "Hızlı Kontroller",
@@ -45823,7 +45865,9 @@
     "FAN ON": "FAN AÇIK",
     "FAN OFF": "FAN KAPALI",
     "TUNER ON": "AYARLAYICI AÇIK",
-    "TUNER OFF": "AYARLAYICI KAPALI"
+    "TUNER OFF": "AYARLAYICI KAPALI",
+    "AUTO TDP": "OTOMATİK TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Beta: Auto TDP'nin ne yapacağını kaydeder. Henüz hiçbir şey uygulanmaz."
   },
   "uk": {
     "Quick Controls": "Швидке керування",
@@ -47906,7 +47950,9 @@
     "FAN ON": "ВЕНТИЛЯТОР УВІМКНЕНО",
     "FAN OFF": "ВЕНТИЛЯТОР ВИМК",
     "TUNER ON": "ТЮНЕР УВІМКНЕНО",
-    "TUNER OFF": "ТЮНЕР ВИМК"
+    "TUNER OFF": "ТЮНЕР ВИМК",
+    "AUTO TDP": "АВТО TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Бета: записує, що зробив би Auto TDP. Поки що нічого не застосовується."
   },
   "vi": {
     "Quick Controls": "Điều khiển nhanh",
@@ -49989,7 +50035,9 @@
     "FAN ON": "QUẠT BẬT",
     "FAN OFF": "QUẠT TẮT",
     "TUNER ON": "TUNER BẬT",
-    "TUNER OFF": "TUNER TẮT"
+    "TUNER OFF": "TUNER TẮT",
+    "AUTO TDP": "TỰ ĐỘNG TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "Bản beta: ghi lại những gì Auto TDP sẽ làm. Chưa có gì được áp dụng."
   },
   "zh-CN": {
     "Quick Controls": "快捷控制",
@@ -52072,6 +52120,8 @@
     "FAN ON": "风扇 开启",
     "FAN OFF": "风扇 关闭",
     "TUNER ON": "调谐器 开启",
-    "TUNER OFF": "调谐器 关闭"
+    "TUNER OFF": "调谐器 关闭",
+    "AUTO TDP": "自动 TDP",
+    "Beta: logs what Auto TDP would do. Nothing is applied yet.": "测试版：记录 Auto TDP 会执行的操作。目前不会应用任何内容。"
   }
 }
