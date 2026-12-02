@@ -770,6 +770,20 @@ final class Prefs {
         }
     }
 
+    /** Master switch for Pavo's fan control: off leaves the fan to the firmware. */
+    boolean fanControlEnabled() { return sp.getBoolean("fan_control_enabled", true); }
+
+    void setFanControlEnabled(boolean value) {
+        sp.edit().putBoolean("fan_control_enabled", value).apply();
+    }
+
+    /** Master switch for the clock-cap hold and per-app tuner services. */
+    boolean tunerServicesEnabled() { return sp.getBoolean("tuner_services_enabled", true); }
+
+    void setTunerServicesEnabled(boolean value) {
+        sp.edit().putBoolean("tuner_services_enabled", value).apply();
+    }
+
     boolean perfHoldEnabled() { return sp.getBoolean("perf_hold_enabled", true); }
     /** Junction temperature at which the hold lets the firmware take over. */
     int perfHoldLimitC() { return clamp(sp.getInt("perf_hold_limit_c", 95), 60, 100); }

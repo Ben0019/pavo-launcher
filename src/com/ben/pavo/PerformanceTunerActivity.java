@@ -158,6 +158,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     private TextView footerRoot;
     private TextView modeStatus;
     private TextView holdChip;
+    private TextView tunerChip;
     private TextView bigCoreChip;
     private LinearLayout appSelector;
     private ImageView appSelectorIcon;
@@ -641,6 +642,24 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         controls.addView(bigCoreChip, blp);
         addFocusable(bigCoreChip, true);
         headerFocus.add(bigCoreChip);
+
+        tunerChip = text("TUNER ON", 9.5f, GREEN, true);
+        tunerChip.setLetterSpacing(0.06f);
+        tunerChip.setGravity(Gravity.CENTER);
+        tunerChip.setPadding(dp(8), dp(5), dp(8), dp(5));
+        tunerChip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                toggleTunerServices();
+            }
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.rightMargin = dp(6);
+        controls.addView(tunerChip, tlp);
+        addFocusable(tunerChip, true);
+        headerFocus.add(tunerChip);
 
         holdChip = text("HOLD ON", 9.5f, GREEN, true);
         holdChip.setLetterSpacing(0.08f);
@@ -1747,8 +1766,37 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         }
     }
 
+    /**
+     * Master switch for the background tuner services (clock-cap hold and the
+     * per-app watcher). Off stops them without changing any saved setting.
+     */
+    private void toggleTunerServices() {
+        boolean next = !prefs.tunerServicesEnabled();
+        prefs.setTunerServicesEnabled(next);
+        if (next) {
+            maybeResumeHold();
+            if (tuneStore != null && tuneStore.hasOverrides()) PerAppTuneService.start(this);
+        } else {
+            PerfTuneService.disable(this);
+            PerAppTuneService.disable(this);
+        }
+        updateTunerChip();
+        updateHoldChip();
+    }
+
+    private void updateTunerChip() {
+        if (tunerChip == null || prefs == null) return;
+        boolean on = prefs.tunerServicesEnabled();
+        tunerChip.setText(on ? "TUNER ON" : "TUNER OFF");
+        tunerChip.setTextColor(on ? GREEN : AMBER);
+        tunerChip.setBackground(Ui.rounded(on ? 0x2216C784 : 0x22FFC857,
+                dp(11), on ? 0x5569D98B : 0x55FFC857, dp(1)));
+    }
+
     private void updateHoldChip() {
         if (holdChip == null || prefs == null) return;
+        updateTunerChip();
+        holdChip.setAlpha(prefs.tunerServicesEnabled() ? 1f : 0.55f);
         boolean on = prefs.perfHoldEnabled();
         holdChip.setText(on ? "HOLD ON" : "HOLD OFF");
         holdChip.setTextColor(on ? GREEN : AMBER);

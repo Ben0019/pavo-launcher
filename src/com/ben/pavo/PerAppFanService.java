@@ -49,6 +49,7 @@ public final class PerAppFanService extends Service {
 
     static void start(Context context) {
         if (context == null) return;
+        if (!new Prefs(context).fanControlEnabled()) return;
         try {
             Intent intent = new Intent(context, PerAppFanService.class);
             ServiceNotifications.start(context, intent);
@@ -67,8 +68,15 @@ public final class PerAppFanService extends Service {
         }
     }
 
+    /** Stop the watcher without restoring or writing any profile. */
+    static void disable(Context context) {
+        if (context == null) return;
+        context.stopService(new Intent(context, PerAppFanService.class));
+    }
+
     static void refresh(Context context) {
         if (context == null) return;
+        if (!new Prefs(context).fanControlEnabled()) return;
         Intent intent = new Intent(context, PerAppFanService.class);
         intent.setAction(ACTION_REFRESH);
         try {
@@ -90,6 +98,14 @@ public final class PerAppFanService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopAndRestoreGlobal();
+            return START_NOT_STICKY;
+        }
+        if (!prefs.fanControlEnabled()) {
+            if (!ServiceNotifications.hosted()) {
+                startForeground(NOTIFICATION_ID, notification("Fan control is off"));
+                ServiceNotifications.hideLater(this, NOTIFICATION_ID);
+            }
+            stopSelf();
             return START_NOT_STICKY;
         }
         if (!store.hasOverrides()) {
@@ -157,6 +173,7 @@ public final class PerAppFanService extends Service {
 
     /** @return true when the service should stop. */
     private boolean processOnce() {
+        if (!prefs.fanControlEnabled()) return true;
         if (!store.hasOverrides()) {
             applyGlobalOnce();
             return true;

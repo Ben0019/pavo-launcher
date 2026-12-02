@@ -99,6 +99,10 @@ final class FanEngine {
         public void run() {
             if (!running || app == null) return;
             Prefs prefs = new Prefs(app);
+            if (!prefs.fanControlEnabled()) {
+                running = false;
+                return;
+            }
             int appMode = prefs.fanAppMode();
             boolean smart = appMode == PerfTuner.FAN_SMART;
             boolean high = appMode == PerfTuner.FAN_HIGH;

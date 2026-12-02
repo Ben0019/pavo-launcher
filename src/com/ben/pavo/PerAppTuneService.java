@@ -51,6 +51,7 @@ public final class PerAppTuneService extends Service {
 
     static void start(Context context) {
         if (context == null) return;
+        if (!new Prefs(context).tunerServicesEnabled()) return;
         try {
             Intent intent = new Intent(context, PerAppTuneService.class);
             ServiceNotifications.start(context, intent);
@@ -69,8 +70,15 @@ public final class PerAppTuneService extends Service {
         }
     }
 
+    /** Stop the watcher without restoring or writing any configuration. */
+    static void disable(Context context) {
+        if (context == null) return;
+        context.stopService(new Intent(context, PerAppTuneService.class));
+    }
+
     static void refresh(Context context) {
         if (context == null) return;
+        if (!new Prefs(context).tunerServicesEnabled()) return;
         Intent intent = new Intent(context, PerAppTuneService.class);
         intent.setAction(ACTION_REFRESH);
         try {
@@ -92,6 +100,14 @@ public final class PerAppTuneService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopAndRestoreGlobal();
+            return START_NOT_STICKY;
+        }
+        if (!prefs.tunerServicesEnabled()) {
+            if (!ServiceNotifications.hosted()) {
+                startForeground(NOTIFICATION_ID, notification("Tuner services are off"));
+                ServiceNotifications.hideLater(this, NOTIFICATION_ID);
+            }
+            stopSelf();
             return START_NOT_STICKY;
         }
         if (!store.hasOverrides()) {
@@ -157,6 +173,7 @@ public final class PerAppTuneService extends Service {
 
     /** @return true when the service should stop. */
     private boolean processOnce() {
+        if (!prefs.tunerServicesEnabled()) return true;
         if (!store.hasOverrides()) {
             applyGlobalOnce();
             return true;

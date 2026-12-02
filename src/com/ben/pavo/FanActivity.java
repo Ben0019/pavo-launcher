@@ -74,6 +74,7 @@ public final class FanActivity extends PavoGlassActivity {
     private ImageView appSelectorIcon;
     private TextView appSelectorLabel;
     private TextView resetAppChip;
+    private TextView fanEnabledChip;
     private AppPickerStripView appPicker;
     private String selectedAppPkg = "";
     private boolean resumed;
@@ -120,6 +121,7 @@ public final class FanActivity extends PavoGlassActivity {
     private final Runnable manualApply = new Runnable() {
         @Override
         public void run() {
+            if (!prefs.fanControlEnabled()) return;
             final int percent = manualPct;
             worker.execute(new Runnable() {
                 @Override
@@ -142,7 +144,8 @@ public final class FanActivity extends PavoGlassActivity {
     private final Runnable localCurveTick = new Runnable() {
         @Override
         public void run() {
-            if (!localCurve || !resumed || mode != MODE_CURVE) return;
+            if (!localCurve || !resumed || mode != MODE_CURVE
+                    || !prefs.fanControlEnabled()) return;
             final String currentCurve = curve;
             worker.execute(new Runnable() {
                 @Override
@@ -239,6 +242,7 @@ public final class FanActivity extends PavoGlassActivity {
         super.onResume();
         resumed = true;
         PerAppFanService.setTunerVisible(true);
+        updateFanEnabledChip();
         hideBars();
         hidePerformanceOverlay();
         polling = true;
@@ -982,6 +986,7 @@ public final class FanActivity extends PavoGlassActivity {
 
     private void applyProfileFanMode() {
         stopLocalCurve();
+        if (!prefs.fanControlEnabled()) return;
         if (managedFanMode()) {
             if (profileStore.hasOverrides()) {
                 if (resumed && mode == MODE_CURVE) startLocalCurve();
@@ -1010,6 +1015,30 @@ public final class FanActivity extends PavoGlassActivity {
                 }
             }
         });
+    }
+
+    /** Pavo fan control on/off. Off hands the fan back to the firmware. */
+    private void toggleFanControl() {
+        boolean next = !prefs.fanControlEnabled();
+        prefs.setFanControlEnabled(next);
+        updateFanEnabledChip();
+        main.removeCallbacks(manualApply);
+        main.removeCallbacks(curveServiceUpdate);
+        if (next) {
+            applyProfileFanMode();
+        } else {
+            stopLocalCurve();
+            FanControl.release(this);
+        }
+    }
+
+    private void updateFanEnabledChip() {
+        if (fanEnabledChip == null || prefs == null) return;
+        boolean on = prefs.fanControlEnabled();
+        fanEnabledChip.setText(on ? "FAN ON" : "FAN OFF");
+        fanEnabledChip.setTextColor(on ? GREEN : AMBER);
+        fanEnabledChip.setBackground(Ui.rounded(on ? 0x2216C784 : 0x22FFC857,
+                dp(10), on ? 0x5569D98B : 0x55FFC857, dp(1)));
     }
 
     private void syncBackgroundServices() {
@@ -1174,6 +1203,32 @@ public final class FanActivity extends PavoGlassActivity {
         });
         leftControls.addView(resetAppChip, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        fanEnabledChip = text("FAN ON", 8f, GREEN, true);
+        fanEnabledChip.setLetterSpacing(0.04f);
+        fanEnabledChip.setGravity(Gravity.CENTER);
+        fanEnabledChip.setPadding(dp(7), dp(5), dp(7), dp(5));
+        fanEnabledChip.setFocusable(true);
+        fanEnabledChip.setDefaultFocusHighlightEnabled(false);
+        fanEnabledChip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                toggleFanControl();
+            }
+        });
+        fanEnabledChip.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean focused) {
+                if (focused) v.setBackground(Ui.focusRing(FanActivity.this, dp(10)));
+                else updateFanEnabledChip();
+            }
+        });
+        LinearLayout.LayoutParams fanEnabledLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fanEnabledLp.leftMargin = dp(6);
+        leftControls.addView(fanEnabledChip, fanEnabledLp);
+        updateFanEnabledChip();
 
         LinearLayout rightControls = new LinearLayout(this);
         rightControls.setOrientation(LinearLayout.HORIZONTAL);

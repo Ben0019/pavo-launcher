@@ -83,6 +83,12 @@ public final class PerfTuneService extends Service {
         ServiceNotifications.start(context, intent);
     }
 
+    /** Stop the hold without touching the saved HOLD preference. */
+    static void disable(Context context) {
+        if (context == null) return;
+        context.stopService(new Intent(context, PerfTuneService.class));
+    }
+
     static void stop(Context context) {
         Intent intent = new Intent(context, PerfTuneService.class);
         intent.setAction(ACTION_STOP);
@@ -117,7 +123,7 @@ public final class PerfTuneService extends Service {
             new Prefs(this).setHoldMode(PerfTuner.currentMode(this));
         }
         Prefs prefs = new Prefs(this);
-        if (!prefs.perfHoldEnabled()) {
+        if (!prefs.perfHoldEnabled() || !prefs.tunerServicesEnabled()) {
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -208,7 +214,7 @@ public final class PerfTuneService extends Service {
     /** @return {thermalHold} */
     private boolean[] applyOnce() {
         Prefs prefs = new Prefs(this);
-        if (!prefs.perfHoldEnabled()) {
+        if (!prefs.perfHoldEnabled() || !prefs.tunerServicesEnabled()) {
             handler.post(new Runnable() {
                 @Override
                 public void run() {

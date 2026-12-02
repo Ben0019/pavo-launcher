@@ -92,6 +92,11 @@ public final class FanCurveService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (!prefs.fanControlEnabled()) {
+            stopForeground(true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         int appMode = prefs.fanAppMode();
         if (appMode != FanActivity.MODE_CURVE && !FanCurve.isPresetMode(appMode)
                 && appMode != FanActivity.MODE_HOLD

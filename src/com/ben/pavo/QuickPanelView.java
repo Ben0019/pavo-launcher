@@ -968,7 +968,7 @@ final class QuickPanelView extends FrameLayout {
                         FanControl.start(context);
                     } else {
                         FanControl.stop(context);
-                        if (mode == FAN_OFF) PerfTuner.setFanOff(context);
+                        if (mode == FAN_OFF && prefs.fanControlEnabled()) PerfTuner.setFanOff(context);
                     }
                     if (mode == FAN_HOLD) {
                         prefs.setPerfHoldEnabled(true);

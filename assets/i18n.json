@@ -2076,7 +2076,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Platí pro všechny aplikace. Rozsah 0,8× až 1,2×.",
     "Applies to both the log list and session detail cards.": "Platí pro seznam protokolů i karty podrobností relace.",
     "Horizontal strip": "Vodorovný pruh",
-    "Pavo backdrop": "Pozadí Pavo"
+    "Pavo backdrop": "Pozadí Pavo",
+    "FAN ON": "VĚTRÁK ZAPNUTO",
+    "FAN OFF": "VĚTRÁK VYPNUTO",
+    "TUNER ON": "TUNER ZAPNUTO",
+    "TUNER OFF": "TUNER VYPNUTO"
   },
   "da": {
     "Quick Controls": "Hurtigbetjening",
@@ -4155,7 +4159,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Gælder alle apps. Område 0,8× til 1,2×.",
     "Applies to both the log list and session detail cards.": "Gælder både loglisten og sessionsdetaljekort.",
     "Horizontal strip": "Vandret bjælke",
-    "Pavo backdrop": "Pavo-baggrund"
+    "Pavo backdrop": "Pavo-baggrund",
+    "FAN ON": "VENTILATOR PÅ",
+    "FAN OFF": "VENTILATOR SLUKKET",
+    "TUNER ON": "TUNER PÅ",
+    "TUNER OFF": "TUNER SLUKKET"
   },
   "de": {
     "Quick Controls": "Schnellsteuerung",
@@ -6234,7 +6242,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Gilt für alle Apps. Bereich 0,8× bis 1,2×.",
     "Applies to both the log list and session detail cards.": "Gilt sowohl für die Protokollliste als auch für die Sitzungsdetailkarten.",
     "Horizontal strip": "Horizontaler Streifen",
-    "Pavo backdrop": "Pavo-Hintergrund"
+    "Pavo backdrop": "Pavo-Hintergrund",
+    "FAN ON": "LÜFTER AN",
+    "FAN OFF": "LÜFTER AUS",
+    "TUNER ON": "TUNER AN",
+    "TUNER OFF": "TUNER AUS"
   },
   "el": {
     "Quick Controls": "Γρήγοροι έλεγχοι",
@@ -8313,7 +8325,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Ισχύει για όλες τις εφαρμογές. Εύρος 0,8× έως 1,2×.",
     "Applies to both the log list and session detail cards.": "Ισχύει για τη λίστα καταγραφής και τις κάρτες λεπτομερειών συνεδρίας.",
     "Horizontal strip": "Οριζόντια λωρίδα",
-    "Pavo backdrop": "Φόντο Pavo"
+    "Pavo backdrop": "Φόντο Pavo",
+    "FAN ON": "ΑΝΕΜΙΣΤΗΡΑΣ ΕΝΕΡΓΟ",
+    "FAN OFF": "ΑΝΕΜΙΣΤΗΡΑΣ ΑΝΕΝΕΡΓΟ",
+    "TUNER ON": "ΡΥΘΜΙΣΗ ΕΝΕΡΓΟ",
+    "TUNER OFF": "ΡΥΘΜΙΣΗ ΑΝΕΝΕΡΓΟ"
   },
   "es": {
     "Quick Controls": "Controles rápidos",
@@ -10392,7 +10408,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Se aplica a todas las apps. Rango de 0,8× a 1,2×.",
     "Applies to both the log list and session detail cards.": "Se aplica tanto a la lista de registros como a las tarjetas de detalles de la sesión.",
     "Horizontal strip": "Franja horizontal",
-    "Pavo backdrop": "Fondo Pavo"
+    "Pavo backdrop": "Fondo Pavo",
+    "FAN ON": "VENTILADOR ENCENDIDO",
+    "FAN OFF": "VENTILADOR APAGADO",
+    "TUNER ON": "AJUSTE ENCENDIDO",
+    "TUNER OFF": "AJUSTE APAGADO"
   },
   "fi": {
     "Quick Controls": "Pika-asetukset",
@@ -12471,7 +12491,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Koskee kaikkia sovelluksia. Alue 0,8×–1,2×.",
     "Applies to both the log list and session detail cards.": "Koskee sekä lokiluetteloa että istunnon tietokortteja.",
     "Horizontal strip": "Vaakasuora kaista",
-    "Pavo backdrop": "Pavo-tausta"
+    "Pavo backdrop": "Pavo-tausta",
+    "FAN ON": "TUULETIN PÄÄLLÄ",
+    "FAN OFF": "TUULETIN POIS",
+    "TUNER ON": "VIRITIN PÄÄLLÄ",
+    "TUNER OFF": "VIRITIN POIS"
   },
   "fr": {
     "Quick Controls": "Contrôles rapides",
@@ -14550,7 +14574,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "S’applique à toutes les apps. Plage de 0,8× à 1,2×.",
     "Applies to both the log list and session detail cards.": "S'applique à la fois à la liste des journaux et aux cartes de détails de session.",
     "Horizontal strip": "Bande horizontale",
-    "Pavo backdrop": "Fond Pavo"
+    "Pavo backdrop": "Fond Pavo",
+    "FAN ON": "VENTILATEUR ACTIVÉ",
+    "FAN OFF": "VENTILATEUR DÉSACTIVÉ",
+    "TUNER ON": "TUNER ACTIVÉ",
+    "TUNER OFF": "TUNER DÉSACTIVÉ"
   },
   "he": {
     "Quick Controls": "בקרות מהירות",
@@ -16629,7 +16657,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "חל על כל האפליקציות. טווח 0.8× עד 1.2×.",
     "Applies to both the log list and session detail cards.": "חל על רשימת היומן ועל כרטיסי פרטי הפעלה.",
     "Horizontal strip": "רצועה אופקית",
-    "Pavo backdrop": "רקע Pavo"
+    "Pavo backdrop": "רקע Pavo",
+    "FAN ON": "מְנִיפָה פעיל",
+    "FAN OFF": "מְנִיפָה כבוי",
+    "TUNER ON": "כוונון פעיל",
+    "TUNER OFF": "כוונון כבוי"
   },
   "hu": {
     "Quick Controls": "Gyorsvezérlők",
@@ -18708,7 +18740,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Minden alkalmazásra érvényes. Tartomány 0,8×–1,2×.",
     "Applies to both the log list and session detail cards.": "A naplólistára és a munkamenet részleteit tartalmazó kártyákra egyaránt vonatkozik.",
     "Horizontal strip": "Vízszintes sáv",
-    "Pavo backdrop": "Pavo háttér"
+    "Pavo backdrop": "Pavo háttér",
+    "FAN ON": "VENTILÁTOR BE",
+    "FAN OFF": "VENTILÁTOR KI",
+    "TUNER ON": "TUNER BE",
+    "TUNER OFF": "TUNER KI"
   },
   "id": {
     "Quick Controls": "Kontrol Cepat",
@@ -20787,7 +20823,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Berlaku untuk semua aplikasi. Rentang 0,8× hingga 1,2×.",
     "Applies to both the log list and session detail cards.": "Berlaku untuk daftar log dan kartu detail sesi.",
     "Horizontal strip": "Strip horizontal",
-    "Pavo backdrop": "Latar Pavo"
+    "Pavo backdrop": "Latar Pavo",
+    "FAN ON": "KIPAS AKTIF",
+    "FAN OFF": "KIPAS MATI",
+    "TUNER ON": "TUNER AKTIF",
+    "TUNER OFF": "TUNER MATI"
   },
   "it": {
     "Quick Controls": "Controlli rapidi",
@@ -22866,7 +22906,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Vale per tutte le app. Intervallo da 0,8× a 1,2×.",
     "Applies to both the log list and session detail cards.": "Si applica sia all'elenco dei registri che alle schede dei dettagli della sessione.",
     "Horizontal strip": "Striscia orizzontale",
-    "Pavo backdrop": "Sfondo Pavo"
+    "Pavo backdrop": "Sfondo Pavo",
+    "FAN ON": "VENTOLA ACCESO",
+    "FAN OFF": "VENTOLA SPENTO",
+    "TUNER ON": "TUNER ACCESO",
+    "TUNER OFF": "TUNER SPENTO"
   },
   "ja": {
     "Quick Controls": "クイックコントロール",
@@ -24945,7 +24989,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "すべてのアプリに適用されます。範囲は0.8×〜1.2×です。",
     "Applies to both the log list and session detail cards.": "ログ リスト カードとセッション詳細カードの両方に適用されます。",
     "Horizontal strip": "横ストリップ",
-    "Pavo backdrop": "Pavo 背景"
+    "Pavo backdrop": "Pavo 背景",
+    "FAN ON": "ファン オン",
+    "FAN OFF": "ファン オフ",
+    "TUNER ON": "チューナー オン",
+    "TUNER OFF": "チューナー オフ"
   },
   "ko": {
     "Quick Controls": "빠른 컨트롤",
@@ -27024,7 +27072,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "모든 앱에 적용됩니다. 범위는 0.8×~1.2×입니다.",
     "Applies to both the log list and session detail cards.": "로그 목록과 세션 세부정보 카드 모두에 적용됩니다.",
     "Horizontal strip": "가로 스트립",
-    "Pavo backdrop": "Pavo 배경"
+    "Pavo backdrop": "Pavo 배경",
+    "FAN ON": "팬 켬",
+    "FAN OFF": "팬 끔",
+    "TUNER ON": "튜너 켬",
+    "TUNER OFF": "튜너 끔"
   },
   "nb": {
     "Quick Controls": "Hurtigkontroller",
@@ -29103,7 +29155,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Gjelder alle apper. Område 0,8× til 1,2×.",
     "Applies to both the log list and session detail cards.": "Gjelder både logglisten og sesjonsdetaljkort.",
     "Horizontal strip": "Vannrett stripe",
-    "Pavo backdrop": "Pavo-bakgrunn"
+    "Pavo backdrop": "Pavo-bakgrunn",
+    "FAN ON": "VIFTE PÅ",
+    "FAN OFF": "VIFTE AV",
+    "TUNER ON": "TUNER PÅ",
+    "TUNER OFF": "TUNER AV"
   },
   "nl": {
     "Quick Controls": "Snelle bediening",
@@ -31182,7 +31238,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Geldt voor alle apps. Bereik 0,8× tot 1,2×.",
     "Applies to both the log list and session detail cards.": "Geldt voor zowel de loglijst als de sessiedetailkaarten.",
     "Horizontal strip": "Horizontale strook",
-    "Pavo backdrop": "Pavo-achtergrond"
+    "Pavo backdrop": "Pavo-achtergrond",
+    "FAN ON": "VENTILATOR AAN",
+    "FAN OFF": "VENTILATOR UIT",
+    "TUNER ON": "TUNER AAN",
+    "TUNER OFF": "TUNER UIT"
   },
   "pl": {
     "Quick Controls": "Szybkie sterowanie",
@@ -33261,7 +33321,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Dotyczy wszystkich aplikacji. Zakres 0,8×–1,2×.",
     "Applies to both the log list and session detail cards.": "Dotyczy zarówno listy dzienników, jak i kart szczegółów sesji.",
     "Horizontal strip": "Poziomy pasek",
-    "Pavo backdrop": "Tło Pavo"
+    "Pavo backdrop": "Tło Pavo",
+    "FAN ON": "WENTYLATOR WŁ.",
+    "FAN OFF": "WENTYLATOR WYŁĄCZONY",
+    "TUNER ON": "TUNER WŁ.",
+    "TUNER OFF": "TUNER WYŁĄCZONY"
   },
   "pt": {
     "Quick Controls": "Controles rápidos",
@@ -35340,7 +35404,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Aplica-se a todas as apps. Intervalo de 0,8× a 1,2×.",
     "Applies to both the log list and session detail cards.": "Aplica-se à lista de registros e aos cartões de detalhes da sessão.",
     "Horizontal strip": "Faixa horizontal",
-    "Pavo backdrop": "Plano de fundo Pavo"
+    "Pavo backdrop": "Plano de fundo Pavo",
+    "FAN ON": "VENTILADOR LIGADO",
+    "FAN OFF": "VENTILADOR DESLIGADO",
+    "TUNER ON": "TUNER LIGADO",
+    "TUNER OFF": "TUNER DESLIGADO"
   },
   "ro": {
     "Quick Controls": "Comenzi rapide",
@@ -37419,7 +37487,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Se aplică tuturor aplicațiilor. Interval 0,8× până la 1,2×.",
     "Applies to both the log list and session detail cards.": "Se aplică atât listei de jurnal, cât și cardurilor cu detalii de sesiune.",
     "Horizontal strip": "Bandă orizontală",
-    "Pavo backdrop": "Fundal Pavo"
+    "Pavo backdrop": "Fundal Pavo",
+    "FAN ON": "VENTILATOR PORNIT",
+    "FAN OFF": "VENTILATOR OPRIT",
+    "TUNER ON": "TUNER PORNIT",
+    "TUNER OFF": "TUNER OPRIT"
   },
   "ru": {
     "Quick Controls": "Быстрое управление",
@@ -39498,7 +39570,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Действует для всех приложений. Диапазон 0,8×–1,2×.",
     "Applies to both the log list and session detail cards.": "Применяется как к списку журналов, так и к карточкам сведений о сеансе.",
     "Horizontal strip": "Горизонтальная полоса",
-    "Pavo backdrop": "Фон Pavo"
+    "Pavo backdrop": "Фон Pavo",
+    "FAN ON": "ВЕНТИЛЯТОР ВКЛ.",
+    "FAN OFF": "ВЕНТИЛЯТОР ВЫКЛ.",
+    "TUNER ON": "ТЮНЕР ВКЛ.",
+    "TUNER OFF": "ТЮНЕР ВЫКЛ."
   },
   "sv": {
     "Quick Controls": "Snabbkontroller",
@@ -41577,7 +41653,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Gäller alla appar. Intervall 0,8× till 1,2×.",
     "Applies to both the log list and session detail cards.": "Gäller både logglistan och sessionsdetaljkort.",
     "Horizontal strip": "Vågrät remsa",
-    "Pavo backdrop": "Pavo-bakgrund"
+    "Pavo backdrop": "Pavo-bakgrund",
+    "FAN ON": "FLÄKT PÅ",
+    "FAN OFF": "FLÄKT AV",
+    "TUNER ON": "TUNER PÅ",
+    "TUNER OFF": "TUNER AV"
   },
   "th": {
     "Quick Controls": "การควบคุมด่วน",
@@ -43656,7 +43736,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "ใช้กับทุกแอป ช่วง 0.8× ถึง 1.2×",
     "Applies to both the log list and session detail cards.": "ใช้กับทั้งรายการบันทึกและการ์ดรายละเอียดเซสชัน",
     "Horizontal strip": "แถบแนวนอน",
-    "Pavo backdrop": "พื้นหลัง Pavo"
+    "Pavo backdrop": "พื้นหลัง Pavo",
+    "FAN ON": "พัดลม เปิด",
+    "FAN OFF": "พัดลม ปิด",
+    "TUNER ON": "จูนเนอร์ เปิด",
+    "TUNER OFF": "จูนเนอร์ ปิด"
   },
   "tr": {
     "Quick Controls": "Hızlı Kontroller",
@@ -45735,7 +45819,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Tüm uygulamalarda geçerli. Aralık 0,8×–1,2×.",
     "Applies to both the log list and session detail cards.": "Hem günlük listesi hem de oturum ayrıntı kartları için geçerlidir.",
     "Horizontal strip": "Yatay şerit",
-    "Pavo backdrop": "Pavo arka planı"
+    "Pavo backdrop": "Pavo arka planı",
+    "FAN ON": "FAN AÇIK",
+    "FAN OFF": "FAN KAPALI",
+    "TUNER ON": "AYARLAYICI AÇIK",
+    "TUNER OFF": "AYARLAYICI KAPALI"
   },
   "uk": {
     "Quick Controls": "Швидке керування",
@@ -47814,7 +47902,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Діє для всіх програм. Діапазон 0,8×–1,2×.",
     "Applies to both the log list and session detail cards.": "Застосовується як до списку журналів, так і до карток деталей сеансу.",
     "Horizontal strip": "Горизонтальна смуга",
-    "Pavo backdrop": "Фон Pavo"
+    "Pavo backdrop": "Фон Pavo",
+    "FAN ON": "ВЕНТИЛЯТОР УВІМКНЕНО",
+    "FAN OFF": "ВЕНТИЛЯТОР ВИМК",
+    "TUNER ON": "ТЮНЕР УВІМКНЕНО",
+    "TUNER OFF": "ТЮНЕР ВИМК"
   },
   "vi": {
     "Quick Controls": "Điều khiển nhanh",
@@ -49893,7 +49985,11 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "Áp dụng cho mọi ứng dụng. Phạm vi 0,8× đến 1,2×.",
     "Applies to both the log list and session detail cards.": "Áp dụng cho cả danh sách nhật ký và thẻ chi tiết phiên.",
     "Horizontal strip": "Dải ngang",
-    "Pavo backdrop": "Nền Pavo"
+    "Pavo backdrop": "Nền Pavo",
+    "FAN ON": "QUẠT BẬT",
+    "FAN OFF": "QUẠT TẮT",
+    "TUNER ON": "TUNER BẬT",
+    "TUNER OFF": "TUNER TẮT"
   },
   "zh-CN": {
     "Quick Controls": "快捷控制",
@@ -51972,6 +52068,10 @@
     "Applies to every app. Range is 0.8x to 1.2x.": "适用于所有应用。范围 0.8× 到 1.2×。",
     "Applies to both the log list and session detail cards.": "适用于日志列表和会话详细信息卡。",
     "Horizontal strip": "横向条带",
-    "Pavo backdrop": "Pavo 背景"
+    "Pavo backdrop": "Pavo 背景",
+    "FAN ON": "风扇 开启",
+    "FAN OFF": "风扇 关闭",
+    "TUNER ON": "调谐器 开启",
+    "TUNER OFF": "调谐器 关闭"
   }
 }
