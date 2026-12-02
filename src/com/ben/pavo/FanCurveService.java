@@ -110,6 +110,7 @@ public final class FanCurveService extends Service {
             return START_NOT_STICKY;
         }
         startedAt = SystemClock.uptimeMillis();
+        FanWatchdog.arm(this);
         lastDuty = -1;
         manualHeld = false;
         modeNormalized = false;
@@ -129,6 +130,7 @@ public final class FanCurveService extends Service {
         public void run() {
             if (!running) return;
             Prefs prefs = new Prefs(FanCurveService.this);
+            FanWatchdog.beat(FanCurveService.this);
             int appMode = prefs.fanAppMode();
             boolean smart = appMode == PerfTuner.FAN_SMART;
             boolean high = appMode == PerfTuner.FAN_HIGH;
@@ -229,6 +231,8 @@ public final class FanCurveService extends Service {
         // accessibility engine took over the loop or the user picked a mode
         // (OFF/LOW/MANUAL) that is applied separately.
         final Context app = getApplicationContext();
+        // The watchdog stays armed when the accessibility engine took over.
+        if (!FanEngine.isRunning()) FanWatchdog.disarm(app);
         Prefs prefs = new Prefs(app);
         int selected = prefs.fanAppMode();
         boolean managed = selected == FanActivity.MODE_CURVE || FanCurve.isPresetMode(selected)
@@ -238,7 +242,7 @@ public final class FanCurveService extends Service {
             new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    PerfTuner.setFanMode(app, PerfTuner.FAN_SMART);
+                    PerfTuner.releaseFanToFirmware(app);
                 }
             }, "PavoFanRelease").start();
         }

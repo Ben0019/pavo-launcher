@@ -52,6 +52,7 @@ final class FanEngine {
             running = true;
             controlTemp = 0f;
             tempGuard.reset();
+            FanWatchdog.arm(app);
             startedAt = SystemClock.uptimeMillis();
             lastDuty = -1;
             manualHeld = false;
@@ -87,10 +88,11 @@ final class FanEngine {
                 && selected != PerfTuner.FAN_SMART && selected != PerfTuner.FAN_HIGH) {
             return;
         }
+        FanWatchdog.disarm(target);
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                PerfTuner.setFanMode(target, PerfTuner.FAN_SMART);
+                PerfTuner.releaseFanToFirmware(target);
             }
         }, "PavoFanRelease");
         t.start();
@@ -105,6 +107,7 @@ final class FanEngine {
                 running = false;
                 return;
             }
+            FanWatchdog.beat(app);
             int appMode = prefs.fanAppMode();
             boolean smart = appMode == PerfTuner.FAN_SMART;
             boolean high = appMode == PerfTuner.FAN_HIGH;

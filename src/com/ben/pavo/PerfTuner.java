@@ -621,6 +621,21 @@ final class PerfTuner {
     }
 
     /**
+     * Hands the blower back to the firmware's smart curve. A duty written through
+     * the vendor provider cancels that curve, and writing fan_mode=4 while it is
+     * already 4 changes nothing, so the fan would stay at the last duty. Bounce
+     * through mode 1 first so the firmware picks the curve up again. Call from a
+     * worker thread.
+     */
+    static void releaseFanToFirmware(Context context) {
+        Root.write("settings put system fan_mode " + FAN_LOW
+                + "; settings put global fan_mode " + FAN_LOW
+                + "; sleep 1"
+                + "; settings put system fan_mode " + FAN_SMART
+                + "; settings put global fan_mode " + FAN_SMART);
+    }
+
+    /**
      * Turns the blower off through the vendor provider when it is available,
      * then clears the settings and writes a real zero duty.  Writing only
      * fan_mode=0 left the fan running whenever the provider loop had already

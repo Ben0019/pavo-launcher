@@ -44,10 +44,11 @@ final class FanControl {
         FanEngine.stop(app);
         app.stopService(new android.content.Intent(app, FanCurveService.class));
         PerAppFanService.disable(app);
+        FanWatchdog.disarm(app);
         new Thread(new Runnable() {
             @Override
             public void run() {
-                PerfTuner.setFanMode(app, PerfTuner.FAN_SMART);
+                PerfTuner.releaseFanToFirmware(app);
             }
         }, "PavoFanRelease").start();
     }

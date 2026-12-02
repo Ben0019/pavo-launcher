@@ -122,6 +122,7 @@ public final class PerAppFanService extends Service {
             startForeground(NOTIFICATION_ID, notification("Watching foreground apps"));
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
         }
+        FanWatchdog.arm(this);
         if (tunerVisible) return START_STICKY;
         if (intent != null && ACTION_REFRESH.equals(intent.getAction())) {
             lastKey = "";
@@ -134,6 +135,7 @@ public final class PerAppFanService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        if (!FanEngine.isRunning() && !FanCurveService.isActive()) FanWatchdog.disarm(this);
         main.removeCallbacksAndMessages(null);
         io.shutdownNow();
         super.onDestroy();
@@ -175,6 +177,7 @@ public final class PerAppFanService extends Service {
     /** @return true when the service should stop. */
     private boolean processOnce() {
         if (!prefs.fanControlEnabled()) return true;
+        FanWatchdog.beat(this);
         if (!store.hasOverrides()) {
             applyGlobalOnce();
             return true;
