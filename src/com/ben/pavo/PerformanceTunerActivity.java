@@ -159,7 +159,6 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     private TextView modeStatus;
     private TextView holdChip;
     private TextView tunerChip;
-    private TextView autoChip;
     private TextView bigCoreChip;
     private LinearLayout appSelector;
     private ImageView appSelectorIcon;
@@ -661,30 +660,6 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         controls.addView(tunerChip, tlp);
         addFocusable(tunerChip, true);
         headerFocus.add(tunerChip);
-
-        // Auto TDP shadow mode (beta): logs what the controller would do and
-        // applies nothing. The label is the existing "AUTO"; the colour shows state.
-        autoChip = text("AUTO", 9.5f, AMBER, true);
-        autoChip.setLetterSpacing(0.06f);
-        autoChip.setGravity(Gravity.CENTER);
-        autoChip.setPadding(dp(8), dp(5), dp(8), dp(5));
-        autoChip.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                Haptics.click(v);
-                boolean next = !prefs.autoTdpShadow();
-                prefs.setAutoTdpShadow(next);
-                if (next) AutoTdpShadow.start(PerformanceTunerActivity.this);
-                updateAutoChip();
-            }
-        });
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.rightMargin = dp(6);
-        controls.addView(autoChip, alp);
-        addFocusable(autoChip, true);
-        headerFocus.add(autoChip);
-        updateAutoChip();
 
         holdChip = text("HOLD ON", 9.5f, GREEN, true);
         holdChip.setLetterSpacing(0.08f);
@@ -1807,14 +1782,6 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         }
         updateTunerChip();
         updateHoldChip();
-    }
-
-    private void updateAutoChip() {
-        if (autoChip == null || prefs == null) return;
-        boolean on = prefs.autoTdpShadow();
-        autoChip.setTextColor(on ? GREEN : AMBER);
-        autoChip.setBackground(Ui.rounded(on ? 0x2216C784 : 0x22FFC857,
-                dp(11), on ? 0x5569D98B : 0x55FFC857, dp(1)));
     }
 
     private void updateTunerChip() {
