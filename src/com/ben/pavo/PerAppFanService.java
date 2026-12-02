@@ -102,7 +102,7 @@ public final class PerAppFanService extends Service {
             return START_NOT_STICKY;
         }
         if (!prefs.fanControlEnabled()) {
-            if (!ServiceNotifications.hosted()) {
+            if (ServiceNotifications.needsForeground(intent)) {
                 startForeground(NOTIFICATION_ID, notification("Fan control is off"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
@@ -110,7 +110,7 @@ public final class PerAppFanService extends Service {
             return START_NOT_STICKY;
         }
         if (!store.hasOverrides()) {
-            if (!ServiceNotifications.hosted()) {
+            if (ServiceNotifications.needsForeground(intent)) {
                 startForeground(NOTIFICATION_ID, notification("Global fan profile"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
@@ -118,7 +118,7 @@ public final class PerAppFanService extends Service {
             stopAndRestoreGlobal();
             return START_NOT_STICKY;
         }
-        if (!ServiceNotifications.hosted()) {
+        if (ServiceNotifications.needsForeground(intent)) {
             startForeground(NOTIFICATION_ID, notification("Watching foreground apps"));
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
         }

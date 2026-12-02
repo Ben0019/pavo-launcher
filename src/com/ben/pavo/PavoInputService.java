@@ -418,7 +418,7 @@ public final class PavoInputService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         // Every startForegroundService() call needs a fresh startForeground()
         // inside the five-second window, even when the earlier row was hidden.
-        if (!ServiceNotifications.hosted()) {
+        if (ServiceNotifications.needsForeground(intent)) {
             startForeground(NOTIFICATION_ID,
                     buildNotification("Controller shortcuts"));
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
