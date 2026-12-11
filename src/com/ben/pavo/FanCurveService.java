@@ -131,6 +131,16 @@ public final class FanCurveService extends Service {
             if (!running) return;
             Prefs prefs = new Prefs(FanCurveService.this);
             FanWatchdog.beat(FanCurveService.this);
+            if (ExternalTuner.ownsFan(FanCurveService.this)) {
+                // A game in the Winlator fork drives the fan: writing our curve too makes the
+                // two loops take turns, which is the audible up/down. Take it back afresh after.
+                lastCurve = "";
+                manualHeld = false;
+                modeNormalized = false;
+                Handler h = handler;
+                if (h != null) h.postDelayed(this, 1000L);
+                return;
+            }
             int appMode = prefs.fanAppMode();
             boolean smart = appMode == PerfTuner.FAN_SMART;
             boolean high = appMode == PerfTuner.FAN_HIGH;

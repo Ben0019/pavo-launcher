@@ -181,6 +181,11 @@ public final class PerAppTuneService extends Service {
             return true;
         }
         if (tunerVisible) return false;
+        if (ExternalTuner.ownsClocks(this)) {
+            // Re-apply in full once the game hands the clocks back.
+            lastAppliedKey = "";
+            return false;
+        }
 
         String pkg = foregroundPackage();
         TuneConfig config;

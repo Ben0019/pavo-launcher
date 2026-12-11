@@ -108,6 +108,15 @@ final class FanEngine {
                 return;
             }
             FanWatchdog.beat(app);
+            if (ExternalTuner.ownsFan(app)) {
+                // A game in the Winlator fork drives the fan; take it back afresh afterwards.
+                lastCurve = "";
+                manualHeld = false;
+                modeNormalized = false;
+                Handler h = handler;
+                if (h != null) h.postDelayed(this, 1000L);
+                return;
+            }
             int appMode = prefs.fanAppMode();
             boolean smart = appMode == PerfTuner.FAN_SMART;
             boolean high = appMode == PerfTuner.FAN_HIGH;

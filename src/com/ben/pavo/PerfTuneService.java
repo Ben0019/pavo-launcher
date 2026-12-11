@@ -226,6 +226,8 @@ public final class PerfTuneService extends Service {
             });
             return new boolean[]{false, false};
         }
+        // A game in the Winlator fork is tuning the clocks itself: leave them to it.
+        if (ExternalTuner.ownsClocks(this)) return new boolean[]{false, true};
         expireBoost();
         // HOLD and the safety guard use the hottest junction, not the filtered
         // HAL sensor, so the target cannot be crossed by a lagging value.

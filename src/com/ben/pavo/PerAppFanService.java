@@ -183,6 +183,11 @@ public final class PerAppFanService extends Service {
             return true;
         }
         if (tunerVisible) return false;
+        if (ExternalTuner.ownsFan(this)) {
+            // Re-apply in full once the game hands the fan back.
+            lastKey = "";
+            return false;
+        }
 
         String pkg = foregroundPackage();
         FanProfile override = pkg == null ? null : store.app(pkg);
