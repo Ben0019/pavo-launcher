@@ -2,6 +2,16 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.51 — 11 Dec 2026
+
+### Other tuners
+
+- Pavo's fan and performance services step aside while a Winlator fork game is managing the clocks or fan, then resume when the game stops.
+
+### Quick controls
+
+- The edge handle stays on screen when the display rotates and keeps its chosen edge.
+
 ## 1.0.50 — 02 Dec 2026
 
 ### Control switches
