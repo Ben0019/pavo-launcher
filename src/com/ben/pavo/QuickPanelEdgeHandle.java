@@ -5,9 +5,14 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.Point;
 import android.graphics.RectF;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -37,6 +42,10 @@ final class QuickPanelEdgeHandle {
     private static boolean attached;
     private static long lastOpenedAt;
     private static Context hostRef;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static DisplayManager.DisplayListener rotationListener;
+    private static int lastRotation = -1;
+    private static boolean reattaching;
 
     private QuickPanelEdgeHandle() {}
 
@@ -106,6 +115,91 @@ final class QuickPanelEdgeHandle {
         windowManager = wm;
         params = lp;
         attached = true;
+        watchRotation(host);
+    }
+
+    /**
+     * The handle's size and slot are worked out for one orientation. When the
+     * screen rotates, rebuild it so it lands on the same edge of the new
+     * screen instead of staying where the old width or height put it.
+     */
+    private static void watchRotation(final Context host) {
+        if (rotationListener != null) return;
+        final DisplayManager dm = (DisplayManager) host.getSystemService(Context.DISPLAY_SERVICE);
+        if (dm == null) return;
+        lastRotation = rotation(host);
+        rotationListener = new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int displayId) {
+            }
+
+            @Override
+            public void onDisplayRemoved(int displayId) {
+            }
+
+            @Override
+            public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY) return;
+                int now = rotation(host);
+                if (now == lastRotation) return;
+                lastRotation = now;
+                if (!attached || hostRef == null) return;
+                reattaching = true;
+                try {
+                    detach();
+                    attach(hostRef);
+                } finally {
+                    reattaching = false;
+                }
+            }
+        };
+        try {
+            dm.registerDisplayListener(rotationListener, MAIN);
+        } catch (Throwable ignored) {
+            rotationListener = null;
+        }
+    }
+
+    private static void stopWatchingRotation(Context host) {
+        DisplayManager.DisplayListener listener = rotationListener;
+        rotationListener = null;
+        if (listener == null || host == null) return;
+        DisplayManager dm = (DisplayManager) host.getSystemService(Context.DISPLAY_SERVICE);
+        if (dm == null) return;
+        try {
+            dm.unregisterDisplayListener(listener);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int rotation(Context host) {
+        try {
+            DisplayManager dm = (DisplayManager) host.getSystemService(Context.DISPLAY_SERVICE);
+            Display d = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
+            return d == null ? -1 : d.getRotation();
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /**
+     * The current full screen size in pixels, rotated. Read from the display
+     * itself: a configuration context made when the handle was attached keeps
+     * the old orientation's width and height.
+     */
+    private static Point screenSize(Context c) {
+        Point size = new Point();
+        try {
+            DisplayManager dm = (DisplayManager) c.getSystemService(Context.DISPLAY_SERVICE);
+            Display d = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
+            if (d != null) d.getRealSize(size);
+        } catch (Throwable ignored) {
+        }
+        if (size.x <= 0 || size.y <= 0) {
+            DisplayMetrics m = c.getResources().getDisplayMetrics();
+            size.set(m.widthPixels, m.heightPixels);
+        }
+        return size;
     }
 
     /** Re-applies size, opacity, position and visibility after a settings change. */
@@ -138,6 +232,7 @@ final class QuickPanelEdgeHandle {
         windowManager = null;
         params = null;
         attached = false;
+        if (!reattaching) stopWatchingRotation(hostRef);
         if (v == null) return;
         if (PavoA11yService.hasAccessibility()) {
             PavoA11yService.removeAccessibilityOverlay(v);
@@ -152,9 +247,9 @@ final class QuickPanelEdgeHandle {
     /** Window size and slot for the configured edge. */
     private static void layout(Context c, Prefs prefs, WindowManager.LayoutParams lp) {
         float density = c.getResources().getDisplayMetrics().density;
-        DisplayMetrics dm = c.getResources().getDisplayMetrics();
-        int width = dm.widthPixels;
-        int height = dm.heightPixels;
+        Point screen = screenSize(c);
+        int width = screen.x;
+        int height = screen.y;
         int thick = Math.round(Math.max(26, prefs.quickHandleWidth() + 20) * density);
         int length = Math.round((prefs.quickHandleHeight() + 40) * density);
         int edge = prefs.quickHandleEdge();
@@ -180,9 +275,9 @@ final class QuickPanelEdgeHandle {
         if (view == null || params == null || windowManager == null) return;
         Context host = hostRef;
         if (host == null) return;
-        DisplayMetrics dm = view.getResources().getDisplayMetrics();
-        params.x = Math.round(clamp(rawX - params.width / 2f, 0, dm.widthPixels - params.width));
-        params.y = Math.round(clamp(rawY - params.height / 2f, 0, dm.heightPixels - params.height));
+        Point screen = screenSize(host);
+        params.x = Math.round(clamp(rawX - params.width / 2f, 0, screen.x - params.width));
+        params.y = Math.round(clamp(rawY - params.height / 2f, 0, screen.y - params.height));
         try {
             windowManager.updateViewLayout(view, params);
         } catch (Throwable ignored) {
@@ -195,8 +290,9 @@ final class QuickPanelEdgeHandle {
         if (host == null || view == null || params == null) return;
         Prefs prefs = new Prefs(host);
         DisplayMetrics dm = view.getResources().getDisplayMetrics();
-        int width = dm.widthPixels;
-        int height = dm.heightPixels;
+        Point screen = screenSize(host);
+        int width = screen.x;
+        int height = screen.y;
 
         float dLeft = rawX;
         float dRight = width - rawX;
