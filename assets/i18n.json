@@ -2080,7 +2080,11 @@
     "FAN ON": "VĚTRÁK ZAPNUTO",
     "FAN OFF": "VĚTRÁK VYPNUTO",
     "TUNER ON": "TUNER ZAPNUTO",
-    "TUNER OFF": "TUNER VYPNUTO"
+    "TUNER OFF": "TUNER VYPNUTO",
+    "AUDIO & CONTROLS": "ZVUK A OVLÁDÁNÍ",
+    "Sound, touch dots and the floating recording bar": "Zvuk, dotykové tečky a plovoucí lišta nahrávání",
+    "Hide controls in video": "Skrýt ovládání ve videu",
+    "Floating bar stays on screen for control but is left out of the recording.": "Plovoucí lišta zůstane na obrazovce pro ovládání, ale v nahrávce se neobjeví."
   },
   "da": {
     "Quick Controls": "Hurtigbetjening",
@@ -4163,7 +4167,11 @@
     "FAN ON": "VENTILATOR PÅ",
     "FAN OFF": "VENTILATOR SLUKKET",
     "TUNER ON": "TUNER PÅ",
-    "TUNER OFF": "TUNER SLUKKET"
+    "TUNER OFF": "TUNER SLUKKET",
+    "AUDIO & CONTROLS": "LYD OG KONTROLELEMENTER",
+    "Sound, touch dots and the floating recording bar": "Lyd, berøringspunkter og den flydende optagelseslinje",
+    "Hide controls in video": "Skjul kontroller i video",
+    "Floating bar stays on screen for control but is left out of the recording.": "Den flydende linje bliver på skærmen til betjening, men er ikke med i optagelsen."
   },
   "de": {
     "Quick Controls": "Schnellsteuerung",
@@ -6246,7 +6254,11 @@
     "FAN ON": "LÜFTER AN",
     "FAN OFF": "LÜFTER AUS",
     "TUNER ON": "TUNER AN",
-    "TUNER OFF": "TUNER AUS"
+    "TUNER OFF": "TUNER AUS",
+    "AUDIO & CONTROLS": "AUDIO & STEUERUNG",
+    "Sound, touch dots and the floating recording bar": "Ton, Touch-Punkte und die schwebende Aufnahmeleiste",
+    "Hide controls in video": "Steuerung im Video ausblenden",
+    "Floating bar stays on screen for control but is left out of the recording.": "Die schwebende Leiste bleibt zum Steuern auf dem Bildschirm, erscheint aber nicht in der Aufnahme."
   },
   "el": {
     "Quick Controls": "Γρήγοροι έλεγχοι",
@@ -8329,7 +8341,11 @@
     "FAN ON": "ΑΝΕΜΙΣΤΗΡΑΣ ΕΝΕΡΓΟ",
     "FAN OFF": "ΑΝΕΜΙΣΤΗΡΑΣ ΑΝΕΝΕΡΓΟ",
     "TUNER ON": "ΡΥΘΜΙΣΗ ΕΝΕΡΓΟ",
-    "TUNER OFF": "ΡΥΘΜΙΣΗ ΑΝΕΝΕΡΓΟ"
+    "TUNER OFF": "ΡΥΘΜΙΣΗ ΑΝΕΝΕΡΓΟ",
+    "AUDIO & CONTROLS": "ΗΧΟΣ ΚΑΙ ΧΕΙΡΙΣΤΗΡΙΑ",
+    "Sound, touch dots and the floating recording bar": "Ήχος, κουκκίδες αφής και η πλωτή γραμμή εγγραφής",
+    "Hide controls in video": "Απόκρυψη χειριστηρίων στο βίντεο",
+    "Floating bar stays on screen for control but is left out of the recording.": "Η πλωτή γραμμή παραμένει στην οθόνη για έλεγχο αλλά δεν εμφανίζεται στην εγγραφή."
   },
   "es": {
     "Quick Controls": "Controles rápidos",
@@ -10412,7 +10428,11 @@
     "FAN ON": "VENTILADOR ENCENDIDO",
     "FAN OFF": "VENTILADOR APAGADO",
     "TUNER ON": "AJUSTE ENCENDIDO",
-    "TUNER OFF": "AJUSTE APAGADO"
+    "TUNER OFF": "AJUSTE APAGADO",
+    "AUDIO & CONTROLS": "AUDIO Y CONTROLES",
+    "Sound, touch dots and the floating recording bar": "Sonido, puntos táctiles y la barra flotante de grabación",
+    "Hide controls in video": "Ocultar controles en el vídeo",
+    "Floating bar stays on screen for control but is left out of the recording.": "La barra flotante permanece en pantalla para controlar, pero no aparece en la grabación."
   },
   "fi": {
     "Quick Controls": "Pika-asetukset",
@@ -12495,7 +12515,11 @@
     "FAN ON": "TUULETIN PÄÄLLÄ",
     "FAN OFF": "TUULETIN POIS",
     "TUNER ON": "VIRITIN PÄÄLLÄ",
-    "TUNER OFF": "VIRITIN POIS"
+    "TUNER OFF": "VIRITIN POIS",
+    "AUDIO & CONTROLS": "ÄÄNI JA OHJAIMET",
+    "Sound, touch dots and the floating recording bar": "Ääni, kosketuspisteet ja kelluva tallennuspalkki",
+    "Hide controls in video": "Piilota ohjaimet videosta",
+    "Floating bar stays on screen for control but is left out of the recording.": "Kelluva palkki pysyy näytöllä ohjausta varten, mutta ei näy tallenteessa."
   },
   "fr": {
     "Quick Controls": "Contrôles rapides",
@@ -14578,7 +14602,11 @@
     "FAN ON": "VENTILATEUR ACTIVÉ",
     "FAN OFF": "VENTILATEUR DÉSACTIVÉ",
     "TUNER ON": "TUNER ACTIVÉ",
-    "TUNER OFF": "TUNER DÉSACTIVÉ"
+    "TUNER OFF": "TUNER DÉSACTIVÉ",
+    "AUDIO & CONTROLS": "AUDIO ET CONTRÔLES",
+    "Sound, touch dots and the floating recording bar": "Son, points tactiles et barre d'enregistrement flottante",
+    "Hide controls in video": "Masquer les contrôles dans la vidéo",
+    "Floating bar stays on screen for control but is left out of the recording.": "La barre flottante reste à l'écran pour le contrôle mais n'apparaît pas dans l'enregistrement."
   },
   "he": {
     "Quick Controls": "בקרות מהירות",
@@ -16661,7 +16689,11 @@
     "FAN ON": "מְנִיפָה פעיל",
     "FAN OFF": "מְנִיפָה כבוי",
     "TUNER ON": "כוונון פעיל",
-    "TUNER OFF": "כוונון כבוי"
+    "TUNER OFF": "כוונון כבוי",
+    "AUDIO & CONTROLS": "שמע ובקרות",
+    "Sound, touch dots and the floating recording bar": "צליל, נקודות מגע וסרגל ההקלטה הצף",
+    "Hide controls in video": "הסתר בקרות בסרטון",
+    "Floating bar stays on screen for control but is left out of the recording.": "הסרגל הצף נשאר על המסך לשליטה אך אינו מופיע בהקלטה."
   },
   "hu": {
     "Quick Controls": "Gyorsvezérlők",
@@ -18744,7 +18776,11 @@
     "FAN ON": "VENTILÁTOR BE",
     "FAN OFF": "VENTILÁTOR KI",
     "TUNER ON": "TUNER BE",
-    "TUNER OFF": "TUNER KI"
+    "TUNER OFF": "TUNER KI",
+    "AUDIO & CONTROLS": "HANG ÉS VEZÉRLŐK",
+    "Sound, touch dots and the floating recording bar": "Hang, érintőpontok és a lebegő felvételsáv",
+    "Hide controls in video": "Vezérlők elrejtése a videóból",
+    "Floating bar stays on screen for control but is left out of the recording.": "A lebegő sáv a képernyőn marad a vezérléshez, de nem jelenik meg a felvételen."
   },
   "id": {
     "Quick Controls": "Kontrol Cepat",
@@ -20827,7 +20863,11 @@
     "FAN ON": "KIPAS AKTIF",
     "FAN OFF": "KIPAS MATI",
     "TUNER ON": "TUNER AKTIF",
-    "TUNER OFF": "TUNER MATI"
+    "TUNER OFF": "TUNER MATI",
+    "AUDIO & CONTROLS": "AUDIO & KONTROL",
+    "Sound, touch dots and the floating recording bar": "Suara, titik sentuh, dan bilah perekaman mengambang",
+    "Hide controls in video": "Sembunyikan kontrol dalam video",
+    "Floating bar stays on screen for control but is left out of the recording.": "Bilah mengambang tetap di layar untuk kontrol tetapi tidak muncul dalam rekaman."
   },
   "it": {
     "Quick Controls": "Controlli rapidi",
@@ -22910,7 +22950,11 @@
     "FAN ON": "VENTOLA ACCESO",
     "FAN OFF": "VENTOLA SPENTO",
     "TUNER ON": "TUNER ACCESO",
-    "TUNER OFF": "TUNER SPENTO"
+    "TUNER OFF": "TUNER SPENTO",
+    "AUDIO & CONTROLS": "AUDIO E CONTROLLI",
+    "Sound, touch dots and the floating recording bar": "Audio, punti tattili e barra di registrazione fluttuante",
+    "Hide controls in video": "Nascondi controlli nel video",
+    "Floating bar stays on screen for control but is left out of the recording.": "La barra fluttuante resta sullo schermo per il controllo ma non appare nella registrazione."
   },
   "ja": {
     "Quick Controls": "クイックコントロール",
@@ -24993,7 +25037,11 @@
     "FAN ON": "ファン オン",
     "FAN OFF": "ファン オフ",
     "TUNER ON": "チューナー オン",
-    "TUNER OFF": "チューナー オフ"
+    "TUNER OFF": "チューナー オフ",
+    "AUDIO & CONTROLS": "オーディオとコントロール",
+    "Sound, touch dots and the floating recording bar": "サウンド、タッチドット、フローティング録画バー",
+    "Hide controls in video": "動画でコントロールを非表示",
+    "Floating bar stays on screen for control but is left out of the recording.": "フローティングバーは操作のために画面に残りますが、録画には含まれません。"
   },
   "ko": {
     "Quick Controls": "빠른 컨트롤",
@@ -27076,7 +27124,11 @@
     "FAN ON": "팬 켬",
     "FAN OFF": "팬 끔",
     "TUNER ON": "튜너 켬",
-    "TUNER OFF": "튜너 끔"
+    "TUNER OFF": "튜너 끔",
+    "AUDIO & CONTROLS": "오디오 및 컨트롤",
+    "Sound, touch dots and the floating recording bar": "사운드, 터치 도트 및 플로팅 녹화 표시줄",
+    "Hide controls in video": "동영상에서 컨트롤 숨기기",
+    "Floating bar stays on screen for control but is left out of the recording.": "플로팅 표시줄은 제어를 위해 화면에 남지만 녹화에는 포함되지 않습니다."
   },
   "nb": {
     "Quick Controls": "Hurtigkontroller",
@@ -29159,7 +29211,11 @@
     "FAN ON": "VIFTE PÅ",
     "FAN OFF": "VIFTE AV",
     "TUNER ON": "TUNER PÅ",
-    "TUNER OFF": "TUNER AV"
+    "TUNER OFF": "TUNER AV",
+    "AUDIO & CONTROLS": "LYD OG KONTROLLER",
+    "Sound, touch dots and the floating recording bar": "Lyd, berøringspunkter og den flytende opptakslinjen",
+    "Hide controls in video": "Skjul kontroller i video",
+    "Floating bar stays on screen for control but is left out of the recording.": "Den flytende linjen blir på skjermen for betjening, men er ikke med i opptaket."
   },
   "nl": {
     "Quick Controls": "Snelle bediening",
@@ -31242,7 +31298,11 @@
     "FAN ON": "VENTILATOR AAN",
     "FAN OFF": "VENTILATOR UIT",
     "TUNER ON": "TUNER AAN",
-    "TUNER OFF": "TUNER UIT"
+    "TUNER OFF": "TUNER UIT",
+    "AUDIO & CONTROLS": "AUDIO & BEDIENING",
+    "Sound, touch dots and the floating recording bar": "Geluid, aanraakpunten en de zwevende opnamebalk",
+    "Hide controls in video": "Bediening verbergen in video",
+    "Floating bar stays on screen for control but is left out of the recording.": "De zwevende balk blijft op het scherm voor bediening, maar wordt niet opgenomen."
   },
   "pl": {
     "Quick Controls": "Szybkie sterowanie",
@@ -33325,7 +33385,11 @@
     "FAN ON": "WENTYLATOR WŁ.",
     "FAN OFF": "WENTYLATOR WYŁĄCZONY",
     "TUNER ON": "TUNER WŁ.",
-    "TUNER OFF": "TUNER WYŁĄCZONY"
+    "TUNER OFF": "TUNER WYŁĄCZONY",
+    "AUDIO & CONTROLS": "DŹWIĘK I STEROWANIE",
+    "Sound, touch dots and the floating recording bar": "Dźwięk, kropki dotykowe i pływający pasek nagrywania",
+    "Hide controls in video": "Ukryj elementy sterujące w wideo",
+    "Floating bar stays on screen for control but is left out of the recording.": "Pływający pasek pozostaje na ekranie, aby sterować, ale nie pojawia się w nagraniu."
   },
   "pt": {
     "Quick Controls": "Controles rápidos",
@@ -35408,7 +35472,11 @@
     "FAN ON": "VENTILADOR LIGADO",
     "FAN OFF": "VENTILADOR DESLIGADO",
     "TUNER ON": "TUNER LIGADO",
-    "TUNER OFF": "TUNER DESLIGADO"
+    "TUNER OFF": "TUNER DESLIGADO",
+    "AUDIO & CONTROLS": "ÁUDIO E CONTROLES",
+    "Sound, touch dots and the floating recording bar": "Som, pontos de toque e a barra flutuante de gravação",
+    "Hide controls in video": "Ocultar controles no vídeo",
+    "Floating bar stays on screen for control but is left out of the recording.": "A barra flutuante permanece na tela para controle, mas fica de fora da gravação."
   },
   "ro": {
     "Quick Controls": "Comenzi rapide",
@@ -37491,7 +37559,11 @@
     "FAN ON": "VENTILATOR PORNIT",
     "FAN OFF": "VENTILATOR OPRIT",
     "TUNER ON": "TUNER PORNIT",
-    "TUNER OFF": "TUNER OPRIT"
+    "TUNER OFF": "TUNER OPRIT",
+    "AUDIO & CONTROLS": "AUDIO ȘI COMENZI",
+    "Sound, touch dots and the floating recording bar": "Sunet, puncte tactile și bara flotantă de înregistrare",
+    "Hide controls in video": "Ascunde comenzile din video",
+    "Floating bar stays on screen for control but is left out of the recording.": "Bara flotantă rămâne pe ecran pentru control, dar nu apare în înregistrare."
   },
   "ru": {
     "Quick Controls": "Быстрое управление",
@@ -39574,7 +39646,11 @@
     "FAN ON": "ВЕНТИЛЯТОР ВКЛ.",
     "FAN OFF": "ВЕНТИЛЯТОР ВЫКЛ.",
     "TUNER ON": "ТЮНЕР ВКЛ.",
-    "TUNER OFF": "ТЮНЕР ВЫКЛ."
+    "TUNER OFF": "ТЮНЕР ВЫКЛ.",
+    "AUDIO & CONTROLS": "АУДИО И УПРАВЛЕНИЕ",
+    "Sound, touch dots and the floating recording bar": "Звук, сенсорные точки и плавающая панель записи",
+    "Hide controls in video": "Скрыть элементы управления в видео",
+    "Floating bar stays on screen for control but is left out of the recording.": "Плавающая панель остаётся на экране для управления, но не попадает в запись."
   },
   "sv": {
     "Quick Controls": "Snabbkontroller",
@@ -41657,7 +41733,11 @@
     "FAN ON": "FLÄKT PÅ",
     "FAN OFF": "FLÄKT AV",
     "TUNER ON": "TUNER PÅ",
-    "TUNER OFF": "TUNER AV"
+    "TUNER OFF": "TUNER AV",
+    "AUDIO & CONTROLS": "LJUD & KONTROLLER",
+    "Sound, touch dots and the floating recording bar": "Ljud, pekpunkter och den flytande inspelningslisten",
+    "Hide controls in video": "Dölj kontroller i video",
+    "Floating bar stays on screen for control but is left out of the recording.": "Den flytande listen stannar på skärmen för styrning men tas inte med i inspelningen."
   },
   "th": {
     "Quick Controls": "การควบคุมด่วน",
@@ -43740,7 +43820,11 @@
     "FAN ON": "พัดลม เปิด",
     "FAN OFF": "พัดลม ปิด",
     "TUNER ON": "จูนเนอร์ เปิด",
-    "TUNER OFF": "จูนเนอร์ ปิด"
+    "TUNER OFF": "จูนเนอร์ ปิด",
+    "AUDIO & CONTROLS": "เสียงและการควบคุม",
+    "Sound, touch dots and the floating recording bar": "เสียง จุดสัมผัส และแถบบันทึกแบบลอย",
+    "Hide controls in video": "ซ่อนตัวควบคุมในวิดีโอ",
+    "Floating bar stays on screen for control but is left out of the recording.": "แถบแบบลอยยังคงอยู่บนหน้าจอเพื่อควบคุม แต่จะไม่ปรากฏในวิดีโอที่บันทึก"
   },
   "tr": {
     "Quick Controls": "Hızlı Kontroller",
@@ -45823,7 +45907,11 @@
     "FAN ON": "FAN AÇIK",
     "FAN OFF": "FAN KAPALI",
     "TUNER ON": "AYARLAYICI AÇIK",
-    "TUNER OFF": "AYARLAYICI KAPALI"
+    "TUNER OFF": "AYARLAYICI KAPALI",
+    "AUDIO & CONTROLS": "SES VE KONTROLLER",
+    "Sound, touch dots and the floating recording bar": "Ses, dokunma noktaları ve yüzen kayıt çubuğu",
+    "Hide controls in video": "Kontrolleri videoda gizle",
+    "Floating bar stays on screen for control but is left out of the recording.": "Yüzen çubuk kontrol için ekranda kalır ancak kayda dahil edilmez."
   },
   "uk": {
     "Quick Controls": "Швидке керування",
@@ -47906,7 +47994,11 @@
     "FAN ON": "ВЕНТИЛЯТОР УВІМКНЕНО",
     "FAN OFF": "ВЕНТИЛЯТОР ВИМК",
     "TUNER ON": "ТЮНЕР УВІМКНЕНО",
-    "TUNER OFF": "ТЮНЕР ВИМК"
+    "TUNER OFF": "ТЮНЕР ВИМК",
+    "AUDIO & CONTROLS": "АУДІО І КЕРУВАННЯ",
+    "Sound, touch dots and the floating recording bar": "Звук, сенсорні точки та плаваюча панель запису",
+    "Hide controls in video": "Сховати елементи керування у відео",
+    "Floating bar stays on screen for control but is left out of the recording.": "Плаваюча панель залишається на екрані для керування, але не потрапляє до запису."
   },
   "vi": {
     "Quick Controls": "Điều khiển nhanh",
@@ -49989,7 +50081,11 @@
     "FAN ON": "QUẠT BẬT",
     "FAN OFF": "QUẠT TẮT",
     "TUNER ON": "TUNER BẬT",
-    "TUNER OFF": "TUNER TẮT"
+    "TUNER OFF": "TUNER TẮT",
+    "AUDIO & CONTROLS": "ÂM THANH & ĐIỀU KHIỂN",
+    "Sound, touch dots and the floating recording bar": "Âm thanh, điểm cảm ứng và thanh ghi nổi",
+    "Hide controls in video": "Ẩn điều khiển trong video",
+    "Floating bar stays on screen for control but is left out of the recording.": "Thanh nổi vẫn trên màn hình để điều khiển nhưng không xuất hiện trong bản ghi."
   },
   "zh-CN": {
     "Quick Controls": "快捷控制",
@@ -52072,6 +52168,10 @@
     "FAN ON": "风扇 开启",
     "FAN OFF": "风扇 关闭",
     "TUNER ON": "调谐器 开启",
-    "TUNER OFF": "调谐器 关闭"
+    "TUNER OFF": "调谐器 关闭",
+    "AUDIO & CONTROLS": "音频与控制",
+    "Sound, touch dots and the floating recording bar": "声音、触摸点和浮动录制栏",
+    "Hide controls in video": "在视频中隐藏控件",
+    "Floating bar stays on screen for control but is left out of the recording.": "浮动栏会留在屏幕上以便控制，但不会出现在录制中。"
   }
 }

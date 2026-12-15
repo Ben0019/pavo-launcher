@@ -31,6 +31,7 @@ final class ScreenRecorderConfig {
     private static final String EXTRA_DEVICE_AUDIO = "sr_device_audio";
     private static final String EXTRA_MIC_AUDIO = "sr_mic_audio";
     private static final String EXTRA_TOUCHES = "sr_touches";
+    private static final String EXTRA_HIDE_CONTROLS = "sr_hide_controls";
     private static final String EXTRA_WIDTH = "sr_width";
     private static final String EXTRA_HEIGHT = "sr_height";
     private static final String EXTRA_DENSITY = "sr_density";
@@ -44,13 +45,14 @@ final class ScreenRecorderConfig {
     final boolean deviceAudio;
     final boolean micAudio;
     final boolean showTouches;
+    final boolean hideControls;
     final int width;
     final int height;
     final int densityDpi;
 
     ScreenRecorderConfig(int mode, int quality, int resolution, int format, int fps,
             int bitrateKbps, boolean deviceAudio, boolean micAudio, boolean showTouches,
-            int width, int height, int densityDpi) {
+            boolean hideControls, int width, int height, int densityDpi) {
         this.mode = mode;
         this.quality = quality;
         this.resolution = resolution;
@@ -60,6 +62,7 @@ final class ScreenRecorderConfig {
         this.deviceAudio = deviceAudio;
         this.micAudio = micAudio;
         this.showTouches = showTouches;
+        this.hideControls = hideControls;
         this.width = even(width);
         this.height = even(height);
         this.densityDpi = Math.max(1, densityDpi);
@@ -135,6 +138,7 @@ final class ScreenRecorderConfig {
         intent.putExtra(EXTRA_DEVICE_AUDIO, deviceAudio);
         intent.putExtra(EXTRA_MIC_AUDIO, micAudio);
         intent.putExtra(EXTRA_TOUCHES, showTouches);
+        intent.putExtra(EXTRA_HIDE_CONTROLS, hideControls);
         intent.putExtra(EXTRA_WIDTH, width);
         intent.putExtra(EXTRA_HEIGHT, height);
         intent.putExtra(EXTRA_DENSITY, densityDpi);
@@ -152,6 +156,7 @@ final class ScreenRecorderConfig {
                 intent.getBooleanExtra(EXTRA_DEVICE_AUDIO, true),
                 intent.getBooleanExtra(EXTRA_MIC_AUDIO, false),
                 intent.getBooleanExtra(EXTRA_TOUCHES, true),
+                intent.getBooleanExtra(EXTRA_HIDE_CONTROLS, true),
                 intent.getIntExtra(EXTRA_WIDTH, 1920),
                 intent.getIntExtra(EXTRA_HEIGHT, 1080),
                 intent.getIntExtra(EXTRA_DENSITY, 369));

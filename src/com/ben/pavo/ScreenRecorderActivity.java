@@ -80,6 +80,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     private boolean deviceAudio = true;
     private boolean micAudio;
     private boolean showTouches = true;
+    private boolean hideControls = true;
 
     private final List<TextView> modeChips = new ArrayList<>();
     private final List<TextView> qualityChips = new ArrayList<>();
@@ -94,6 +95,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     private TextView deviceChip;
     private TextView micChip;
     private TextView touchChip;
+    private TextView controlsChip;
     private TextView status;
     private TextView pathLabel;
     private TextView recordButton;
@@ -323,6 +325,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         deviceAudio = settings.getBoolean("device_audio", deviceAudio);
         micAudio = settings.getBoolean("mic_audio", micAudio);
         showTouches = settings.getBoolean("show_touches", showTouches);
+        hideControls = settings.getBoolean("hide_controls", hideControls);
         if (Build.VERSION.SDK_INT < 34) mode = ScreenRecorderConfig.MODE_FULLSCREEN;
     }
 
@@ -337,6 +340,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 .putBoolean("device_audio", deviceAudio)
                 .putBoolean("mic_audio", micAudio)
                 .putBoolean("show_touches", showTouches)
+                .putBoolean("hide_controls", hideControls)
                 .apply();
     }
 
@@ -709,7 +713,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     }
 
     private View buildAudioSection() {
-        LinearLayout section = section("AUDIO & TOUCHES", "Ingest sound and show interaction points");
+        LinearLayout section = section("AUDIO & CONTROLS", "Sound, touch dots and the floating recording bar");
         deviceChip = toggleRow(section, "Device audio",
                 "Internal media and game sound. Protected apps may stay silent.",
                 deviceAudio, new Runnable() {
@@ -733,6 +737,15 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 showTouches, new Runnable() {
                     @Override public void run() {
                         showTouches = !showTouches;
+                        saveSettings();
+                        updateAll();
+                    }
+                });
+        controlsChip = toggleRow(section, "Hide controls in video",
+                "Floating bar stays on screen for control but is left out of the recording.",
+                hideControls, new Runnable() {
+                    @Override public void run() {
+                        hideControls = !hideControls;
                         saveSettings();
                         updateAll();
                     }
@@ -900,6 +913,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         styleToggle(deviceChip, deviceAudio);
         styleToggle(micChip, micAudio);
         styleToggle(touchChip, showTouches);
+        styleToggle(controlsChip, hideControls);
         if (bitrateBar != null) {
             int progress = Math.max(0, Math.min(BITRATE_MAX - BITRATE_MIN,
                     bitrateKbps - BITRATE_MIN));
@@ -1199,7 +1213,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     private ScreenRecorderConfig buildConfig() {
         int[] dims = resolvedDimensions();
         return new ScreenRecorderConfig(mode, quality, resolution, format, fps,
-                bitrateKbps, deviceAudio, micAudio, showTouches,
+                bitrateKbps, deviceAudio, micAudio, showTouches, hideControls,
                 dims[0], dims[1], realMetrics().densityDpi);
     }
 

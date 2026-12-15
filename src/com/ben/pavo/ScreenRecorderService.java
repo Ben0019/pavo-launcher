@@ -167,7 +167,7 @@ public final class ScreenRecorderService extends Service {
                 @Override public void onToggleDevice() { toggleDeviceAudio(); }
                 @Override public void onToggleMic() { toggleMicAudio(); }
                 @Override public void onScreenshot() { takeScreenshot(); }
-            }, deviceAudioOn, micAudioOn);
+            }, deviceAudioOn, micAudioOn, config.hideControls);
             notificationText = "Recording";
             updateNotification();
             main.removeCallbacks(ticker);
