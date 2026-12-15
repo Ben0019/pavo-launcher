@@ -8,6 +8,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
+import android.media.AudioTimestamp;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
@@ -23,6 +24,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.ShortBuffer;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -40,7 +42,9 @@ final class ScreenRecorderEngine {
 
     private static final String TAG = "AuroraRecorder";
     private static final int SAMPLE_RATE = 48000;
-    private static final int AUDIO_FRAMES = 1024;
+    // 10 ms chunks keep the capture path responsive without over-fragmenting
+    // the encoder input queue.
+    private static final int AUDIO_CHUNK_FRAMES = 480;
     private static final long VIDEO_WAIT_US = 10_000L;
 
     private final Context context;
@@ -62,13 +66,20 @@ final class ScreenRecorderEngine {
     private volatile boolean running;
     private volatile boolean stopRequested;
     private volatile Throwable failure;
-    private volatile long firstVideoUs = -1L;
     private volatile boolean audioEnabled;
     private volatile boolean paused;
     private volatile boolean deviceAudioOn;
     private volatile boolean micAudioOn;
-    private long audioFrames;
-    private boolean audioEos;
+    private long sessionEpochNs;
+    private long videoStartWallUs;
+    private long videoPtsBiasUs;
+    private boolean videoClockSet;
+    private long deviceOriginNs = Long.MIN_VALUE;
+    private long micOriginNs = Long.MIN_VALUE;
+    private long deviceCursorFrames;
+    private long micCursorFrames;
+    private long lastAudioPtsUs;
+    private boolean audioPtsSet;
 
     ScreenRecorderEngine(Context context, ScreenRecorderConfig config,
             MediaProjection projection, Listener listener) {
@@ -107,6 +118,9 @@ final class ScreenRecorderEngine {
                 : new MuxerSink(output, config, audioEnabled);
         running = true;
         try {
+            // Both audio and video timestamps are mapped onto this monotonic
+            // clock, so buffering/startup latency cannot slide the tracks apart.
+            sessionEpochNs = System.nanoTime();
             startAudio();
             videoSurface = videoCodec.createInputSurface();
             try {
@@ -114,6 +128,7 @@ final class ScreenRecorderEngine {
                         Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
             } catch (Throwable ignored) {}
             videoCodec.start();
+            videoStartWallUs = System.nanoTime() / 1000L;
             virtualDisplay = projection.createVirtualDisplay("Pavo recorder",
                     config.width, config.height, config.densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
@@ -249,12 +264,23 @@ final class ScreenRecorderEngine {
                 } else if (index >= 0) {
                     emptyReads = 0L;
                     if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        long first = firstVideoUs;
-                        if (first < 0) {
-                            first = info.presentationTimeUs;
-                            firstVideoUs = first;
+                        long rawUs = info.presentationTimeUs;
+                        if (!videoClockSet) {
+                            videoClockSet = true;
+                            long epochUs = sessionEpochNs / 1000L;
+                            long nowUs = System.nanoTime() / 1000L;
+                            if (rawUs > 1_000_000_000L
+                                    && Math.abs(rawUs - nowUs) < 30_000_000L) {
+                                // Encoder surface timestamps are system monotonic
+                                // microseconds; subtract the session epoch directly.
+                                videoPtsBiasUs = -epochUs;
+                            } else {
+                                // Non-monotonic encoder clock: anchor its first
+                                // frame to the display start on the shared clock.
+                                videoPtsBiasUs = videoStartWallUs - epochUs - rawUs;
+                            }
                         }
-                        long pts = Math.max(0L, info.presentationTimeUs - first);
+                        long pts = Math.max(0L, rawUs + videoPtsBiasUs);
                         ByteBuffer buffer = videoCodec.getOutputBuffer(index);
                         if (buffer != null) {
                             buffer.position(info.offset);
@@ -315,17 +341,7 @@ final class ScreenRecorderEngine {
         }
         if (!config.isAvi()) {
             try {
-                MediaFormat format = MediaFormat.createAudioFormat(config.audioMime(),
-                        SAMPLE_RATE, 2);
-                format.setInteger(MediaFormat.KEY_BIT_RATE,
-                        config.isWebm() ? 160000 : 192000);
-                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32768);
-                if (!config.isWebm()) {
-                    format.setInteger(MediaFormat.KEY_AAC_PROFILE,
-                            MediaCodecInfo.CodecProfileLevel.AACObjectLC);
-                }
-                audioCodec = MediaCodec.createEncoderByType(config.audioMime());
-                audioCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                audioCodec = createAudioCodec();
             } catch (Throwable t) {
                 releaseCodec(audioCodec);
                 audioCodec = null;
@@ -339,6 +355,35 @@ final class ScreenRecorderEngine {
             }
         }
         audioEnabled = true;
+    }
+
+    private MediaCodec createAudioCodec() throws IOException {
+        // Prefer a high-quality bitrate, but fall back to commonly supported
+        // values if a device's encoder rejects it.
+        int[] bitrates = config.isWebm()
+                ? new int[] { 192000, 160000, 128000 }
+                : new int[] { 256000, 192000, 128000 };
+        Throwable last = null;
+        for (int bitrate : bitrates) {
+            MediaCodec codec = null;
+            try {
+                MediaFormat format = MediaFormat.createAudioFormat(config.audioMime(),
+                        SAMPLE_RATE, 2);
+                format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32768);
+                if (!config.isWebm()) {
+                    format.setInteger(MediaFormat.KEY_AAC_PROFILE,
+                            MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                }
+                codec = MediaCodec.createEncoderByType(config.audioMime());
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                return codec;
+            } catch (Throwable t) {
+                last = t;
+                releaseCodec(codec);
+            }
+        }
+        throw new IOException("No audio encoder available", last);
     }
 
     private AudioRecord buildPlaybackRecord() {
@@ -355,9 +400,11 @@ final class ScreenRecorderEngine {
                 .build();
         int min = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        int chunkBytes = AUDIO_CHUNK_FRAMES * 4;
+        int bufferBytes = min > 0 ? min : chunkBytes * 4;
         return new AudioRecord.Builder()
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(Math.max(min * 2, AUDIO_FRAMES * 8))
+                .setBufferSizeInBytes(bufferBytes)
                 .setAudioPlaybackCaptureConfig(capture)
                 .build();
     }
@@ -370,10 +417,12 @@ final class ScreenRecorderEngine {
                 .build();
         int min = AudioRecord.getMinBufferSize(SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int chunkBytes = AUDIO_CHUNK_FRAMES * 2;
+        int bufferBytes = min > 0 ? min : chunkBytes * 4;
         return new AudioRecord.Builder()
                 .setAudioSource(MediaRecorder.AudioSource.MIC)
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(Math.max(min * 2, AUDIO_FRAMES * 4))
+                .setBufferSizeInBytes(bufferBytes)
                 .build();
     }
 
@@ -422,50 +471,105 @@ final class ScreenRecorderEngine {
     }
 
     private void drainAudio() {
-        short[] deviceData = deviceRecord == null ? null : new short[AUDIO_FRAMES * 2];
-        short[] micData = micRecord == null ? null : new short[AUDIO_FRAMES];
-        short[] mixed = new short[AUDIO_FRAMES * 2];
+        int deviceShorts = AUDIO_CHUNK_FRAMES * 2;
+        int micShorts = AUDIO_CHUNK_FRAMES;
+        short[] deviceData = deviceRecord == null ? null : new short[deviceShorts];
+        short[] micData = micRecord == null ? null : new short[micShorts];
+        short[] mixed = new short[deviceShorts];
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         while (running) {
-            if (paused) {
-                try {
-                    if (deviceRecord != null) deviceRecord.read(deviceData, 0, deviceData.length);
-                    if (micRecord != null) micRecord.read(micData, 0, micData.length);
-                } catch (Throwable ignored) {}
-                try { Thread.sleep(8L); } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                continue;
-            }
-            if (!deviceAudioOn && !micAudioOn) {
-                try { Thread.sleep(8L); } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                continue;
-            }
-            int frames;
+            int deviceFrames = 0;
+            int micFrames = 0;
+            long deviceStartFrame = 0L;
+            long micStartFrame = 0L;
             try {
-                frames = readAudio(deviceData, micData, mixed);
+                if (deviceRecord != null) {
+                    int got = deviceRecord.read(deviceData, 0, deviceShorts,
+                            AudioRecord.READ_BLOCKING);
+                    if (got >= 2) {
+                        deviceStartFrame = deviceCursorFrames;
+                        deviceFrames = got / 2;
+                        deviceCursorFrames += deviceFrames;
+                        if (deviceOriginNs == Long.MIN_VALUE) {
+                            deviceOriginNs = resolveOrigin(deviceRecord,
+                                    deviceStartFrame, deviceFrames);
+                        }
+                    } else if (got < 0 && running) {
+                        Log.w(TAG, "device audio read error " + got);
+                    }
+                }
+                if (micRecord != null) {
+                    int got = micRecord.read(micData, 0, micShorts,
+                            AudioRecord.READ_BLOCKING);
+                    if (got > 0) {
+                        micStartFrame = micCursorFrames;
+                        micFrames = got;
+                        micCursorFrames += micFrames;
+                        if (micOriginNs == Long.MIN_VALUE) {
+                            micOriginNs = resolveOrigin(micRecord,
+                                    micStartFrame, micFrames);
+                        }
+                    } else if (got < 0 && running) {
+                        Log.w(TAG, "mic audio read error " + got);
+                    }
+                }
             } catch (Throwable t) {
-                failure = t;
-                running = false;
+                if (running) {
+                    failure = t;
+                    running = false;
+                }
                 break;
             }
-            if (frames <= 0) {
-                try { Thread.sleep(4L); } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
+            if (!running) break;
+
+            boolean useDevice = deviceAudioOn && deviceData != null && deviceFrames > 0;
+            boolean useMic = micAudioOn && micData != null && micFrames > 0;
+            if (deviceFrames <= 0 && micFrames <= 0) continue;
+            // Keep draining the records while paused or muted so their buffers
+            // stay fresh and resuming picks up current audio, not stale data.
+            // Write silence for that span so the audio track stays continuous
+            // and in sync with the frozen picture.
+            boolean silence = paused || (!useDevice && !useMic);
+            int frames;
+            long refOrigin;
+            long refStart;
+            if (silence) {
+                if (deviceFrames > 0) {
+                    frames = deviceFrames;
+                    refOrigin = deviceOriginNs;
+                    refStart = deviceStartFrame;
+                } else {
+                    frames = micFrames;
+                    refOrigin = micOriginNs;
+                    refStart = micStartFrame;
                 }
-                continue;
+            } else {
+                frames = useDevice && useMic
+                        ? Math.min(deviceFrames, micFrames)
+                        : useDevice ? deviceFrames : micFrames;
+                refOrigin = useDevice ? deviceOriginNs : micOriginNs;
+                refStart = useDevice ? deviceStartFrame : micStartFrame;
             }
-            long pts = audioFrames * 1000000L / SAMPLE_RATE;
+            if (frames <= 0) continue;
+            if (frames > AUDIO_CHUNK_FRAMES) frames = AUDIO_CHUNK_FRAMES;
+            if (silence) {
+                java.util.Arrays.fill(mixed, 0, frames * 2, (short) 0);
+            } else {
+                mixAudio(deviceData, micData, mixed, frames, useDevice, useMic);
+            }
+
+            if (refOrigin == Long.MIN_VALUE) refOrigin = sessionEpochNs;
+            long pts = (refOrigin + framesToNs(refStart) - sessionEpochNs) / 1000L;
+            if (pts < 0L) pts = 0L;
+            if (audioPtsSet && pts <= lastAudioPtsUs) pts = lastAudioPtsUs + 1L;
+            lastAudioPtsUs = pts;
+            audioPtsSet = true;
+
             try {
                 if (config.isAvi()) {
                     sink.writePcm(mixed, frames, pts);
                 } else {
-                    encodeAudio(mixed, frames, pts);
+                    encodeAudio(mixed, frames, pts, info);
                     drainAudioEncoder(info, false);
                 }
             } catch (Throwable t) {
@@ -473,15 +577,13 @@ final class ScreenRecorderEngine {
                 running = false;
                 break;
             }
-            audioFrames += frames;
         }
 
         stopRecord(deviceRecord);
         stopRecord(micRecord);
         if (audioCodec != null) {
             try {
-                long pts = audioFrames * 1000000L / SAMPLE_RATE;
-                feedAudioEos(pts);
+                feedAudioEos(lastAudioPtsUs + 1000L);
                 drainAudioEncoder(info, true);
             } catch (Throwable t) {
                 if (failure == null) failure = t;
@@ -489,22 +591,34 @@ final class ScreenRecorderEngine {
         }
     }
 
-    private int readAudio(short[] deviceData, short[] micData, short[] mixed) {
-        boolean useDevice = deviceAudioOn && deviceData != null;
-        boolean useMic = micAudioOn && micData != null;
-        if (!useDevice && !useMic) return 0;
-        int frames = AUDIO_FRAMES;
-        if (useDevice) {
-            int got = deviceRecord.read(deviceData, 0, deviceData.length);
-            frames = got > 1 ? got / 2 : 0;
-        }
-        if (useMic) {
-            int got = micRecord.read(micData, 0, micData.length);
-            int micFrames = Math.max(0, got);
-            frames = useDevice ? Math.min(frames, micFrames) : micFrames;
-        }
-        if (frames <= 0) return 0;
-        if (frames > AUDIO_FRAMES) frames = AUDIO_FRAMES;
+    /**
+     * Maps a record's sample position onto the monotonic clock using the
+     * hardware capture timestamp.  The returned value is the monotonic time of
+     * the record's first sample; if timestamps are unavailable we fall back to
+     * the caller's wall time minus the consumed duration.
+     */
+    private static long resolveOrigin(AudioRecord record, long startFrame,
+            int frames) {
+        AudioTimestamp ts = new AudioTimestamp();
+        try {
+            if (record.getTimestamp(ts, AudioTimestamp.TIMEBASE_MONOTONIC)
+                    == AudioRecord.SUCCESS && ts.nanoTime > 0L && ts.framePosition >= 0L) {
+                long origin = ts.nanoTime - framesToNs(ts.framePosition);
+                long now = System.nanoTime();
+                if (origin <= now && now - origin < 10_000_000_000L) {
+                    return origin;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return System.nanoTime() - framesToNs(startFrame + frames);
+    }
+
+    private static long framesToNs(long frames) {
+        return frames * 1_000_000_000L / SAMPLE_RATE;
+    }
+
+    private void mixAudio(short[] deviceData, short[] micData, short[] mixed,
+            int frames, boolean useDevice, boolean useMic) {
         for (int i = 0; i < frames; i++) {
             int left = 0;
             int right = 0;
@@ -520,19 +634,36 @@ final class ScreenRecorderEngine {
             mixed[i * 2] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, left));
             mixed[i * 2 + 1] = (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, right));
         }
-        return frames;
     }
 
-    private void encodeAudio(short[] pcm, int frames, long ptsUs) throws IOException {
+    private void encodeAudio(short[] pcm, int frames, long ptsUs,
+            MediaCodec.BufferInfo info) throws IOException {
         if (audioCodec == null) return;
-        int index = audioCodec.dequeueInputBuffer(10000L);
+        int index = -1;
+        long deadline = System.nanoTime() + 250_000_000L;
+        while (running && index < 0) {
+            index = audioCodec.dequeueInputBuffer(10_000L);
+            if (index < 0) {
+                // Keep output flowing so the encoder never blocks its input
+                // queue; losing a chunk here is worse than a short wait.
+                drainAudioEncoder(info, false);
+                if (System.nanoTime() > deadline) {
+                    Log.w(TAG, "audio encoder input stalled");
+                    return;
+                }
+            }
+        }
         if (index < 0) return;
         ByteBuffer input = audioCodec.getInputBuffer(index);
-        if (input == null) return;
+        if (input == null) {
+            audioCodec.queueInputBuffer(index, 0, 0, ptsUs, 0);
+            return;
+        }
         input.clear();
         input.order(ByteOrder.LITTLE_ENDIAN);
         int samples = frames * 2;
-        for (int i = 0; i < samples; i++) input.putShort(pcm[i]);
+        ShortBuffer shorts = input.asShortBuffer();
+        shorts.put(pcm, 0, samples);
         int bytes = samples * 2;
         audioCodec.queueInputBuffer(index, 0, bytes, ptsUs, 0);
     }
