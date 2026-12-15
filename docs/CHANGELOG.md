@@ -2,6 +2,14 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.53 — 15 Dec 2026
+
+### Screen Recorder
+
+- Device audio is clearer: MP4 recordings use higher-quality AAC audio and WebM recordings use higher-quality Opus audio.
+- Internal audio stays in sync with the picture, including after pausing, resuming or muting audio mid-recording.
+- Audio capture starts faster and keeps recording smoothly when the encoder is briefly busy, without dropping chunks or replaying stale audio.
+
 ## 1.0.52 — 15 Dec 2026
 
 ### Screen Recorder
