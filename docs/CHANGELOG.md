@@ -2,6 +2,13 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.54 — 15 Dec 2026
+
+### Performance Tuner
+
+- Added a Custom preset to the tuner's preset row. Tap it to save and reuse your own tuned clocks; tuning from Stock or Custom updates Custom without changing the other presets.
+- Custom is available in Quick Controls' Perf card alongside Small, Medium, Large and Stock.
+
 ## 1.0.53 — 15 Dec 2026
 
 ### Screen Recorder
