@@ -10,8 +10,11 @@ final class PerfProfiles {
     static final String MEDIUM = "MEDIUM";
     static final String LARGE = "LARGE";
     static final String STOCK = "STOCK";
+    static final String CUSTOM = "CUSTOM";
 
     static final String[] NAMES = {SMALL, MEDIUM, LARGE, STOCK};
+    /** Preset chips shown by the tuner and quick controls, including the saved custom preset. */
+    static final String[] PRESETS = {SMALL, MEDIUM, LARGE, STOCK, CUSTOM};
 
     static final class Spec {
         final String name;
@@ -111,6 +114,11 @@ final class PerfProfiles {
 
     static boolean isProfile(String name) {
         for (String n : NAMES) if (n.equals(name)) return true;
+        return false;
+    }
+
+    static boolean isPreset(String name) {
+        for (String n : PRESETS) if (n.equals(name)) return true;
         return false;
     }
 }

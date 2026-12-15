@@ -327,9 +327,15 @@ final class QuickPanelView extends FrameLayout {
         perf.addView(sectionLabel("PERF"));
 
         String selected = currentPerf();
-        for (String name : PerfProfiles.NAMES) {
-            final String profile = name;
-            TextView chip = chip(Loc.s(context, name), true);
+        String[] presets = PerfProfiles.PRESETS;
+        for (int i = 0; i < presets.length; i++) {
+            final String profile = presets[i];
+            TextView chip = chip(Loc.s(context, profile), true);
+            chip.setMinHeight(0);
+            chip.setPadding(Ui.dp(context, 1), 0, Ui.dp(context, 1), 0);
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            chip.setAutoSizeTextTypeUniformWithConfiguration(
+                    4, 7, 1, TypedValue.COMPLEX_UNIT_SP);
             chip.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -338,14 +344,14 @@ final class QuickPanelView extends FrameLayout {
                 }
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 0, 1f);
-            lp.bottomMargin = Ui.dp(context, 4);
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            lp.bottomMargin = i == presets.length - 1 ? 0 : Ui.dp(context, 2);
             lp.gravity = Gravity.CENTER_HORIZONTAL;
             perf.addView(chip, lp);
             registerNav(chip);
             perfChips.add(chip);
-            perfNames.add(name);
-            if (name.equals(selected)) styleProfileChip(chip, profile, true);
+            perfNames.add(profile);
+            if (profile.equals(selected)) styleProfileChip(chip, profile, true);
         }
     }
 
@@ -912,14 +918,31 @@ final class QuickPanelView extends FrameLayout {
             public void run() {
                 try {
                     PerfTuner.State state = PerfTuner.readState(context);
-                    PerfProfiles.Spec factory = PerfProfiles.get(name, state);
+                    boolean custom = PerfProfiles.CUSTOM.equals(name);
                     TuneStore store = new TuneStore(context);
-                    TuneConfig stored = store.preset(name);
-                    int p0Max = stored != null ? stored.p0Max : factory.p0Max;
+                    TuneConfig stored;
+                    if (custom) {
+                        stored = store.custom();
+                        if (stored == null) {
+                            // First use starts from whichever tuning is active.
+                            stored = store.global();
+                        }
+                        if (stored == null && state != null) {
+                            stored = TuneConfig.fromState(state);
+                        }
+                    } else {
+                        stored = store.preset(name);
+                    }
+                    PerfProfiles.Spec factory = PerfProfiles.get(
+                            custom ? PerfProfiles.MEDIUM : name, state);
+                    int p0Max = stored != null && stored.p0Max > 0
+                            ? stored.p0Max : factory.p0Max;
                     int p0Min = stored != null ? stored.p0Min : factory.p0Min;
-                    int p6Max = stored != null ? stored.p6Max : factory.p6Max;
+                    int p6Max = stored != null && stored.p6Max > 0
+                            ? stored.p6Max : factory.p6Max;
                     int p6Min = stored != null ? stored.p6Min : factory.p6Min;
-                    int gpuMax = stored != null ? stored.gpuMax : factory.gpuMax;
+                    int gpuMax = stored != null && stored.gpuMax > 0
+                            ? stored.gpuMax : factory.gpuMax;
                     int gpuMin = stored != null ? stored.gpuMin : factory.gpuMin;
                     String gov = stored != null && stored.p0Gov != null
                             && !stored.p0Gov.isEmpty() ? stored.p0Gov : factory.governor;
@@ -941,6 +964,9 @@ final class QuickPanelView extends FrameLayout {
                     cfg.gpuMin = gpuMin;
                     cfg.p0Gov = gov;
                     cfg.p6Gov = gov;
+                    if (custom && stored != null) {
+                        cfg.performanceMode = stored.performanceMode;
+                    }
                     cfg.profile = name;
                     store.setGlobal(cfg);
                     PerfTuneService.start(context);
@@ -1048,9 +1074,9 @@ final class QuickPanelView extends FrameLayout {
         try {
             TuneStore store = new TuneStore(context);
             TuneConfig global = store.global();
-            if (global != null && global.profile != null
-                    && PerfProfiles.isProfile(global.profile)) {
-                return global.profile;
+            if (global != null && global.profile != null) {
+                String profile = global.profile.toUpperCase(Locale.US);
+                if (PerfProfiles.isPreset(profile)) return profile;
             }
         } catch (Throwable ignored) {
         }

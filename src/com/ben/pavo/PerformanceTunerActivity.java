@@ -173,8 +173,8 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     private TextView fanDetail;
     private SeekBar fanSeek;
     private TextView fanValue;
-    private final TextView[] profileChips = new TextView[4];
-    private final String[] profileNames = {"SMALL", "MEDIUM", "LARGE", "STOCK"};
+    private final TextView[] profileChips = new TextView[PerfProfiles.PRESETS.length];
+    private final String[] profileNames = PerfProfiles.PRESETS;
     private final TextView[] fanChips = new TextView[5];
     private CpuCard efficiencyCard;
     private CpuCard performanceCard;
@@ -907,15 +907,20 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             chip.setGravity(Gravity.CENTER);
             chip.setLineSpacing(dp(2), 1f);
             chip.setPadding(dp(4), dp(7), dp(4), dp(7));
+            chip.setMaxLines(2);
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            chip.setAutoSizeTextTypeUniformWithConfiguration(
+                    6, 10, 1, TypedValue.COMPLEX_UNIT_SP);
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     Haptics.click(v);
                     if (PerfProfiles.STOCK.equals(name)) applyStock();
+                    else if (PerfProfiles.CUSTOM.equals(name)) applyCustom();
                     else applyProfile(name);
                 }
             });
-            if (!PerfProfiles.STOCK.equals(name)) {
+            if (PerfProfiles.isProfile(name) && !PerfProfiles.STOCK.equals(name)) {
                 chip.setLongClickable(true);
                 chip.setOnLongClickListener(new View.OnLongClickListener() {
                     @Override
@@ -1942,45 +1947,81 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     }
 
     private void applyProfile(String name) {
-        selectedProfile = name;
-        markProfileChips();
-        profileStatus.setText(Loc.s(this, name) + " " + Loc.s(this, "APPLIED"));
-        styleProfileStatus(name);
         final PerfProfiles.Spec factory = PerfProfiles.get(name, state);
         final TuneConfig stored = tuneStore != null ? tuneStore.preset(name) : null;
-        final int p0Max = stored != null ? stored.p0Max : factory.p0Max;
+        applyResolvedProfile(name, stored, factory, true);
+    }
+
+    /** Applies the saved custom preset, seeding it from the current setup on first use. */
+    private void applyCustom() {
+        TuneConfig stored = tuneStore != null ? tuneStore.custom() : null;
+        if (stored == null && tuneStore != null) {
+            TuneConfig global = tuneStore.global();
+            if (global != null && PerfProfiles.CUSTOM.equals(global.profile)) {
+                stored = global;
+            }
+        }
+        if (stored == null) {
+            stored = contextConfig != null ? contextConfig.copy()
+                    : (state != null ? TuneConfig.fromState(state) : new TuneConfig());
+        }
+        final TuneConfig custom = stored.copy();
+        custom.profile = PerfProfiles.CUSTOM;
+        final PerfProfiles.Spec fallback = PerfProfiles.get(PerfProfiles.MEDIUM, state);
+        applyResolvedProfile(PerfProfiles.CUSTOM, custom, fallback, false);
+    }
+
+    private void applyResolvedProfile(final String name, TuneConfig stored,
+            PerfProfiles.Spec factory, final boolean saveNamedPreset) {
+        selectedProfile = name;
+        markProfileChips();
+        updateProfileStatus();
+        final int p0Max = stored != null && stored.p0Max > 0 ? stored.p0Max : factory.p0Max;
         final int p0Min = stored != null ? stored.p0Min : factory.p0Min;
-        final int p6Max = stored != null ? stored.p6Max : factory.p6Max;
+        final int p6Max = stored != null && stored.p6Max > 0 ? stored.p6Max : factory.p6Max;
         final int p6Min = stored != null ? stored.p6Min : factory.p6Min;
-        final int gpuMax = stored != null ? stored.gpuMax : factory.gpuMax;
+        final int gpuMax = stored != null && stored.gpuMax > 0 ? stored.gpuMax : factory.gpuMax;
         final int gpuMin = stored != null ? stored.gpuMin : factory.gpuMin;
         final String governor = stored != null && stored.p0Gov != null
                 && !stored.p0Gov.isEmpty() ? stored.p0Gov : factory.governor;
         final int perfMode = stored != null ? stored.performanceMode : factory.performanceMode;
         if (state != null) {
-            applySliderTargets(state.efficiency, p0Max);
-            applySliderTargets(state.performance, p6Max);
-            applySliderTargets(state.gpu, gpuMax);
-            state.efficiency.min = p0Min;
-            state.performance.min = p6Min;
-            state.efficiency.governor = governor;
-            state.performance.governor = governor;
-            state.gpu.min = gpuMin;
+            if (state.efficiency != null) {
+                applySliderTargets(state.efficiency, p0Max);
+                state.efficiency.min = p0Min;
+                state.efficiency.governor = governor;
+            }
+            if (state.performance != null) {
+                applySliderTargets(state.performance, p6Max);
+                state.performance.min = p6Min;
+                state.performance.governor = governor;
+            }
+            if (state.gpu != null) {
+                applySliderTargets(state.gpu, gpuMax);
+                state.gpu.min = gpuMin;
+            }
             state.performanceMode = perfMode;
             if (contextConfig != null) {
                 contextConfig.performanceMode = perfMode;
             }
             saveCurrentConfig();
             if (tuneStore != null && contextConfig != null) {
-                tuneStore.setPreset(name, contextConfig);
+                if (saveNamedPreset) tuneStore.setPreset(name, contextConfig);
+                else if (PerfProfiles.CUSTOM.equals(name)) {
+                    tuneStore.setCustom(contextConfig);
+                }
             }
             startHold();
+        } else if (tuneStore != null && stored != null
+                && PerfProfiles.CUSTOM.equals(name)) {
+            tuneStore.setCustom(stored);
         }
         io.execute(new Runnable() {
             @Override
             public void run() {
                 PerfTuner.State s = state != null ? state : PerfTuner.readState(
                         PerformanceTunerActivity.this);
+                if (s == null) return;
                 // Do not write performance_mode: the Odin's fan daemon reacts to it
                 // by switching fan_mode to 0 (off). The tuner drives CPU/GPU
                 // directly, and the fan keeps its own mode.
@@ -2043,10 +2084,23 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         for (int i = 0; i < profileNames.length && i < profileChips.length; i++) {
             TextView chip = profileChips[i];
             if (chip == null) continue;
-            PerfProfiles.Spec spec = PerfProfiles.get(profileNames[i], state);
-            TuneConfig stored = tuneStore == null ? null : tuneStore.preset(profileNames[i]);
-            int p0 = stored != null ? stored.p0Max : spec.p0Max;
-            int p6 = stored != null ? stored.p6Max : spec.p6Max;
+            String name = profileNames[i];
+            boolean custom = PerfProfiles.CUSTOM.equals(name);
+            PerfProfiles.Spec spec = custom ? null : PerfProfiles.get(name, state);
+            TuneConfig stored;
+            if (custom) {
+                stored = tuneStore == null ? null : tuneStore.custom();
+                if (stored == null && tuneStore != null) {
+                    TuneConfig global = tuneStore.global();
+                    if (global != null && PerfProfiles.CUSTOM.equals(global.profile)) {
+                        stored = global;
+                    }
+                }
+            } else {
+                stored = tuneStore == null ? null : tuneStore.preset(name);
+            }
+            int p0 = stored != null ? stored.p0Max : (spec != null ? spec.p0Max : 0);
+            int p6 = stored != null ? stored.p6Max : (spec != null ? spec.p6Max : 0);
             String sub;
             if (p0 <= 0 && p6 <= 0) {
                 sub = "\u2014";
@@ -2055,7 +2109,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
                         p0 / 1000000f, p6 / 1000000f,
                         Loc.s(this, "GHz"));
             }
-            chip.setText(Loc.s(this, profileNames[i]) + "\n" + sub);
+            chip.setText(Loc.s(this, name) + "\n" + sub);
         }
     }
 
@@ -2078,27 +2132,25 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     }
 
     private void markCustom() {
-        // Editing while a named preset is active updates that preset's own
-        // default instead of forking into a CUSTOM profile. STOCK stays a
-        // read-only factory reset target.
+        // Editing a factory preset updates that preset's own default. STOCK
+        // stays a read-only factory reset target, so tuning from it forks into
+        // the saved CUSTOM preset instead.
         if (PerfProfiles.isProfile(selectedProfile)
                 && !PerfProfiles.STOCK.equals(selectedProfile)) {
             saveCurrentConfig();
             if (tuneStore != null && contextConfig != null) {
                 tuneStore.setPreset(selectedProfile, contextConfig);
             }
-            updateProfileLabels();
-            markProfileChips();
-            updateProfileStatus();
-            return;
+        } else {
+            selectedProfile = PerfProfiles.CUSTOM;
+            saveCurrentConfig();
+            if (tuneStore != null && contextConfig != null) {
+                tuneStore.setCustom(contextConfig);
+            }
         }
-        selectedProfile = "";
+        updateProfileLabels();
         markProfileChips();
-        if (profileStatus != null) {
-            profileStatus.setText("CUSTOM");
-            styleProfileStatus("CUSTOM");
-        }
-        saveCurrentConfig();
+        updateProfileStatus();
     }
 
     private void markProfileChips() {
