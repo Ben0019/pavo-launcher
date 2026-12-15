@@ -2,6 +2,13 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.52 — 15 Dec 2026
+
+### Screen Recorder
+
+- New Hide controls in video switch under Audio & Controls, on by default. The floating recording bar stays on screen for pause, stop and audio controls but is left out of the saved video.
+- The floating recording bar uses translated labels and fits them inside the buttons.
+
 ## 1.0.51 — 11 Dec 2026
 
 ### Other tuners
