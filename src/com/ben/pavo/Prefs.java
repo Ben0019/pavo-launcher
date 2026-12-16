@@ -20,7 +20,10 @@ final class Prefs {
     static final int DOCK_HIDDEN = 3;
 
     static final String DEFAULT_CONTROLLER_RAW = "BTN_Z";
-    static final String DEFAULT_DRAWER_RAW = "BTN_C";
+    /** Feature shortcut used when the floating (sideview) drawer is turned on. */
+    static final String DRAWER_SHORTCUT = "BTN_C";
+    /** Fresh installs leave the floating drawer unbound until setup enables it. */
+    static final String DEFAULT_DRAWER_RAW = "";
 
     private final SharedPreferences sp;
 
@@ -630,8 +633,7 @@ final class Prefs {
         sp.edit().putString("fan_curve", v == null ? FanCurve.DEFAULT : v).apply();
     }
 
-    int rgbMode() { return clamp(sp.getInt("rgb_mode", RgbControl.MODE_OFF), 0, 6); }
-    int rgbColor() { return sp.getInt("rgb_color", 0xFF2BE0D8); }
+    int rgbMode() { return clamp(sp.getInt("rgb_mode", RgbControl.MODE_OFF), 0, 6); }    int rgbColor() { return sp.getInt("rgb_color", 0xFF2BE0D8); }
     int rgbBrightness() { return clamp(sp.getInt("rgb_brightness", 50), 1, 100); }
     int rgbSpeed() { return clamp(sp.getInt("rgb_speed", 100), 10, 300); }
     boolean rgbLeft() { return sp.getBoolean("rgb_left", true); }
@@ -646,6 +648,14 @@ final class Prefs {
     }
     void setRgbLeft(boolean v) { sp.edit().putBoolean("rgb_left", v).apply(); }
     void setRgbRight(boolean v) { sp.edit().putBoolean("rgb_right", v).apply(); }
+
+    /**
+     * Feature switch for the RGB app. Fresh installs leave the stick rings
+     * dark until setup or the RGB app turns them on explicitly.
+     */
+    boolean rgbEnabled() { return sp.getBoolean("rgb_enabled", false); }
+
+    void setRgbEnabled(boolean v) { sp.edit().putBoolean("rgb_enabled", v).apply(); }
 
     /**
      * Per-stick mode and colour. Builds without the new keys migrate from the
@@ -771,14 +781,14 @@ final class Prefs {
     }
 
     /** Master switch for Pavo's fan control: off leaves the fan to the firmware. */
-    boolean fanControlEnabled() { return sp.getBoolean("fan_control_enabled", true); }
+    boolean fanControlEnabled() { return sp.getBoolean("fan_control_enabled", false); }
 
     void setFanControlEnabled(boolean value) {
         sp.edit().putBoolean("fan_control_enabled", value).apply();
     }
 
     /** Master switch for the clock-cap hold and per-app tuner services. */
-    boolean tunerServicesEnabled() { return sp.getBoolean("tuner_services_enabled", true); }
+    boolean tunerServicesEnabled() { return sp.getBoolean("tuner_services_enabled", false); }
 
     void setTunerServicesEnabled(boolean value) {
         sp.edit().putBoolean("tuner_services_enabled", value).apply();
@@ -1011,6 +1021,15 @@ final class Prefs {
     }
     void setPerfControllerRaw(String key) {
         sp.edit().putString("perf_controller_raw", key == null ? "" : key).apply();
+    }
+    int iconShape() {
+        int v = Math.max(0, Math.min(IconShape.COUNT - 1, sp.getInt("icon_shape", 0)));
+        IconShape.current = v;
+        return v;
+    }
+    void setIconShape(int v) {
+        IconShape.current = v;
+        sp.edit().putInt("icon_shape", v).apply();
     }
     void setIconPack(String v) {
         sp.edit().putString("icon_pack", v == null ? "" : v).apply();

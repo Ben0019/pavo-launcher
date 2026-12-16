@@ -3,9 +3,9 @@ package com.ben.pavo;
 import android.content.Context;
 
 /**
- * First-run defaults: the Balanced tuner profile and Smart fan control.
- * Applied once, so a fresh install starts from a sensible, quiet setup instead
- * of stock clocks with the fan left to the firmware.
+ * First-run defaults. Everything optional ships off: the Balanced tuner profile
+ * and Smart fan are only applied when setup (or the user) turned those features
+ * on. A stock install therefore keeps Odin's own clocks and fan curve.
  */
 final class Defaults {
 
@@ -16,7 +16,6 @@ final class Defaults {
         Context app = context.getApplicationContext();
         Prefs prefs = new Prefs(app);
         boolean fresh = !prefs.defaultsApplied();
-        prefs.setFanAppMode(PerfTuner.FAN_SMART);
         prefs.setDefaultsApplied(true);
         if (fresh) {
             // A fresh install follows the wallpaper that is already on the
@@ -25,6 +24,17 @@ final class Defaults {
         }
         // Odin's background whitelist keeps the overlay and services alive.
         OdinWhitelist.ensure(app);
+        if (prefs.fanControlEnabled()) {
+            prefs.setFanAppMode(PerfTuner.FAN_SMART);
+        }
+        if (prefs.tunerServicesEnabled()) applyTuning(app);
+    }
+
+    /** Applies the Balanced clock caps and records them as the saved preset. */
+    static void applyTuning(Context context) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        Prefs prefs = new Prefs(app);
         // PServer can still be coming up on the very first launch; make sure the
         // channel exists, then apply and re-apply once it has settled.
         PerfTuner.preparePServer();

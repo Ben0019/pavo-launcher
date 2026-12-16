@@ -1085,7 +1085,9 @@ public final class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         installDefaultPrefs();
+        installFeatureDefaults();
         prefs = new Prefs(this);
+        prefs.iconShape();
         Updater.refreshState(this);
         Updater.checkDaily(this);
         if (getIntent() != null
@@ -1585,22 +1587,27 @@ public final class MainActivity extends Activity {
                 DeviceProfile.refreshWithPServer(MainActivity.this);
             }
         }, "device-probe").start();
-        if (new TuneStore(this).hasOverrides()) PerAppTuneService.start(this);
+        // The tuner services only run when their master switch is on; a fresh
+        // install leaves it off and writes no clock values at all.
+        boolean tunerOn = prefs.tunerServicesEnabled();
+        if (tunerOn && new TuneStore(this).hasOverrides()) PerAppTuneService.start(this);
         // Keep the saved clock caps applied while HOLD is on: the vendor daemon
         // restores stock clocks under load otherwise.
-        if (prefs.perfHoldEnabled()) PerfTuneService.start(this);
+        if (tunerOn && prefs.perfHoldEnabled()) PerfTuneService.start(this);
         // Re-arm the background fan control after an update, a reboot or a
         // process kill; otherwise the curve only comes back when Fan Control
-        // is opened by hand.
-        if (new FanProfileStore(this).hasOverrides()) {
-            PerAppFanService.start(this);
-        } else if (prefs.fanAppMode() == FanActivity.MODE_CURVE
-                || prefs.fanAppMode() == FanActivity.MODE_HOLD
-                || FanCurve.isPresetMode(prefs.fanAppMode())
-                || prefs.fanAppMode() == PerfTuner.FAN_SMART) {
-            // Smart is driven by our own controller too, so it needs the service
-            // running from the first launch, not only after Fan Control is opened.
-            FanControl.start(this);
+        // is opened by hand. With fan control off the blower stays with Odin.
+        if (prefs.fanControlEnabled()) {
+            if (new FanProfileStore(this).hasOverrides()) {
+                PerAppFanService.start(this);
+            } else if (prefs.fanAppMode() == FanActivity.MODE_CURVE
+                    || prefs.fanAppMode() == FanActivity.MODE_HOLD
+                    || FanCurve.isPresetMode(prefs.fanAppMode())
+                    || prefs.fanAppMode() == PerfTuner.FAN_SMART) {
+                // Smart is driven by our own controller too, so it needs the service
+                // running from the first launch, not only after Fan Control is opened.
+                FanControl.start(this);
+            }
         }
         // The charge guard lives in a service as well; re-arm it here so an
         // update or a process kill never lets the pack charge past the limit.
@@ -4771,6 +4778,12 @@ public final class MainActivity extends Activity {
         final PackageManager pm = getPackageManager();
         final int iconPx = Ui.dp(this, 40);
 
+        addIconSectionHeader(list, "ICON SHAPE");
+        int currentShape = prefs.iconShape();
+        for (int s = 0; s < IconShape.COUNT; s++) {
+            addIconShapeRow(list, s, s == currentShape, dialog, iconPx);
+        }
+        addIconSectionHeader(list, "ICON PACKS");
         addIconPackRow(list, null, "System default", null, current.isEmpty(), dialog, pm, iconPx);
         for (final IconPack.Pack pack : packs) {
             addIconPackRow(list, pack.pkg, pack.label, pack.icon,
@@ -4791,7 +4804,7 @@ public final class MainActivity extends Activity {
         int screenDp = Math.round(getResources().getDisplayMetrics().heightPixels
                 / getResources().getDisplayMetrics().density);
         float packsHeight = Math.min(0.78f,
-                (packs.size() * 56f + 190f) / Math.max(1, screenDp));
+                ((packs.size() + IconShape.COUNT) * 56f + 250f) / Math.max(1, screenDp));
         showGlassDialog(dialog, glass, backdrop, 480, packsHeight);
         dialog.show();
         attachCardListController(dialog, glass, glass, new RowSource() {
@@ -4801,6 +4814,65 @@ public final class MainActivity extends Activity {
                 return out;
             }
         }, null, null);
+    }
+
+    private void addIconSectionHeader(LinearLayout list, String text) {
+        TextView header = new LTextView(this);
+        header.setText(text);
+        header.setTextColor(0x99FFFFFF);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        header.setLetterSpacing(0.12f);
+        header.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 4));
+        list.addView(header);
+    }
+
+    private void addIconShapeRow(LinearLayout list, final int shape, boolean selected,
+                                 final Dialog dialog, int iconPx) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+        row.setBackground(Ui.ripple(this, Ui.dpf(this, 14)));
+        row.setClickable(true);
+
+        Bitmap preview = Bitmap.createBitmap(iconPx, iconPx, Bitmap.Config.ARGB_8888);
+        Canvas pc = new Canvas(preview);
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setColor(wallpaper.accent());
+        fill.setAlpha(220);
+        float inset = iconPx * 0.06f;
+        pc.translate(inset, inset);
+        float side = iconPx - 2 * inset;
+        pc.drawPath(IconShape.path(shape, side), fill);
+        ImageView icon = new ImageView(this);
+        icon.setImageBitmap(preview);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(iconPx, iconPx);
+        ilp.rightMargin = Ui.dp(this, 12);
+        row.addView(icon, ilp);
+
+        TextView name = new LTextView(this);
+        name.setText(IconShape.name(shape));
+        name.setTextColor(0xFFF2F4F8);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        row.addView(name, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView check = new LTextView(this);
+        check.setText(selected ? "\u2713" : "");
+        check.setTextColor(0xFF7CF7C4);
+        check.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        row.addView(check);
+
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+                prefs.setIconShape(shape);
+                refreshVisible();
+            }
+        });
+        list.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void addIconPackRow(LinearLayout list, final String pkg, String label,
@@ -6553,6 +6625,10 @@ public final class MainActivity extends Activity {
         String fallback = item.type == Item.TYPE_WEB ? item.title : (e != null ? e.label : item.pkg);
         String label = store.labelFor(item, fallback);
         Bitmap custom = store.iconFor(item);
+        if (custom != null && item.type == Item.TYPE_WEB) {
+            Bitmap uniform = Apps.uniformShortcutIcon(custom, Ui.dp(this, 72));
+            if (uniform != null) custom = uniform;
+        }
         if (custom == null && item.type == Item.TYPE_APP && iconPack != null) {
             custom = iconPack.iconFor(item.pkg, item.cls);
         }
@@ -9352,6 +9428,12 @@ public final class MainActivity extends Activity {
                 showWebDialog();
             }
         }));
+        entries.add(new Menu.Entry("Add intent shortcut", new Runnable() {
+            @Override
+            public void run() {
+                showIntentShortcutDialog();
+            }
+        }));
         entries.add(new Menu.Entry("Change wallpaper", new Runnable() {
             @Override
             public void run() {
@@ -10021,6 +10103,15 @@ public final class MainActivity extends Activity {
     }
 
     private void showWebDialog() {
+        showShortcutDialog(false);
+    }
+
+    private void showIntentShortcutDialog() {
+        showShortcutDialog(true);
+    }
+
+    /** Accepts either a normal URL or an Android intent: URI for a home shortcut. */
+    private void showShortcutDialog(final boolean intentShortcut) {
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
@@ -10031,7 +10122,7 @@ public final class MainActivity extends Activity {
         panel.setPadding(Ui.dp(this, 22), Ui.dp(this, 18), Ui.dp(this, 22), Ui.dp(this, 16));
 
         TextView title = new LTextView(this);
-        title.setText("New web shortcut");
+        title.setText(intentShortcut ? "New intent shortcut" : "New web shortcut");
         title.setTextColor(0xFFF2F4F8);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         panel.addView(title);
@@ -10052,9 +10143,9 @@ public final class MainActivity extends Activity {
         panel.addView(name, nlp);
 
         final EditText url = new EditText(this);
-        url.setHint("https://example.com");
+        url.setHint(intentShortcut ? Loc.t(this, "Intent URI") : "https://example.com");
         url.setSingleLine(true);
-        url.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         url.setImeOptions(EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
@@ -10075,7 +10166,11 @@ public final class MainActivity extends Activity {
                 CharSequence pasted = clipboard.getPrimaryClip().getItemAt(0)
                         .coerceToText(this);
                 String text = pasted == null ? "" : pasted.toString().trim();
-                if (text.startsWith("http://") || text.startsWith("https://")) {
+                if (intentShortcut) {
+                    if (text.length() >= 7 && text.regionMatches(true, 0, "intent:", 0, 7)) {
+                        url.setText(text);
+                    }
+                } else if (text.startsWith("http://") || text.startsWith("https://")) {
                     url.setText(text);
                 }
             }
@@ -10093,11 +10188,23 @@ public final class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 String u = url.getText().toString().trim();
-                if (u.isEmpty()) {
-                    LToast.makeText(MainActivity.this, "Enter a URL", Toast.LENGTH_SHORT).show();
-                    return;
+                if (intentShortcut) {
+                    if (parseShortcutIntentUri(u) == null) {
+                        LToast.makeText(MainActivity.this,
+                                "Enter a valid intent URI", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    u = normalizeIntentUri(u);
+                } else {
+                    if (u.isEmpty()) {
+                        LToast.makeText(MainActivity.this, "Enter a URL",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                        u = "https://" + u;
+                    }
                 }
-                if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://" + u;
                 String n = name.getText().toString().trim();
                 if (n.isEmpty()) n = u;
                 placeNewItem(Item.web(u, n));
@@ -10111,6 +10218,35 @@ public final class MainActivity extends Activity {
         showGlassDialog(dialog, panel, backdrop, 460, 0f, true);
         dialog.show();
         name.requestFocus();
+    }
+
+    /** Lowercases the intent: scheme so Android's parser always recognizes it. */
+    private static String normalizeIntentUri(String raw) {
+        if (raw == null) return null;
+        String value = raw.trim();
+        if (value.length() >= 7 && value.regionMatches(true, 0, "intent:", 0, 7)) {
+            return "intent:" + value.substring(7);
+        }
+        return value;
+    }
+
+    private static Intent parseShortcutIntentUri(String raw) {
+        String value = normalizeIntentUri(raw);
+        if (value == null || value.length() <= 7 || !value.startsWith("intent:")) {
+            return null;
+        }
+        try {
+            Intent intent = Intent.parseUri(value, Intent.URI_INTENT_SCHEME);
+            if (intent == null) return null;
+            if (intent.getAction() == null
+                    && intent.getComponent() == null
+                    && intent.getData() == null) {
+                return null;
+            }
+            return intent;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private void showAppChooser() {
@@ -13545,6 +13681,38 @@ public final class MainActivity extends Activity {
      * First launch: seed the owner's layout, dock and transparency values from
      * the bundled defaults so a fresh install looks finished out of the box.
      */
+    /**
+     * Fan control, the tuner services and the sideview shortcut used to be on
+     * by default. Keep that behaviour for anyone already using Pavo; only a
+     * fresh install starts with every optional feature off.
+     */
+    private void installFeatureDefaults() {
+        try {
+            android.content.SharedPreferences sp =
+                    getSharedPreferences(Prefs.FILE, MODE_PRIVATE);
+            if (sp.getBoolean("feature_defaults_v2", false)) return;
+            boolean existing = sp.getBoolean("setup_done", false)
+                    || sp.getBoolean("defaults_applied", false);
+            android.content.SharedPreferences.Editor edit = sp.edit();
+            if (existing) {
+                if (!sp.contains("fan_control_enabled")) {
+                    edit.putBoolean("fan_control_enabled", true);
+                }
+                if (!sp.contains("tuner_services_enabled")) {
+                    edit.putBoolean("tuner_services_enabled", true);
+                }
+                if (!sp.contains("drawer_controller_raw")) {
+                    edit.putString("drawer_controller_raw", Prefs.DRAWER_SHORTCUT);
+                }
+                if (!sp.contains("rgb_enabled")) {
+                    edit.putBoolean("rgb_enabled", true);
+                }
+            }
+            edit.putBoolean("feature_defaults_v2", true).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void installDefaultPrefs() {
         try {
             android.content.SharedPreferences sp =

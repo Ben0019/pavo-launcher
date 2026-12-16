@@ -76,7 +76,7 @@ final class QuickPanelView extends FrameLayout {
     private int refreshSelection = -1;
 
     private FrameLayout card;
-    private CappedScrollView scroll;
+    private ScrollView scroll;
     private int cardW;
     private int topInset;
     private int edge;
@@ -113,11 +113,9 @@ final class QuickPanelView extends FrameLayout {
         this.prefs = new Prefs(c);
         ThemeColors.initialize(c);
 
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        int screenH = getResources().getDisplayMetrics().heightPixels;
         edge = Ui.dp(c, 10);
         topInset = edge + statusBarHeight(c);
-        cardW = Ui.dp(c, 212);
+        cardW = Ui.dp(c, 250);
 
         setClickable(true);
         View outside = new View(c);
@@ -138,12 +136,12 @@ final class QuickPanelView extends FrameLayout {
 
         LinearLayout panel = new LinearLayout(c);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(Ui.dp(c, 13), Ui.dp(c, 12), Ui.dp(c, 13), Ui.dp(c, 14));
+        panel.setPadding(Ui.dp(c, 16), Ui.dp(c, 10), Ui.dp(c, 16), Ui.dp(c, 12));
 
         panel.addView(buildHeader(), new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        scroll = new CappedScrollView(c);
+        scroll = new ScrollView(c);
         scroll.setOnScrollChangeListener(new OnScrollChangeListener() {
             @Override
             public void onScrollChange(View v, int sx, int sy, int ox, int oy) {
@@ -153,16 +151,16 @@ final class QuickPanelView extends FrameLayout {
         scroll.setFillViewport(false);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipToPadding(false);
-        scroll.setMaxHeight(Math.min(screenH - topInset - edge - Ui.dp(c, 70),
-                Ui.dp(c, 440)));
         LinearLayout content = new LinearLayout(c);
         content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(0, 0, 0, Ui.dp(c, 6));
         scroll.addView(content, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         panel.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         buildTopRow(content);
+        buildPerfRow(content);
         buildFanRow(content);
         buildScreenshot(content);
         GlassPanel glass = new GlassPanel(c, backdrop, accent(), 0x4D0B0E14, 26, true);
@@ -178,9 +176,10 @@ final class QuickPanelView extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+                cardW, ViewGroup.LayoutParams.MATCH_PARENT);
         cardLp.rightMargin = edge;
         cardLp.topMargin = topInset;
+        cardLp.bottomMargin = edge;
         cardLp.gravity = Gravity.END;
         addView(card, cardLp);
         card.setTranslationX(cardW + Ui.dp(c, 30));
@@ -191,16 +190,6 @@ final class QuickPanelView extends FrameLayout {
         syncChips();
     }
 
-    @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
-        if (scroll == null || h <= 0) return;
-        int cap = Math.max(Ui.dp(context, 220),
-                Math.min(h - topInset - edge - Ui.dp(context, 70), Ui.dp(context, 640)));
-        scroll.setMaxHeight(cap);
-        scroll.requestLayout();
-    }
-
     // ------------------------------------------------------------------
     // Sections
     // ------------------------------------------------------------------
@@ -209,16 +198,14 @@ final class QuickPanelView extends FrameLayout {
         LinearLayout header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(Ui.dp(context, 4), Ui.dp(context, 2),
-                Ui.dp(context, 2), Ui.dp(context, 8));
+        header.setPadding(Ui.dp(context, 4), Ui.dp(context, 0),
+                Ui.dp(context, 2), Ui.dp(context, 2));
 
         TextView title = new LTextView(context);
         title.setText(Loc.s(context, "Quick Controls"));
-        title.setAllCaps(true);
-        title.setTextColor(accent());
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        title.setLetterSpacing(0.10f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTextColor(0xFFF2F4F8);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -229,6 +216,7 @@ final class QuickPanelView extends FrameLayout {
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
         close.setPadding(Ui.dp(context, 10), 0, Ui.dp(context, 10), 0);
+        close.setBackground(Ui.rounded(0x12FFFFFF, Ui.dpf(context, 12)));
         close.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -237,34 +225,31 @@ final class QuickPanelView extends FrameLayout {
             }
         });
         header.addView(close);
-        return header;
+        LinearLayout wrap = new LinearLayout(context);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.addView(header);
+        TextView hint = new LTextView(context);
+        hint.setText(Loc.s(context, "Changes apply instantly."));
+        hint.setTextColor(0x80FFFFFF);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f);
+        hint.setPadding(Ui.dp(context, 4), 0, 0, Ui.dp(context, 2));
+        wrap.addView(hint);
+        return wrap;
     }
 
     private void buildTopRow(LinearLayout content) {
-        LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.START);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 150));
-        rowLp.bottomMargin = Ui.dp(context, 8);
-        content.addView(row, rowLp);
-
-        LinearLayout sliders = sectionCard();
-        sliders.setPadding(Ui.dp(context, 12), Ui.dp(context, 8),
-                Ui.dp(context, 12), Ui.dp(context, 1));
-        row.addView(sliders, new LinearLayout.LayoutParams(
-                Ui.dp(context, 104), ViewGroup.LayoutParams.MATCH_PARENT));
-
+        content.addView(sectionHeader(Loc.s(context, "Display & sound")));
         LinearLayout cols = new LinearLayout(context);
-        cols.setOrientation(LinearLayout.HORIZONTAL);
-        sliders.addView(cols, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        cols.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 100));
+        content.addView(cols, rowLp);
 
         int brightness = readBrightnessPercent();
         brightnessValue = valueLabel();
         brightnessValue.setText(brightness + "%");
         brightnessValue.setGravity(Gravity.CENTER);
-        cols.addView(sliderColumn("BRIT",
+        cols.addView(sliderColumn(Loc.s(context, "Brightness"),
                 brightnessValue, brightness, new PanelVerticalSlider.Listener() {
                     @Override
                     public void onProgress(int percent, boolean released) {
@@ -277,12 +262,12 @@ final class QuickPanelView extends FrameLayout {
                         DisplayTuner.setBrightness(percent);
                     }
                 }), new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         brightnessSlider = lastSlider;
 
         View gap = new View(context);
         cols.addView(gap, new LinearLayout.LayoutParams(
-                Ui.dp(context, 2), ViewGroup.LayoutParams.MATCH_PARENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 6)));
 
         AudioManager audio = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         int max = 15;
@@ -296,7 +281,7 @@ final class QuickPanelView extends FrameLayout {
         volumeValue = valueLabel();
         volumeValue.setText(volumePercent + "%");
         volumeValue.setGravity(Gravity.CENTER);
-        cols.addView(sliderColumn("VOL",
+        cols.addView(sliderColumn(Loc.s(context, "Volume"),
                 volumeValue, volumePercent, new PanelVerticalSlider.Listener() {
                     @Override
                     public void onProgress(int percent, boolean released) {
@@ -316,15 +301,17 @@ final class QuickPanelView extends FrameLayout {
                         }
                     }
                 }), new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         volumeSlider = lastSlider;
+    }
 
-        LinearLayout perf = sectionCard();
-        LinearLayout.LayoutParams perfLp = new LinearLayout.LayoutParams(
-                Ui.dp(context, 78), ViewGroup.LayoutParams.MATCH_PARENT);
-        perfLp.leftMargin = Ui.dp(context, 4);
-        row.addView(perf, perfLp);
-        perf.addView(sectionLabel("PERF"));
+
+    private void buildPerfRow(LinearLayout content) {
+        content.addView(sectionHeader(Loc.s(context, "Performance")));
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        content.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 30)));
 
         String selected = currentPerf();
         String[] presets = PerfProfiles.PRESETS;
@@ -335,7 +322,7 @@ final class QuickPanelView extends FrameLayout {
             chip.setPadding(Ui.dp(context, 1), 0, Ui.dp(context, 1), 0);
             chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
             chip.setAutoSizeTextTypeUniformWithConfiguration(
-                    4, 7, 1, TypedValue.COMPLEX_UNIT_SP);
+                    6, 9, 1, TypedValue.COMPLEX_UNIT_SP);
             chip.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -344,54 +331,39 @@ final class QuickPanelView extends FrameLayout {
                 }
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            lp.bottomMargin = i == presets.length - 1 ? 0 : Ui.dp(context, 2);
-            lp.gravity = Gravity.CENTER_HORIZONTAL;
-            perf.addView(chip, lp);
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (i < presets.length - 1) lp.rightMargin = Ui.dp(context, 5);
+            row.addView(chip, lp);
             registerNav(chip);
             perfChips.add(chip);
             perfNames.add(profile);
-            if (profile.equals(selected)) styleProfileChip(chip, profile, true);
+            styleProfileChip(chip, profile, profile.equals(selected));
         }
     }
 
+
     private void buildFanRow(LinearLayout content) {
-        LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.START);
-        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 150));
-        rowLp.bottomMargin = Ui.dp(context, 8);
-        content.addView(row, rowLp);
-
-        LinearLayout fanCard = sectionCard();
-        row.addView(fanCard, new LinearLayout.LayoutParams(
-                Ui.dp(context, 104), ViewGroup.LayoutParams.MATCH_PARENT));
-        fanCard.addView(sectionLabel(Loc.s(context, "Fan")));
-
-        LinearLayout grid = new LinearLayout(context);
-        grid.setOrientation(LinearLayout.VERTICAL);
-        fanCard.addView(grid, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
+        content.addView(sectionHeader(Loc.s(context, "Fan")));
         int[] fanAll = new int[]{
                 FAN_SMALL, FAN_MEDIUM, FAN_LARGE, FAN_HOLD,
                 FAN_OFF, FAN_SMART, FAN_HIGH, FAN_CURVE
         };
         int fanSelected = prefs.fanAppMode();
-        for (int r = 0; r < 4; r++) {
+        for (int r = 0; r < 2; r++) {
             LinearLayout gridRow = new LinearLayout(context);
             gridRow.setOrientation(LinearLayout.HORIZONTAL);
             LinearLayout.LayoutParams gridRowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-            if (r < 3) gridRowLp.bottomMargin = Ui.dp(context, 3);
-            grid.addView(gridRow, gridRowLp);
-            for (int c = 0; c < 2; c++) {
-                final int fanMode = fanAll[r * 2 + c];
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 26));
+            if (r == 0) gridRowLp.bottomMargin = Ui.dp(context, 6);
+            content.addView(gridRow, gridRowLp);
+            for (int c = 0; c < 4; c++) {
+                final int fanMode = fanAll[r * 4 + c];
                 TextView chip = chip(Loc.s(context, fanName(fanMode)), true);
-                chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 6.5f);
-                chip.setPadding(Ui.dp(context, 1), Ui.dp(context, 1),
-                        Ui.dp(context, 1), Ui.dp(context, 1));
+                chip.setMinHeight(0);
+                chip.setPadding(Ui.dp(context, 1), 0, Ui.dp(context, 1), 0);
+                chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                chip.setAutoSizeTextTypeUniformWithConfiguration(
+                        6, 9, 1, TypedValue.COMPLEX_UNIT_SP);
                 chip.setOnClickListener(new OnClickListener() {
                     @Override
                     public void onClick(View v) {
@@ -401,7 +373,7 @@ final class QuickPanelView extends FrameLayout {
                 });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-                if (c == 0) lp.rightMargin = Ui.dp(context, 3);
+                if (c < 3) lp.rightMargin = Ui.dp(context, 5);
                 gridRow.addView(chip, lp);
                 registerNav(chip);
                 fanChips.add(chip);
@@ -410,12 +382,11 @@ final class QuickPanelView extends FrameLayout {
             }
         }
 
-        LinearLayout refreshCard = sectionCard();
-        LinearLayout.LayoutParams refreshLp = new LinearLayout.LayoutParams(
-                Ui.dp(context, 78), ViewGroup.LayoutParams.MATCH_PARENT);
-        refreshLp.leftMargin = Ui.dp(context, 4);
-        row.addView(refreshCard, refreshLp);
-        refreshCard.addView(sectionLabel("REF"));
+        content.addView(sectionHeader(Loc.s(context, "Refresh rate")));
+        LinearLayout refreshRow = new LinearLayout(context);
+        refreshRow.setOrientation(LinearLayout.HORIZONTAL);
+        content.addView(refreshRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 30)));
 
         DisplayTuner.Snapshot snapshot = null;
         try {
@@ -428,37 +399,58 @@ final class QuickPanelView extends FrameLayout {
             rates = snapshot.refreshRates;
             current = snapshot.minRefresh <= 0 ? 0 : snapshot.minRefresh;
         }
-        addRefreshChip(refreshCard, Loc.s(context, "Auto"), 0, current == 0);
+        addRefreshChip(refreshRow, Loc.s(context, "Auto"), 0, current == 0);
         for (int hz : rates) {
             if (hz < 30) continue;
-            addRefreshChip(refreshCard, hz + " Hz", hz, hz == current);
+            addRefreshChip(refreshRow, hz + " Hz", hz, hz == current);
         }
     }
 
+    private TextView sectionHeader(String text) {
+        TextView header = new LTextView(context);
+        header.setText(text);
+        header.setAllCaps(true);
+        header.setTextColor(0x99FFFFFF);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        header.setLetterSpacing(0.14f);
+        header.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        header.setPadding(Ui.dp(context, 4), Ui.dp(context, 7), 0, Ui.dp(context, 3));
+        return header;
+    }
+
+
     private View sliderColumn(String title, TextView value, int percent,
                               PanelVerticalSlider.Listener listener) {
-        LinearLayout column = new LinearLayout(context);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout column = sectionCard();
+        column.setPadding(Ui.dp(context, 10), Ui.dp(context, 7),
+                Ui.dp(context, 10), Ui.dp(context, 6));
+        column.setGravity(Gravity.CENTER_VERTICAL);
 
-        column.addView(value, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
+        LinearLayout head = new LinearLayout(context);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
         TextView label = sectionLabel(title);
-        label.setGravity(Gravity.CENTER);
-        label.setPadding(0, 0, 0, Ui.dp(context, 3));
-        column.addView(label, new LinearLayout.LayoutParams(
+        label.setGravity(Gravity.START);
+        label.setPadding(0, 0, 0, 0);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f);
+        head.addView(label, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        value.setTextColor(0xFFFFFFFF);
+        value.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        value.setGravity(Gravity.END);
+        head.addView(value, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        column.addView(head, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         PanelVerticalSlider slider = new PanelVerticalSlider(context);
+        slider.setHorizontal(true);
         lastSlider = slider;
         registerNav(slider, 11f);
         slider.setProgress(percent);
         slider.setListener(listener);
-        LinearLayout.LayoutParams sliderLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        sliderLp.topMargin = Ui.dp(context, 2);
-        column.addView(slider, sliderLp);
+        column.addView(slider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         return column;
     }
 
@@ -741,10 +733,10 @@ final class QuickPanelView extends FrameLayout {
         row.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rowLp.topMargin = Ui.dp(context, 2);
+        content.addView(sectionHeader(Loc.s(context, "Tools")));
         content.addView(row, rowLp);
 
-        TextView shot = actionButton("Shot");
+        TextView shot = actionButton("Screenshot");
         shot.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -766,7 +758,7 @@ final class QuickPanelView extends FrameLayout {
         row.addView(shot, shotLp);
         registerNav(shot, 14f);
 
-        TextView record = actionButton("Rec");
+        TextView record = actionButton("Record");
         record.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -837,16 +829,16 @@ final class QuickPanelView extends FrameLayout {
         TextView button = new LTextView(context);
         button.setText(Loc.s(context, label));
         button.setSingleLine(true);
-        button.setAllCaps(true);
-        button.setTextColor(accent());
-        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        button.setLetterSpacing(0.08f);
+        button.setAllCaps(false);
+        button.setTextColor(TEXT);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         button.setGravity(Gravity.CENTER);
-        button.setMinHeight(Ui.dp(context, 42));
-        button.setPadding(Ui.dp(context, 4), 0, Ui.dp(context, 4), 0);
-        button.setBackground(Ui.rounded(0x12FFFFFF, Ui.dpf(context, 14),
-                0x2EFFFFFF, Ui.dpf(context, 1)));
+        button.setMinHeight(Ui.dp(context, 38));
+        button.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        button.setPadding(Ui.dp(context, 2), 0, Ui.dp(context, 2), 0);
+        button.setBackground(Ui.rounded(0x12FFFFFF, Ui.dpf(context, 13),
+                0x26FFFFFF, Ui.dpf(context, 1)));
         return button;
     }
 
@@ -880,7 +872,7 @@ final class QuickPanelView extends FrameLayout {
         }, 140L);
     }
 
-    private void addRefreshChip(LinearLayout card, String label, int hz, boolean selected) {
+    private void addRefreshChip(LinearLayout card, String label, int hz, final boolean selected) {
         TextView chip = chip(label, true);
         chip.setOnClickListener(new OnClickListener() {
             @Override
@@ -891,11 +883,14 @@ final class QuickPanelView extends FrameLayout {
                 styleRefreshChips();
             }
         });
-        card.addView(chip, stackedChipLp());
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        rlp.rightMargin = Ui.dp(context, 5);
+        card.addView(chip, rlp);
         registerNav(chip);
         refreshChips.add(chip);
         refreshValues.add(hz);
-        if (selected) styleChip(chip, true);
+        styleChip(chip, selected);
     }
 
     private void styleRefreshChips() {
@@ -953,6 +948,9 @@ final class QuickPanelView extends FrameLayout {
 
                     prefs.setTuneTargets(p0Max, p0Min, gov, p6Max, p6Min, gov, gpuMax, gpuMin);
                     prefs.setPerfHoldEnabled(true);
+                    // Applying a preset from Quick Controls is an explicit opt-in
+                    // to the background tuner services.
+                    prefs.setTunerServicesEnabled(true);
                     prefs.setHoldMode(PerfTuner.currentMode(context));
                     TuneConfig cfg = store.global();
                     if (cfg == null) cfg = new TuneConfig();
@@ -991,6 +989,8 @@ final class QuickPanelView extends FrameLayout {
                     boolean managed = mode == FAN_CURVE || FanCurve.isPresetMode(mode)
                             || mode == FAN_HOLD || mode == FAN_SMART || mode == FAN_HIGH;
                     if (managed) {
+                        // Picking a managed fan mode is an explicit opt-in.
+                        prefs.setFanControlEnabled(true);
                         FanControl.start(context);
                     } else {
                         FanControl.stop(context);
@@ -998,6 +998,7 @@ final class QuickPanelView extends FrameLayout {
                     }
                     if (mode == FAN_HOLD) {
                         prefs.setPerfHoldEnabled(true);
+                        prefs.setTunerServicesEnabled(true);
                         PerfTuneService.start(context);
                     }
                     toast(Loc.s(context, fanName(mode)));
@@ -1180,11 +1181,12 @@ final class QuickPanelView extends FrameLayout {
 
     private TextView chip(String label, boolean small) {
         TextView chip = new LTextView(context);
-        chip.setText(label);
-        chip.setAllCaps(true);
+        chip.setText(sentenceCase(label));
+        chip.setTag(sentenceCase(label));
+        chip.setAllCaps(false);
         chip.setTextColor(TEXT);
         chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, small ? 7.5f : 8.5f);
-        chip.setLetterSpacing(0.02f);
+        chip.setLetterSpacing(0f);
         chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(true);
@@ -1194,6 +1196,36 @@ final class QuickPanelView extends FrameLayout {
         chip.setBackground(Ui.rounded(0x12FFFFFF, Ui.dpf(context, 10),
                 0x26FFFFFF, Ui.dpf(context, 1)));
         return chip;
+    }
+
+    /** "MEDIUM" becomes "Medium"; strings without upper-case letters are left alone. */
+    private static String sentenceCase(String text) {
+        if (text == null || text.isEmpty() || !text.equals(text.toUpperCase(Locale.ROOT))
+                || text.equals(text.toLowerCase(Locale.ROOT))) {
+            return text;
+        }
+        String lower = text.toLowerCase(Locale.getDefault());
+        return lower.substring(0, 1).toUpperCase(Locale.getDefault()) + lower.substring(1);
+    }
+
+    /** Selected chips get a tick, bold type, a white edge and a soft coloured glow. */
+    private void markSelected(TextView chip, boolean selected, int glowColor) {
+        markSelected(chip, selected, glowColor, true);
+    }
+
+    /** @param tick false where the label already fills the chip and a tick would crop it. */
+    private void markSelected(TextView chip, boolean selected, int glowColor, boolean tick) {
+        Object base = chip.getTag();
+        if (base instanceof String) {
+            chip.setText(selected && tick ? base + " \u2713" : (String) base);
+        }
+        chip.setTypeface(Typeface.create("sans-serif-medium",
+                selected ? Typeface.BOLD : Typeface.NORMAL));
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            chip.setElevation(selected ? Ui.dpf(context, 6) : 0f);
+            chip.setOutlineSpotShadowColor(glowColor);
+            chip.setOutlineAmbientShadowColor(glowColor);
+        }
     }
 
     private LinearLayout.LayoutParams stackedChipLp() {
@@ -1220,9 +1252,11 @@ final class QuickPanelView extends FrameLayout {
 
     private void styleChip(TextView chip, boolean selected) {
         if (chip == null) return;
+        markSelected(chip, selected, accent());
         if (selected) {
             chip.setTextColor(0xFF071018);
-            chip.setBackground(Ui.rounded(accent(), Ui.dpf(context, 10)));
+            chip.setBackground(Ui.rounded(accent(), Ui.dpf(context, 11),
+                    0xFFFFFFFF, Ui.dpf(context, 2)));
         } else {
             chip.setTextColor(TEXT);
             chip.setBackground(Ui.rounded(0x12FFFFFF, Ui.dpf(context, 10),
@@ -1234,9 +1268,11 @@ final class QuickPanelView extends FrameLayout {
     private void styleFanChip(TextView chip, int mode, boolean selected) {
         if (chip == null) return;
         int color = fanModeColor(mode);
+        markSelected(chip, selected, color);
         if (selected) {
             chip.setTextColor(0xFF071018);
-            chip.setBackground(Ui.rounded(color, Ui.dpf(context, 10)));
+            chip.setBackground(Ui.rounded(color, Ui.dpf(context, 11),
+                    0xFFFFFFFF, Ui.dpf(context, 2)));
         } else {
             chip.setTextColor(HeatColor.mixColor(color, 0xFFFFFFFF, 0.38f));
             chip.setBackground(Ui.rounded(HeatColor.withAlpha(color, 0x1C),
@@ -1263,9 +1299,10 @@ final class QuickPanelView extends FrameLayout {
         int color = PerformanceTunerActivity.profileColor(profile);
         int light = PerformanceTunerActivity.lighten(color, 0.36f);
         chip.setTextColor(selected ? PerformanceTunerActivity.DARK_TEXT : light);
+        markSelected(chip, selected, color, false);
         if (selected) {
             chip.setBackground(Ui.rounded(color, Ui.dpf(context, 13),
-                    0xFFFFFFFF, Ui.dpf(context, 1)));
+                    0xFFFFFFFF, Ui.dpf(context, 2)));
         } else {
             chip.setBackground(Ui.rounded(
                     PerformanceTunerActivity.withAlpha(color, 0x2C), Ui.dpf(context, 13),
@@ -1341,24 +1378,4 @@ final class QuickPanelView extends FrameLayout {
         if (io != null) io.shutdownNow();
     }
 
-    /** Scrolls only when the content is taller than the space left on screen. */
-    private static final class CappedScrollView extends ScrollView {
-        private int maxHeight;
-
-        CappedScrollView(Context c) {
-            super(c);
-        }
-
-        void setMaxHeight(int height) {
-            maxHeight = height;
-        }
-
-        @Override
-        protected void onMeasure(int widthSpec, int heightSpec) {
-            if (maxHeight > 0) {
-                heightSpec = MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST);
-            }
-            super.onMeasure(widthSpec, heightSpec);
-        }
-    }
 }

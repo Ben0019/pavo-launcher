@@ -20,6 +20,8 @@ final class FocusRingDrawable extends Drawable {
     private final float glowWidth;
     private final float inset;
     private float radius;
+    private int shape = IconShape.ROUNDED;
+    private final android.graphics.Path shapePath = new android.graphics.Path();
     private int accent;
     private int plateColor;
 
@@ -48,6 +50,12 @@ final class FocusRingDrawable extends Drawable {
         invalidateSelf();
     }
 
+    /** Follows an icon silhouette instead of a rounded rectangle (see IconShape). */
+    void setShape(int value) {
+        shape = value;
+        invalidateSelf();
+    }
+
     void setPlateColor(int color) {
         plateColor = color;
         platePaint.setColor(color);
@@ -67,6 +75,17 @@ final class FocusRingDrawable extends Drawable {
         float in = Math.max(inset, glowWidth / 2f);
         rect.set(b.left + in, b.top + in, b.right - in, b.bottom - in);
         float r = Math.min(radius, Math.min(rect.width(), rect.height()) / 2f);
+        if (shape > IconShape.ROUNDED) {
+            float side = Math.min(rect.width(), rect.height());
+            shapePath.rewind();
+            shapePath.addPath(IconShape.path(shape, side),
+                    rect.centerX() - side / 2f, rect.centerY() - side / 2f);
+            if ((plateColor >>> 24) != 0) canvas.drawPath(shapePath, platePaint);
+            canvas.drawPath(shapePath, fillPaint);
+            canvas.drawPath(shapePath, glowPaint);
+            canvas.drawPath(shapePath, strokePaint);
+            return;
+        }
         if ((plateColor >>> 24) != 0) {
             canvas.drawRoundRect(rect, r, r, platePaint);
         }

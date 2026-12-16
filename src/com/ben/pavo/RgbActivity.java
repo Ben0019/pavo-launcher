@@ -1269,6 +1269,9 @@ public final class RgbActivity extends PavoGlassActivity {
         lastApplyAt = SystemClock.uptimeMillis();
         prefs.setRgbLeftMode(modes[0]);
         prefs.setRgbRightMode(modes[1]);
+        // The setup switch follows the rings: both OFF means the feature is off.
+        prefs.setRgbEnabled(modes[0] != RgbControl.MODE_OFF
+                || modes[1] != RgbControl.MODE_OFF);
         prefs.setRgbLeftColor(colors[0]);
         prefs.setRgbRightColor(colors[1]);
         prefs.setRgbBrightness(brightness);

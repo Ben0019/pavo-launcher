@@ -1986,6 +1986,10 @@ final class AppDrawerOverlayView extends FrameLayout {
     // ------------------------------------------------------------------
 
     private Bitmap iconFor(Apps.Entry e) {
+        return IconShape.apply(rawIconFor(e), prefs.iconShape());
+    }
+
+    private Bitmap rawIconFor(Apps.Entry e) {
         if (isBuiltinPkg(e.pkg) && e.icon != null) return e.icon;
         Item item = Item.app(e.pkg, e.activity);
         Bitmap themed = store.iconFor(item);

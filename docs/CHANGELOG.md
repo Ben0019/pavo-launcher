@@ -2,6 +2,26 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.55 — 16 Dec 2026
+
+### First-time setup and defaults
+
+- New installs start with every optional feature off: performance tuner, fan control, RGB lighting, charge limit, charge separation, auto separation, performance overlay and the sideview drawer. Stock clocks and Odin's own fan curve stay in place until you turn something on.
+- Setup ends with a Features section that explains each optional feature and lets you enable only the ones you want. Existing installs keep their current settings.
+
+### Quick controls
+
+- The panel is taller, with roomier sliders, preset chips and action buttons. Longer content scrolls inside the card, and the focused control stays in view when you move with the D-pad or stick.
+
+### Home screen
+
+- New Icon shape section in the icon picker: Rounded, Squircle, Circle, Teardrop, Hexagon and Octagon. The chosen shape applies to app icons and their focus rings.
+- Web shortcuts now use the same rounded-square icon size as apps, so the home screen and drawer look consistent.
+
+### Shortcuts
+
+- Added Add intent shortcut to the home menu. It opens a specific Android intent and rejects anything that is not a valid intent: URI.
+
 ## 1.0.54 — 15 Dec 2026
 
 ### Performance Tuner

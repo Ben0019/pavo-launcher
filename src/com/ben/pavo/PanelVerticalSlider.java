@@ -28,6 +28,8 @@ final class PanelVerticalSlider extends View {
     private Listener listener;
     private float progress;
     private boolean dragging;
+    private boolean horizontal;
+    private final Paint whitePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     PanelVerticalSlider(Context c) {
         super(c);
@@ -40,6 +42,13 @@ final class PanelVerticalSlider extends View {
         glowPaint.setColor((accent & 0x00FFFFFF) | 0x33000000);
         setClickable(true);
         setFocusable(true);
+    }
+
+    /** Lays the slider out left to right: fill grows from the left, white knob. */
+    void setHorizontal(boolean value) {
+        horizontal = value;
+        whitePaint.setColor(0xFFFFFFFF);
+        invalidate();
     }
 
     void setListener(Listener listener) {
@@ -64,6 +73,10 @@ final class PanelVerticalSlider extends View {
         float w = getWidth();
         float h = getHeight();
         if (w <= 0f || h <= 0f) return;
+        if (horizontal) {
+            drawHorizontal(canvas, w, h);
+            return;
+        }
         float cx = w / 2f;
         float inset = glowR() + Ui.dpf(getContext(), 0.5f);
         float span = Math.max(1f, h - inset * 2f);
@@ -78,19 +91,34 @@ final class PanelVerticalSlider extends View {
         canvas.drawCircle(cx, y, knobR, knobPaint);
     }
 
+    private void drawHorizontal(Canvas canvas, float w, float h) {
+        float cy = h / 2f;
+        float knob = Ui.dpf(getContext(), 8.5f);
+        float track = Ui.dpf(getContext(), 5f);
+        float inset = knob + Ui.dpf(getContext(), 1f);
+        float span = Math.max(1f, w - inset * 2f);
+        float x = inset + span * progress;
+        rect.set(inset, cy - track / 2f, w - inset, cy + track / 2f);
+        canvas.drawRoundRect(rect, track / 2f, track / 2f, trackPaint);
+        rect.set(inset, cy - track / 2f, Math.max(inset, x), cy + track / 2f);
+        canvas.drawRoundRect(rect, track / 2f, track / 2f, fillPaint);
+        canvas.drawCircle(x, cy, knob * 1.5f, glowPaint);
+        canvas.drawCircle(x, cy, knob, whitePaint);
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 dragging = true;
                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
-                updateFromTouch(event.getY(), false);
+                updateFromTouch(horizontal ? event.getX() : event.getY(), false);
                 return true;
             case MotionEvent.ACTION_MOVE:
-                if (dragging) updateFromTouch(event.getY(), false);
+                if (dragging) updateFromTouch(horizontal ? event.getX() : event.getY(), false);
                 return true;
             case MotionEvent.ACTION_UP:
-                if (dragging) updateFromTouch(event.getY(), true);
+                if (dragging) updateFromTouch(horizontal ? event.getX() : event.getY(), true);
                 dragging = false;
                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
                 performClick();
@@ -120,6 +148,15 @@ final class PanelVerticalSlider extends View {
     }
 
     private void updateFromTouch(float y, boolean released) {
+        if (horizontal) {
+            float knob = Ui.dpf(getContext(), 8.5f);
+            float hin = knob + Ui.dpf(getContext(), 1f);
+            float hspan = Math.max(1f, getWidth() - hin * 2f);
+            progress = Math.max(0f, Math.min(1f, (y - hin) / hspan));
+            invalidate();
+            if (listener != null) listener.onProgress(progressPercent(), released);
+            return;
+        }
         float inset = glowR() + Ui.dpf(getContext(), 0.5f);
         float span = Math.max(1f, getHeight() - inset * 2f);
         progress = Math.max(0f, Math.min(1f, 1f - (y - inset) / span));

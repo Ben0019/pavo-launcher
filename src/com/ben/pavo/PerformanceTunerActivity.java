@@ -1856,6 +1856,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
 
     private void maybeResumeHold() {
         if (prefs == null || state == null) return;
+        if (!prefs.tunerServicesEnabled()) return;
         if (!prefs.perfHoldEnabled()) return;
         if (prefs.tuneP0Max() <= 0 || prefs.tuneP6Max() <= 0
                 || prefs.tuneGpuMax() <= 0) return;

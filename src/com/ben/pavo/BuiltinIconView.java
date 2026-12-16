@@ -100,6 +100,9 @@ final class BuiltinIconView extends ImageView {
         float oy = (h - size) / 2f;
         int save = canvas.save();
         canvas.translate(ox, oy);
+        if (IconShape.current > IconShape.ROUNDED) {
+            canvas.clipPath(IconShape.path(IconShape.current, size));
+        }
         LiveBuiltinIcons.draw(canvas, size, pkg, ThemeColors.accent(), phase);
         canvas.restoreToCount(save);
     }

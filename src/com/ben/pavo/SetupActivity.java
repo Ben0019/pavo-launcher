@@ -126,6 +126,7 @@ public final class SetupActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         addItems();
+        addFeatures();
 
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
@@ -241,9 +242,90 @@ public final class SetupActivity extends Activity {
                 new String[]{Manifest.permission.ACCESS_COARSE_LOCATION}, null);
     }
 
+    /** Optional services and overlays: all off on a fresh install. */
+    private void addFeatures() {
+        TextView header = text("FEATURES", 9f, MUTED, true);
+        header.setLetterSpacing(0.14f);
+        header.setPadding(dp(4), dp(16), 0, dp(2));
+        list.addView(header);
+
+        TextView intro = text("Everything below starts off. Turn on only what you "
+                + "want; each can be changed later in its app.", 8.8f, DIM, false);
+        intro.setPadding(dp(4), 0, dp(4), dp(8));
+        list.addView(intro);
+
+        addFeature(FeatureToggles.TUNER, "Performance Tuner",
+                "Keeps the saved CPU and GPU presets applied in the background.");
+        addFeature(FeatureToggles.FAN, "Fan Control",
+                "Pavo drives the fan itself, including Smart and per-app profiles. "
+                        + "Off hands it back to Odin.");
+        addFeature(FeatureToggles.RGB, "RGB lighting",
+                "Lights the stick rings with the effect you choose in the RGB app.");
+        addFeature(FeatureToggles.CHARGE_LIMIT, "Charge limit",
+                String.format(Loc.displayLocale(this),
+                        Loc.s(this, "Stops charging at %d%% and runs from the cable."),
+                        80));
+        addFeature(FeatureToggles.SEPARATION, "Charge separation",
+                "Runs the device from the charger without charging the battery.");
+        addFeature(FeatureToggles.AUTO_SEPARATION, "Auto separation",
+                "Enables separation automatically when charging reaches this level.");
+        addFeature(FeatureToggles.HUD, "Performance overlay",
+                "Shows the floating FPS, CPU, GPU, RAM and fan card over games.");
+        addFeature(FeatureToggles.DRAWER, "SIDEVIEW DRAWER",
+                "Single-press the mapped button to open the floating app drawer "
+                        + "above any app.");
+    }
+
+    private void addFeature(final int feature, String title, CharSequence why) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(8), dp(10), dp(8));
+        row.setBackground(Ui.rounded(0x14FFFFFF, dp(12), 0x22FFFFFF, dp(1)));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(7);
+
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        TextView name = text(title, 11.5f, TEXT, true);
+        copy.addView(name);
+        TextView reason = text(why.toString(), 8.8f, MUTED, false);
+        reason.setPadding(0, dp(2), dp(6), 0);
+        copy.addView(reason);
+        row.addView(copy, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView chip = text("", 9f, 0xCCFFFFFF, true);
+        chip.setGravity(Gravity.CENTER);
+        chip.setSingleLine(true);
+        chip.setMinWidth(dp(54));
+        chip.setPadding(dp(12), dp(6), dp(12), dp(6));
+        chip.setFocusable(true);
+        chip.setClickable(true);
+        refreshFeatureChip(chip, FeatureToggles.isOn(this, feature));
+        chip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean next = !FeatureToggles.isOn(SetupActivity.this, feature);
+                FeatureToggles.set(SetupActivity.this, feature, next);
+                refreshFeatureChip(chip, next);
+            }
+        });
+        row.addView(chip);
+
+        list.addView(row, rlp);
+    }
+
+    private void refreshFeatureChip(TextView chip, boolean on) {
+        chip.setText(on ? Loc.s(this, "ON") : Loc.s(this, "OFF"));
+        chip.setTextColor(on ? 0xFF06110B : 0xCCFFFFFF);
+        chip.setBackground(on
+                ? Ui.rounded(ThemeColors.accent(), dp(10), 0x00000000, 0)
+                : Ui.rounded(0x22FFFFFF, dp(10), 0x33FFFFFF, dp(1)));
+    }
+
     private void addItem(String key, String title, String why, String[] permissions,
-                         Runnable action) {
-        final Item item = new Item();
+                         Runnable action) {        final Item item = new Item();
         item.key = key;
         item.title = title;
         item.why = why;
@@ -433,7 +515,8 @@ public final class SetupActivity extends Activity {
 
     private void finishSetup() {
         prefs.setSetupDone(true);
-        // Balanced clocks and Smart fan for a fresh install.
+        // Apply the defaults the enabled features asked for; anything left off
+        // keeps Odin's stock clocks and fan curve.
         new Thread(new Runnable() {
             @Override public void run() {
                 Defaults.apply(SetupActivity.this);

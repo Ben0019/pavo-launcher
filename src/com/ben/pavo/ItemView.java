@@ -277,7 +277,7 @@ final class ItemView extends LinearLayout {
         if (icon == null && entry != null) icon = entry.icon;
         if (icon == null) icon = Apps.letterTile(labelText, Math.max(1, iconSizePx));
 
-        image.setImageBitmap(icon);
+        image.setImageBitmap(IconShape.apply(icon, IconShape.current));
         image.setBackground(null);
         image.setBuiltInPackage(item == null ? null : item.pkg);
 
@@ -395,6 +395,9 @@ final class ItemView extends LinearLayout {
         if (right <= left || bottom <= top) return;
         float radius = Math.min(right - left, bottom - top) * 0.24f;
         focusRingDrawable = Ui.focusRing(getContext(), radius);
+        if (focusRingDrawable instanceof FocusRingDrawable) {
+            ((FocusRingDrawable) focusRingDrawable).setShape(IconShape.current);
+        }
         focusRingDrawable.setBounds(left, top, right, bottom);
         getOverlay().add(focusRingDrawable);
         invalidate();

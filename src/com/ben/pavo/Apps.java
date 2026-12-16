@@ -930,6 +930,73 @@ final class Apps {
         return b;
     }
 
+    /**
+     * Makes a shortcut icon match app icons: the same rounded square, filled edge to edge.
+     * Full-bleed art is simply clipped; bare glyphs on transparency are cropped to their
+     * content and centred on a neutral tile so every shortcut has the same size and shape.
+     */
+    static Bitmap uniformShortcutIcon(Bitmap src, int px) {
+        if (src == null || src.isRecycled() || src.getWidth() <= 0 || src.getHeight() <= 0) {
+            return src;
+        }
+        int size = Math.max(24, px);
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int[] corners = {src.getPixel(1, 1), src.getPixel(w - 2, 1),
+                src.getPixel(1, h - 2), src.getPixel(w - 2, h - 2)};
+        boolean fullBleed = true;
+        for (int corner : corners) {
+            if (Color.alpha(corner) < 200) {
+                fullBleed = false;
+                break;
+            }
+        }
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        float r = size * 0.225f;
+        RectF full = new RectF(0, 0, size, size);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        if (fullBleed) {
+            Bitmap scaled = Bitmap.createScaledBitmap(src, size, size, true);
+            p.setShader(new BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+            c.drawRoundRect(full, r, r, p);
+            return out;
+        }
+        // Content bounds of the non-transparent part.
+        int minX = w, minY = h, maxX = -1, maxY = -1;
+        int[] row = new int[w];
+        for (int y = 0; y < h; y++) {
+            src.getPixels(row, 0, w, 0, y, w, 1);
+            for (int x = 0; x < w; x++) {
+                if (Color.alpha(row[x]) > 24) {
+                    if (x < minX) minX = x;
+                    if (x > maxX) maxX = x;
+                    if (y < minY) minY = y;
+                    if (y > maxY) maxY = y;
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) {
+            minX = 0;
+            minY = 0;
+            maxX = w - 1;
+            maxY = h - 1;
+        }
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bg.setColor(0xFF232A36);
+        c.drawRoundRect(full, r, r, bg);
+        int cw = maxX - minX + 1;
+        int ch = maxY - minY + 1;
+        float target = size * 0.62f;
+        float scale = Math.min(target / cw, target / ch);
+        float dw = cw * scale;
+        float dh = ch * scale;
+        RectF dst = new RectF((size - dw) / 2f, (size - dh) / 2f,
+                (size + dw) / 2f, (size + dh) / 2f);
+        c.drawBitmap(src, new Rect(minX, minY, maxX + 1, maxY + 1), dst, p);
+        return out;
+    }
+
     static Bitmap letterTile(String label, int px) {
         Bitmap b = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(b);

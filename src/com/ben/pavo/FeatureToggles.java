@@ -1,0 +1,157 @@
+package com.ben.pavo;
+
+import android.content.Context;
+
+/**
+ * The optional services and overlays Pavo can run. A fresh install leaves every
+ * one of them off; first-run setup (and each feature's own app) can turn them on
+ * later. This is the single place that persists a switch and starts or stops the
+ * matching service, so setup cannot drift from the app-side toggles.
+ */
+final class FeatureToggles {
+    static final int TUNER = 0;
+    static final int FAN = 1;
+    static final int RGB = 2;
+    static final int CHARGE_LIMIT = 3;
+    static final int SEPARATION = 4;
+    static final int AUTO_SEPARATION = 5;
+    static final int HUD = 6;
+    static final int DRAWER = 7;
+    static final int COUNT = 8;
+
+    private FeatureToggles() {
+    }
+
+    static boolean isOn(Context c, int feature) {
+        Prefs prefs = new Prefs(c);
+        DeviceHealthStore store = new DeviceHealthStore(c);
+        switch (feature) {
+            case TUNER:
+                return prefs.tunerServicesEnabled();
+            case FAN:
+                return prefs.fanControlEnabled();
+            case RGB:
+                return prefs.rgbEnabled();
+            case CHARGE_LIMIT:
+                return store.limitEnabled();
+            case SEPARATION:
+                return store.separated();
+            case AUTO_SEPARATION:
+                return store.autoSeparation();
+            case HUD:
+                return prefs.perfOverlay();
+            case DRAWER:
+                return !prefs.drawerControllerRaw().isEmpty();
+            default:
+                return false;
+        }
+    }
+
+    /** Persists the switch, then starts or stops whatever it controls. */
+    static void set(Context c, int feature, boolean on) {
+        if (c == null) return;
+        final Context app = c.getApplicationContext();
+        Prefs prefs = new Prefs(app);
+        DeviceHealthStore store = new DeviceHealthStore(app);
+        switch (feature) {
+            case TUNER: {
+                prefs.setTunerServicesEnabled(on);
+                if (on) {
+                    prefs.setPerfHoldEnabled(true);
+                    startTuning(app);
+                } else {
+                    PerfTuneService.disable(app);
+                    PerAppTuneService.disable(app);
+                }
+                break;
+            }
+            case FAN: {
+                prefs.setFanControlEnabled(on);
+                if (on) {
+                    prefs.setFanAppMode(PerfTuner.FAN_SMART);
+                    FanControl.start(app);
+                } else {
+                    FanControl.release(app);
+                }
+                break;
+            }
+            case RGB: {
+                prefs.setRgbEnabled(on);
+                if (!on) {
+                    prefs.setRgbLeftMode(RgbControl.MODE_OFF);
+                    prefs.setRgbRightMode(RgbControl.MODE_OFF);
+                    RgbService.stop(app);
+                }
+                // On leaves the rings dark until the RGB app applies an effect.
+                break;
+            }
+            case CHARGE_LIMIT: {
+                store.setLimitEnabled(on);
+                if (on) {
+                    if (store.limitPercent() >= 100) store.setLimitPercent(80);
+                    BatteryGuardService.start(app);
+                } else if (!store.autoSeparation()) {
+                    BatteryGuardService.stop(app);
+                }
+                break;
+            }
+            case SEPARATION: {
+                if (on && store.autoSeparation()) {
+                    // Manual separation takes over from the automatic rule.
+                    store.setAutoSeparation(false);
+                    if (!store.limitEnabled()) BatteryGuardService.stop(app);
+                }
+                store.setSeparated(on);
+                applySeparation(app, on);
+                break;
+            }
+            case AUTO_SEPARATION: {
+                store.setAutoSeparation(on);
+                if (on) BatteryGuardService.start(app);
+                else if (!store.limitEnabled()) BatteryGuardService.stop(app);
+                break;
+            }
+            case HUD: {
+                prefs.setPerfOverlay(on);
+                if (on) PerfOverlayService.start(app);
+                else PerfOverlayService.stop(app);
+                break;
+            }
+            case DRAWER: {
+                prefs.setDrawerControllerRaw(on ? Prefs.DRAWER_SHORTCUT : "");
+                if (on && PavoInputService.shouldRun(app)) {
+                    PavoInputService.ensureStarted(app);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /** Balanced clocks are written off the main thread; they retry until PServer answers. */
+    private static void startTuning(final Context app) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Defaults.applyTuning(app);
+                Prefs prefs = new Prefs(app);
+                if (prefs.perfHoldEnabled()) PerfTuneService.start(app);
+                if (new TuneStore(app).hasOverrides()) PerAppTuneService.start(app);
+            }
+        }, "pavo-feature-tuner").start();
+    }
+
+    /**
+     * Writes the vendor separation switch in the background. The state is kept
+     * even when the cable is unplugged; Odin applies it on the next connection.
+     */
+    private static void applySeparation(final Context app, final boolean on) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                DeviceHealthController.setSeparation(app, on);
+            }
+        }, "pavo-feature-separation").start();
+    }
+}
