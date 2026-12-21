@@ -44,7 +44,7 @@ public final class UpdatesActivity extends PavoGlassActivity {
     private TextView installButton;
     private TextView cancelButton;
     private ProgressBar downloadBar;
-    private String downloadingTag;
+    private volatile String downloadingTag;
     private long lastProgressAt;
     private long lastProgressBytes;
     private long lastProgressTime;
@@ -69,16 +69,36 @@ public final class UpdatesActivity extends PavoGlassActivity {
         super.onResume();
         if (!awaitingPermission || !Updater.canInstall(this)) return;
         awaitingPermission = false;
-        java.io.File pending = Updater.pendingApk();
+        final java.io.File pending = Updater.pendingApk();
         if (pending != null) {
             statusView.setText(Loc.s(this, "Installing…"));
             statusView.setTextColor(MUTED);
             installButton.setVisibility(View.GONE);
-            Updater.install(this, pending, current == null ? null : current.tag);
-            if (Updater.pendingApk() == null) {
-                statusView.setText(Loc.s(this, "Tap the system prompt to finish"));
-                statusView.setTextColor(MUTED);
-            }
+            final String tag = current == null ? null : current.tag;
+            // Copying the APK and the root install transaction can block for a
+            // long time; never run either on the main thread.
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    final boolean started = Updater.install(
+                            getApplicationContext(), pending, tag);
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (started) {
+                                statusView.setText(Loc.s(UpdatesActivity.this,
+                                        "Tap the system prompt to finish"));
+                                statusView.setTextColor(MUTED);
+                            } else {
+                                awaitingPermission = true;
+                                statusView.setText(Loc.s(UpdatesActivity.this,
+                                        "Allow Pavo to install apps, then come back"));
+                                statusView.setTextColor(AMBER);
+                                restoreIdle();
+                            }
+                        }
+                    });
+                }
+            });
             return;
         }
         if (current != null && newer) install();
@@ -86,6 +106,7 @@ public final class UpdatesActivity extends PavoGlassActivity {
 
     @Override
     protected void onDestroy() {
+        if (downloadingTag != null) Updater.cancelDownload();
         worker.shutdownNow();
         super.onDestroy();
     }
@@ -264,7 +285,7 @@ public final class UpdatesActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text(Loc.s(this, "Pavo Updates").toUpperCase(java.util.Locale.getDefault()), 12f, accent, false);
         title.setLetterSpacing(0.15f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         TextView sub = text("APP UPDATES  ·  GITHUB.COM/BEN0019/PAVO-LAUNCHER",
                 8.5f, MUTED, false);
         sub.setLetterSpacing(0.10f);
@@ -398,7 +419,7 @@ public final class UpdatesActivity extends PavoGlassActivity {
 
     private void install() {
         if (current == null || !newer) return;
-        if (!Updater.canInstall(this)) {
+        if (Updater.needsInstallPermission(this)) {
             // No PServer on this firmware: the package installer needs the
             // per-app "install unknown apps" permission first.
             awaitingPermission = true;
@@ -424,12 +445,14 @@ public final class UpdatesActivity extends PavoGlassActivity {
         worker.execute(new Runnable() {
             @Override public void run() {
                 try {
-                    final java.io.File apk = Updater.download(UpdatesActivity.this,
+                    final java.io.File apk = Updater.download(getApplicationContext(),
                             check, new Updater.Progress() {
                                 @Override public void onProgress(long done, long total) {
+                                    if (isFinishing() || isDestroyed()) return;
                                     showProgress(done, total);
                                 }
                             });
+                    downloadingTag = null;
                     if (apk == null) {
                         final boolean cancelled = Updater.wasDownloadCancelled();
                         main.post(new Runnable() {
@@ -450,7 +473,7 @@ public final class UpdatesActivity extends PavoGlassActivity {
                             cancelButton.setVisibility(View.GONE);
                         }
                     });
-                    if (!Updater.install(UpdatesActivity.this, apk, check.tag)) {
+                    if (!Updater.install(getApplicationContext(), apk, check.tag)) {
                         // Permission was revoked between the check and commit.
                         final String tag = check.tag;
                         main.post(new Runnable() {
@@ -589,7 +612,7 @@ public final class UpdatesActivity extends PavoGlassActivity {
         v.setTextColor(color);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTypeface(mono ? Typeface.MONOSPACE
-                : Typeface.create("sans-serif", Typeface.NORMAL));
+                : Fonts.ui());
         return v;
     }
 

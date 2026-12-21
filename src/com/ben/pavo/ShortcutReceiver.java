@@ -56,18 +56,23 @@ public final class ShortcutReceiver extends BroadcastReceiver {
         }
     }
 
-    /** Stores the shortcut intent, using the plain URL for normal web links. */
+    /**
+     * Stores the shortcut intent only as a plain web URL. Arbitrary
+     * {@code intent:} URIs are rejected because they can target app-private
+     * activities/extras (e.g. the file editor) when the shortcut is opened.
+     */
     static String shortcutUrl(Intent target) {
         if (target == null) return null;
-        if (Intent.ACTION_VIEW.equals(target.getAction()) && target.getData() != null) {
-            String data = target.getData().toString();
-            if (!data.isEmpty()) return data;
-        }
-        try {
-            return "intent:" + target.toUri(Intent.URI_INTENT_SCHEME);
-        } catch (Throwable ignored) {
+        if (!Intent.ACTION_VIEW.equals(target.getAction()) || target.getData() == null) {
             return null;
         }
+        android.net.Uri uri = target.getData();
+        String scheme = uri.getScheme();
+        if (scheme == null) return null;
+        scheme = scheme.toLowerCase(java.util.Locale.US);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return null;
+        String data = uri.toString();
+        return data.isEmpty() ? null : data;
     }
 
     static void add(Context context, String url, String title, Bitmap icon) {

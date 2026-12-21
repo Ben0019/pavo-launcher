@@ -642,7 +642,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("STRESS TEST", 14f, ThemeColors.accent(), false);
         title.setLetterSpacing(0.14f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         TextView sub = text("CPU / GPU STRESS  ·  LIVE TELEMETRY", 8.5f, MUTED, false);
         sub.setLetterSpacing(0.10f);
         titles.addView(title);
@@ -760,7 +760,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
     private TextView inlineLabel(String label) {
         TextView v = text(label, 8f, MUTED, false);
         v.setLetterSpacing(0.11f);
-        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        v.setTypeface(Fonts.uiMedium());
         v.setMinWidth(dp(58));
         v.setPadding(0, 0, dp(6), 0);
         return v;
@@ -1088,7 +1088,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView name = text(label, 7.5f, 0xD9FFFFFF, false);
         name.setLetterSpacing(0.09f);
-        name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        name.setTypeface(Fonts.uiMedium());
         header.addView(name, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         value.setGravity(Gravity.RIGHT);
@@ -1526,10 +1526,10 @@ public final class BenchmarkActivity extends PavoGlassActivity {
 
         TextView eyebrow = text("TEST COMPLETE", 8.5f, ThemeColors.accent(), false);
         eyebrow.setLetterSpacing(0.16f);
-        eyebrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        eyebrow.setTypeface(Fonts.uiMedium());
         panel.addView(eyebrow);
         TextView title = text("STRESS TEST RESULT", 17f, TEXT, false);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         title.setPadding(0, dp(2), 0, 0);
         panel.addView(title);
         TextView sub = text(modeText(result.modeLabel()) + "  ·  "
@@ -1665,7 +1665,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
                 0x22FFFFFF, dp(1)));
         TextView l = text(label, 7.5f, MUTED, false);
         l.setLetterSpacing(0.12f);
-        l.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        l.setTypeface(Fonts.uiMedium());
         card.addView(l);
         TextView v = text(value, 20f, valueColor, true);
         v.setPadding(0, dp(1), 0, 0);

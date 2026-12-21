@@ -15,14 +15,24 @@ final class LTextView extends TextView {
 
     public LTextView(Context c) {
         super(c);
+        applyFont();
     }
 
     public LTextView(Context c, AttributeSet attrs) {
         super(c, attrs);
+        applyFont();
     }
 
     public LTextView(Context c, AttributeSet attrs, int defStyle) {
         super(c, attrs, defStyle);
+        applyFont();
+    }
+
+    private void applyFont() {
+        try {
+            setTypeface(Fonts.ui());
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override

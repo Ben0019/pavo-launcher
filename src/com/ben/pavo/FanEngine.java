@@ -82,13 +82,15 @@ final class FanEngine {
         // user just picked (OFF/LOW/MANUAL are applied separately).  The old
         // unconditional SMART write raced the OFF write, so OFF sometimes
         // ended up back on the smart curve.
+        // Always disarm the root watchdog: otherwise the unmanaged OFF/LOW/
+        // MANUAL branch returns below and the watchdog re-enables the fan 20 s later.
+        FanWatchdog.disarm(target);
         final int selected = new Prefs(target).fanAppMode();
         if (selected != FanActivity.MODE_CURVE && !FanCurve.isPresetMode(selected)
                 && selected != FanActivity.MODE_HOLD
                 && selected != PerfTuner.FAN_SMART && selected != PerfTuner.FAN_HIGH) {
             return;
         }
-        FanWatchdog.disarm(target);
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -105,6 +107,7 @@ final class FanEngine {
             Prefs prefs = new Prefs(app);
             if (!prefs.fanControlEnabled()) {
                 running = false;
+                FanWatchdog.disarm(app);
                 return;
             }
             FanWatchdog.beat(app);

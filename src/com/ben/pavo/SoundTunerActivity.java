@@ -230,7 +230,7 @@ public final class SoundTunerActivity extends PavoGlassActivity {
         titles.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView title = text(Loc.s(this, "Sound Tuner").toUpperCase(Locale.getDefault()),
                 20f, TEXT, true);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.05f);
         title.setGravity(Gravity.CENTER);
         titles.addView(title, new LinearLayout.LayoutParams(
@@ -322,7 +322,7 @@ public final class SoundTunerActivity extends PavoGlassActivity {
     private TextView sectionLabel(String value) {
         TextView v = text(value, 8.5f, MUTED, true);
         v.setLetterSpacing(0.14f);
-        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        v.setTypeface(Fonts.uiMedium());
         v.setPadding(dp(3), dp(4), dp(3), dp(4));
         return v;
     }
@@ -603,7 +603,7 @@ public final class SoundTunerActivity extends PavoGlassActivity {
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTextColor(color);
         v.setIncludeFontPadding(false);
-        v.setTypeface(mono ? Typeface.MONOSPACE : Typeface.create("sans-serif", Typeface.NORMAL));
+        v.setTypeface(mono ? Typeface.MONOSPACE : Fonts.ui());
         return v;
     }
 

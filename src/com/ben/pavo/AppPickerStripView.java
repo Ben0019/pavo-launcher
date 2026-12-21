@@ -428,8 +428,7 @@ final class AppPickerStripView extends FrameLayout {
         t.setText(value);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
         t.setTextColor(color);
-        t.setTypeface(android.graphics.Typeface.create(
-                medium ? "sans-serif-medium" : "sans-serif", android.graphics.Typeface.NORMAL));
+        t.setTypeface(Fonts.ui(medium));
         return t;
     }
 

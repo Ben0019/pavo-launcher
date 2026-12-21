@@ -137,6 +137,19 @@ final class AppDrawerOverlayView extends FrameLayout {
     private float labelSp = 14f;
     private String query = "";
     private boolean closing;
+    private boolean controllerALongFired;
+    private final Runnable controllerALongPress = new Runnable() {
+        @Override public void run() {
+            if (closing) return;
+            controllerALongFired = true;
+            Haptics.longPress(AppDrawerOverlayView.this);
+            if (isStyleVisible() || appMenuVisible()) return;
+            ensureControllerSelection();
+            List<Apps.Entry> entries = controllerEntries();
+            int pos = indexOfKey(entries, selectedKey);
+            if (pos >= 0) showAppMenu(entries.get(pos));
+        }
+    };
     private boolean searchOpen;
     private ValueAnimator widthAnim;
     private boolean controllerSelection;
@@ -265,7 +278,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         title.setTextColor(accent());
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         title.setLetterSpacing(0.16f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         title.setLongClickable(true);
         title.setOnLongClickListener(styleLongPress);
         title.setContentDescription("Hold for drawer style controls");
@@ -354,6 +367,7 @@ final class AppDrawerOverlayView extends FrameLayout {
 
         search = new EditText(c);
         search.setSingleLine(true);
+        search.setTypeface(Fonts.ui());
         search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         search.setTextColor(0xFFFFFFFF);
         search.setHintTextColor(0x80FFFFFF);
@@ -426,7 +440,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         favoritesLabel.setTextColor(0x99FFFFFF);
         favoritesLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
         favoritesLabel.setLetterSpacing(0.12f);
-        favoritesLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        favoritesLabel.setTypeface(Fonts.uiMedium());
         favoritesLabel.setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 2));
         favoritesLabel.setVisibility(View.GONE);
         panel.addView(favoritesLabel);
@@ -441,7 +455,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         allAppsLabel.setTextColor(0x99FFFFFF);
         allAppsLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
         allAppsLabel.setLetterSpacing(0.12f);
-        allAppsLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        allAppsLabel.setTypeface(Fonts.uiMedium());
         allAppsLabel.setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 2));
         allAppsLabel.setVisibility(View.GONE);
         panel.addView(allAppsLabel);
@@ -1079,7 +1093,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         title.setTextColor(accent());
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         title.setLetterSpacing(0.12f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         title.setPadding(0, Ui.dp(context, 2), 0, Ui.dp(context, 5));
         title.setOnTouchListener(new OnTouchListener() {
             @Override
@@ -1136,7 +1150,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         styleDone = done;
         done.setText("Done");
         done.setTextColor(0xFF061015);
-        done.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        done.setTypeface(Fonts.uiMedium());
         done.setGravity(Gravity.CENTER);
         done.setPadding(0, Ui.dp(context, 9), 0, Ui.dp(context, 9));
         done.setBackground(Ui.rounded(accent(), Ui.dpf(context, 14)));
@@ -1360,6 +1374,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         title.setText(store.labelFor(Item.app(e.pkg, e.activity), e.label));
         title.setTextColor(0x99FFFFFF);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        title.setTypeface(Fonts.uiMedium());
         title.setLetterSpacing(0.08f);
         title.setPadding(Ui.dp(context, 8), Ui.dp(context, 3),
                 Ui.dp(context, 8), Ui.dp(context, 7));
@@ -1441,6 +1456,9 @@ final class AppDrawerOverlayView extends FrameLayout {
     void dismissAnimated() {
         if (closing) return;
         closing = true;
+        removeCallbacks(controllerALongPress);
+        removeCallbacks(navStickRepeat);
+        removeCallbacks(navFastRepeat);
         Haptics.key(this);
         dismissKeyboard();
         int target = -(cardFrame.getWidth() + Ui.dp(context, 30));
@@ -1515,8 +1533,31 @@ final class AppDrawerOverlayView extends FrameLayout {
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (search != null && search.hasFocus()) return super.dispatchKeyEvent(event);
         int key = event.getKeyCode();
+        if (search != null && search.hasFocus()) {
+            if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_BUTTON_B) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) dismissKeyboard();
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_DOWN
+                    && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN
+                    || key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                dismissKeyboard();
+                return true;
+            }
+            if (key == KeyEvent.KEYCODE_BUTTON_A
+                    || key == KeyEvent.KEYCODE_DPAD_CENTER
+                    || key == KeyEvent.KEYCODE_ENTER) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    dismissKeyboard();
+                    post(new Runnable() {
+                        @Override public void run() { onControllerSelect(); }
+                    });
+                }
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
         if (mapperMode && key == KeyEvent.KEYCODE_C) {
             handleDrawerShortcutKey(event);
             return true;
@@ -1541,14 +1582,25 @@ final class AppDrawerOverlayView extends FrameLayout {
         if (key == KeyEvent.KEYCODE_BUTTON_A
                 || key == KeyEvent.KEYCODE_DPAD_CENTER
                 || key == KeyEvent.KEYCODE_ENTER) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN
-                    && event.getRepeatCount() == 0) {
-                post(new Runnable() {
-                    @Override
-                    public void run() {
-                        onControllerSelect();
-                    }
-                });
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (event.getRepeatCount() == 0 && !isStyleVisible() && !appMenuVisible()) {
+                    controllerALongFired = false;
+                    removeCallbacks(controllerALongPress);
+                    postDelayed(controllerALongPress,
+                            android.view.ViewConfiguration.getLongPressTimeout());
+                }
+            } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                removeCallbacks(controllerALongPress);
+                boolean longFired = controllerALongFired;
+                controllerALongFired = false;
+                if (!longFired) {
+                    post(new Runnable() {
+                        @Override
+                        public void run() {
+                            onControllerSelect();
+                        }
+                    });
+                }
             }
             return true;
         }

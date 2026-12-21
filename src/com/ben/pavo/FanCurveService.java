@@ -40,20 +40,38 @@ public final class FanCurveService extends Service {
 
     static void start(Context c) {
         if (c == null) return;
+        if (c == null) return;
         Intent i = new Intent(c, FanCurveService.class).setAction(ACTION_START);
-        c.startService(i);
+        try {
+            ServiceNotifications.start(c, i);
+        } catch (Throwable ignored) {
+        }
     }
 
     static void update(Context c) {
         if (c == null) return;
         Intent i = new Intent(c, FanCurveService.class).setAction(ACTION_UPDATE);
-        c.startService(i);
+        try {
+            c.startService(i);
+        } catch (Throwable t) {
+            try {
+                ServiceNotifications.start(c, i);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     static void stop(Context c) {
         if (c == null) return;
         Intent i = new Intent(c, FanCurveService.class).setAction(ACTION_STOP);
-        c.startService(i);
+        try {
+            c.startService(i);
+        } catch (Throwable t) {
+            try {
+                c.stopService(new Intent(c, FanCurveService.class));
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     @Override
@@ -130,6 +148,13 @@ public final class FanCurveService extends Service {
         public void run() {
             if (!running) return;
             Prefs prefs = new Prefs(FanCurveService.this);
+            if (!prefs.fanControlEnabled()) {
+                running = false;
+                FanWatchdog.disarm(FanCurveService.this);
+                try { stopForeground(true); } catch (Throwable ignored) {}
+                stopSelf();
+                return;
+            }
             FanWatchdog.beat(FanCurveService.this);
             if (ExternalTuner.ownsFan(FanCurveService.this)) {
                 // A game in the Winlator fork drives the fan: writing our curve too makes the

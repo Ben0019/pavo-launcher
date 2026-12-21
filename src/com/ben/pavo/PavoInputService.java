@@ -109,6 +109,7 @@ public final class PavoInputService extends Service {
     private volatile boolean drawerOverlayVisible;
 
     private String swallowCaptureUp;
+    private long swallowCaptureDeadline;
     private String mappedDown;
     private boolean mappedLongFired;
     private String drawerMappedDown;
@@ -221,6 +222,9 @@ public final class PavoInputService extends Service {
 
     static boolean shouldRun(Context c) {
         if (c == null) return false;
+        // Without the OEM privileged service there is no controller daemon to
+        // connect to; don't keep an FGS alive retrying forever.
+        if (!PServer.available()) return false;
         Prefs prefs = new Prefs(c);
         return !prefs.perfControllerRaw().isEmpty()
                 || !prefs.drawerControllerRaw().isEmpty()
@@ -444,6 +448,7 @@ public final class PavoInputService extends Service {
         main.removeCallbacksAndMessages(null);
         instance = null;
         socketReady = false;
+        ControllerRemapManager.setDrawerL3R3Blocked(this, false);
         capturing = false;
         captureDeadline = 0L;
         swallowWanted = false;
@@ -478,6 +483,11 @@ public final class PavoInputService extends Service {
                 local = new LocalSocket();
                 local.connect(new LocalSocketAddress(ControllerRemapManager.SOCKET,
                         LocalSocketAddress.Namespace.ABSTRACT));
+                android.net.Credentials cred = local.getPeerCredentials();
+                if (cred == null || cred.getUid() != 0) {
+                    try { local.close(); } catch (Throwable ignored) {}
+                    throw new java.io.IOException("input socket peer is not root");
+                }
                 synchronized (PavoInputService.this) {
                     socket = local;
                     writer = new BufferedWriter(new OutputStreamWriter(
@@ -487,7 +497,15 @@ public final class PavoInputService extends Service {
                 }
                 socketReady = true;
                 updateNotification("Controller shortcuts active");
-                updateSwallow();
+                main.post(new Runnable() {
+                    @Override public void run() {
+                        if (swallowCaptureUp != null) {
+                            swallowCaptureUp = null;
+                            swallowCaptureDeadline = 0L;
+                        }
+                        updateSwallow();
+                    }
+                });
                 main.post(new Runnable() {
                     @Override
                     public void run() {
@@ -552,8 +570,18 @@ public final class PavoInputService extends Service {
 
     /** Recompute the swallow state from every modal surface that owns input. */
     private void updateSwallow() {
+        boolean l3r3 = accessibilityDrawerVisible || drawerOverlayVisible;
         sendSwallow(drawerOverlayVisible || panelWanted);
-        sendSwallowL3R3(accessibilityDrawerVisible || drawerOverlayVisible);
+        sendSwallowL3R3(l3r3);
+        // Keep the file marker in sync with the live socket flag so a marker
+        // left behind by a crash is recreated only while it is really needed.
+        ControllerRemapManager.setDrawerL3R3Blocked(this, l3r3);
+    }
+
+    /** Swallow the release of the key that just finished a shortcut capture. */
+    private void swallowCaptureKey(String key) {
+        swallowCaptureUp = key;
+        swallowCaptureDeadline = SystemClock.uptimeMillis() + 2500L;
     }
 
     private void sendSwallowL3R3(boolean swallow) {
@@ -669,7 +697,7 @@ public final class PavoInputService extends Service {
                 else prefs.setDrawerCombo(combo);
                 capturing = false;
                 comboCaptureFirst = null;
-                swallowCaptureUp = key;
+                swallowCaptureKey(key);
                 main.removeCallbacks(captureTimeout);
                 final String label = friendlyKey(target == CAPTURE_PERF_COMBO
                         ? combo.substring(0, combo.indexOf('+')) : combo)
@@ -692,7 +720,7 @@ public final class PavoInputService extends Service {
             else if (target == CAPTURE_RECENTS_SHORT) prefs.setRecentsShortRaw(key);
             else prefs.setPerfControllerRaw(key);
             capturing = false;
-            swallowCaptureUp = key;
+            swallowCaptureKey(key);
             main.removeCallbacks(captureTimeout);
             final String label = friendlyKey(key);
             main.post(new Runnable() {
@@ -723,11 +751,19 @@ public final class PavoInputService extends Service {
         String key = RootlessUinput.linuxLabel(raw);
         if (key == null) return;
         if (swallowCaptureUp != null) {
+            boolean expired = SystemClock.uptimeMillis() > swallowCaptureDeadline;
             if (key.equals(swallowCaptureUp) && up) {
                 swallowCaptureUp = null;
+                swallowCaptureDeadline = 0L;
                 updateSwallow();
+                return;
             }
-            return;
+            if (!expired) return;
+            // The release was lost (controller unplugged or daemon restarted):
+            // never let a stale capture key swallow all later input.
+            swallowCaptureUp = null;
+            swallowCaptureDeadline = 0L;
+            updateSwallow();
         }
 
         if (comboConsumed.contains(key)) {
@@ -735,8 +771,15 @@ public final class PavoInputService extends Service {
             return;
         }
         if (handleComboShortcut(key, down, up)) return;
-        if (QuickPanelHost.isVisible()
-                && QuickPanelHost.handleControllerKey(key, down, repeat)) {
+        if (QuickPanelHost.isVisible()) {
+            if (QuickPanelHost.handleControllerKey(key, down, repeat)) return;
+            // The panel owns the controller while open: only its own shortcut
+            // may toggle it closed, every other key is swallowed.
+            Prefs quickPrefs = new Prefs(this);
+            String openKey = quickPrefs.quickControllerRaw();
+            if (openKey != null && openKey.equals(key) && down) {
+                QuickPanelHost.toggleFromShortcut(this);
+            }
             return;
         }
         if (drawerOverlayVisible && handleDrawerControllerKey(raw, down, up, repeat)) {

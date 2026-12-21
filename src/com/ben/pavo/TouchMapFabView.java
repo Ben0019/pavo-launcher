@@ -26,7 +26,7 @@ final class TouchMapFabView extends View {
         glyph.setStyle(Paint.Style.STROKE);
         glyph.setStrokeWidth(Ui.dp(context, 1.8f));
         glyph.setStrokeCap(Paint.Cap.ROUND);
-        glyph.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        glyph.setTypeface(Fonts.uiMedium());
     }
 
     void setEditing(boolean editing) {

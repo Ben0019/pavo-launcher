@@ -5,9 +5,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SDK="${ANDROID_SDK_ROOT:-$HOME/.local/opt/android-sdk}"
+SDK="${ANDROID_SDK_ROOT:-$HOME/Work/.local-toolchain/sdk}"
 PLATFORM="$SDK/platforms/android-35/android.jar"
-JAVA_HOME="${JAVA_HOME:-$HOME/.local/opt/jdk}"
+JAVA_HOME="${JAVA_HOME:-$HOME/Work/.local-toolchain/jdk}"
 PATH="$JAVA_HOME/bin:$PATH"
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT

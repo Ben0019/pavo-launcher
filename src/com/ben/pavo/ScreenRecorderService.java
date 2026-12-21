@@ -251,30 +251,45 @@ public final class ScreenRecorderService extends Service {
         }
     };
 
+    private int readShowTouches() {
+        try {
+            return Settings.System.getInt(getContentResolver(), "show_touches", 0);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    private void writeShowTouches(int value) {
+        boolean sent = PServer.available()
+                && PServer.run("settings put system show_touches " + value);
+        if (!sent) {
+            try {
+                Settings.System.putInt(getContentResolver(), "show_touches", value);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void applyTouchDots(boolean enable) {
         try {
-            if (enable) {
-                boolean changed = PServer.available()
-                        && PServer.run("settings put system show_touches 1");
-                if (!changed) {
-                    try {
-                        Settings.System.putInt(getContentResolver(), "show_touches", 1);
-                        changed = true;
-                    } catch (Throwable ignored) {}
-                }
-                touchesChanged = changed;
-            } else {
-                boolean off = PServer.available()
-                        && PServer.run("settings put system show_touches 0");
-                if (!off) {
-                    try {
-                        Settings.System.putInt(getContentResolver(),
-                                "show_touches", 0);
-                    } catch (Throwable ignored) {}
-                }
-                touchesChanged = false;
-            }
+            if (previousShowTouches < 0) previousShowTouches = readShowTouches();
+            int target = enable ? 1 : 0;
+            if (previousShowTouches == target && !touchesChanged) return;
+            writeShowTouches(target);
+            touchesChanged = previousShowTouches != target;
         } catch (Throwable ignored) {}
+    }
+
+    /** Put the user's original "show touches" setting back when recording ends. */
+    private void restoreTouchDots() {
+        if (!touchesChanged) {
+            previousShowTouches = -1;
+            return;
+        }
+        try {
+            writeShowTouches(previousShowTouches < 0 ? 0 : previousShowTouches);
+        } catch (Throwable ignored) {}
+        touchesChanged = false;
+        previousShowTouches = -1;
     }
 
     /** The launcher keeps touch dots off unless a recorder session is running. */
@@ -371,13 +386,22 @@ public final class ScreenRecorderService extends Service {
     }
 
     private void fail(String message) {
+        main.removeCallbacksAndMessages(null);
         if (overlay != null) { overlay.hide(); overlay = null; }
         lastError = message == null ? "Recording failed." : message;
         recording = false;
         saving = false;
         notificationText = "Recording failed";
         LToast.makeText(this, lastError, Toast.LENGTH_LONG).show();
+        final ScreenRecorderEngine current = engine;
         cleanup();
+        if (current != null) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try { current.stop(); } catch (Throwable ignored) {}
+                }
+            }, "sr-fail-release").start();
+        }
         stopSelf();
     }
 
@@ -486,7 +510,7 @@ public final class ScreenRecorderService extends Service {
 
     private void cleanup() {
         if (overlay != null) { overlay.hide(); overlay = null; }
-        applyTouchDots(false);
+        restoreTouchDots();
         if (projection != null) {
             try { projection.stop(); } catch (Throwable ignored) {}
             projection = null;
@@ -506,11 +530,17 @@ public final class ScreenRecorderService extends Service {
 
     @Override
     public void onDestroy() {
-        main.removeCallbacks(ticker);
-        if (engine != null) {
-            try { engine.stop(); } catch (Throwable ignored) {}
-        }
+        main.removeCallbacksAndMessages(null);
+        final ScreenRecorderEngine current = engine;
         cleanup();
+        if (current != null) {
+            // Never join codec threads/muxer finalization on the main thread.
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try { current.stop(); } catch (Throwable ignored) {}
+                }
+            }, "sr-destroy-release").start();
+        }
         recording = false;
         super.onDestroy();
     }

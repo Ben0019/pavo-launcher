@@ -114,9 +114,9 @@ final class OdinOutlineView extends View implements SensorEventListener {
         pulsePaint.setStyle(Paint.Style.STROKE);
         pulsePaint.setStrokeCap(Paint.Cap.ROUND);
         gameText.setTextAlign(Paint.Align.CENTER);
-        gameText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        gameText.setTypeface(Fonts.uiMedium());
         text.setTextAlign(Paint.Align.CENTER);
-        text.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        text.setTypeface(Fonts.uiMedium());
         backFill.setStyle(Paint.Style.FILL);
         backFill.setColor(0x322F6DBE);
         backLine.setStyle(Paint.Style.STROKE);

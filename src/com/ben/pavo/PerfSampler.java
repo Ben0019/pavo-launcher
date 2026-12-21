@@ -127,11 +127,8 @@ final class PerfSampler {
         if (cache == null) return null;
         try {
             if (procScript == null || !procScript.exists()) {
-                File script = new File(cache, "aurora-proc.sh");
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(script);
-                fos.write(PROC_SCRIPT.getBytes("UTF-8"));
-                fos.close();
-                procScript = script;
+                procScript = freshScript(cache, "aurora-proc-", PROC_SCRIPT);
+                if (procScript == null) return null;
             }
             File out = new File(cache, "aurora-proc.txt");
             String text = readAllText(out);
@@ -147,12 +144,43 @@ final class PerfSampler {
             }
             if (procKickNs == 0) {
                 procKickNs = now;
+                if (!writeScript(procScript, PROC_SCRIPT)) return null;
                 PServer.run("sh " + procScript.getAbsolutePath()
                         + " " + out.getAbsolutePath());
             }
             return null;
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    private static File freshScript(File cache, String prefix, String body) {
+        try {
+            File script = File.createTempFile(prefix, ".sh", cache);
+            writeScript(script, body);
+            return script;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static boolean writeScript(File script, String body) {
+        if (script == null) return false;
+        try {
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(script, false);
+            try {
+                fos.write(body.getBytes("UTF-8"));
+                fos.getFD().sync();
+            } finally {
+                fos.close();
+            }
+            script.setReadable(false, false);
+            script.setWritable(false, false);
+            script.setReadable(true, true);
+            script.setWritable(true, true);
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -701,13 +729,8 @@ final class PerfSampler {
         File cache = context.getCacheDir();
         if (cache == null) return;
         if (pserverScript == null || !pserverScript.exists()) {
-            File script = new File(cache, "aurora-fps.sh");
-            try {
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(script);
-                fos.write(PSERVER_SCRIPT.getBytes("UTF-8"));
-                fos.close();
-                pserverScript = script;
-            } catch (Throwable t) {
+            pserverScript = freshScript(cache, "aurora-fps-", PSERVER_SCRIPT);
+            if (pserverScript == null) {
                 pserverOffUntil = now + PSERVER_OFF_NS;
                 return;
             }
@@ -741,7 +764,8 @@ final class PerfSampler {
                 out.delete();
             } catch (Throwable ignored) {
             }
-            if (!PServer.run("sh " + pserverScript.getAbsolutePath() + " "
+            if (!writeScript(pserverScript, PSERVER_SCRIPT)
+                    || !PServer.run("sh " + pserverScript.getAbsolutePath() + " "
                     + out.getAbsolutePath() + " " + token)) {
                 pserverOffUntil = now + PSERVER_OFF_NS;
                 return;

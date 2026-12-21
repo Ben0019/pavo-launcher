@@ -122,9 +122,11 @@ final class Weather {
     }
 
     private static String http(String url) throws Exception {
+        if (!url.startsWith("https://")) throw new IllegalArgumentException("HTTPS only");
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(9000);
         conn.setReadTimeout(9000);
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestProperty("User-Agent", "Aurora-Launcher");
         try {
             int code = conn.getResponseCode();
@@ -133,7 +135,12 @@ final class Weather {
             try (BufferedReader r = new BufferedReader(
                     new InputStreamReader(conn.getInputStream()))) {
                 String line;
-                while ((line = r.readLine()) != null) sb.append(line);
+                while ((line = r.readLine()) != null) {
+                    if (sb.length() + line.length() > 256 * 1024) {
+                        throw new IllegalStateException("Response too large");
+                    }
+                    sb.append(line);
+                }
             }
             return sb.toString();
         } finally {

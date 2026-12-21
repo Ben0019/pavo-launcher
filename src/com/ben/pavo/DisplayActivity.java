@@ -482,7 +482,7 @@ public final class DisplayActivity extends PavoGlassActivity {
                 runSystem(new Runnable() {
                     @Override
                     public void run() {
-                        DisplayTuner.resetDisplay();
+                        DisplayTuner.resetDisplay(DisplayActivity.this);
                     }
                 }, true);
                 toast("Display reset to stock");
@@ -513,7 +513,7 @@ public final class DisplayActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView title = text("DISPLAY", 20f, TEXT, true);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.05f);
         title.setGravity(Gravity.CENTER);
         titles.addView(title, new LinearLayout.LayoutParams(
@@ -1313,7 +1313,7 @@ public final class DisplayActivity extends PavoGlassActivity {
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
         t.setTextColor(color);
         if (medium) {
-            t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            t.setTypeface(Fonts.uiMedium());
         }
         return t;
     }

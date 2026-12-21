@@ -63,6 +63,9 @@ final class FtpServer {
     private final String password;
     private final Listener listener;
     private final AtomicInteger clients = new AtomicInteger();
+    private final java.util.Set<Session> sessions =
+            Collections.synchronizedSet(new java.util.HashSet<Session>());
+    private static final int MAX_CLIENTS = 8;
 
     private ServerSocket server;
     private Thread acceptThread;
@@ -134,6 +137,19 @@ final class FtpServer {
     void stop() {
         running = false;
         closeQuietly();
+        // Close every established session too: stopping the server must end
+        // active clients immediately, not leave them reading/writing storage.
+        List<Session> open;
+        synchronized (sessions) {
+            open = new ArrayList<>(sessions);
+            sessions.clear();
+        }
+        for (Session session : open) {
+            try {
+                session.closeNow();
+            } catch (Throwable ignored) {
+            }
+        }
         log("Stopped");
         if (listener != null) listener.onClients(0);
     }
@@ -150,13 +166,37 @@ final class FtpServer {
         while (running) {
             try {
                 Socket socket = server.accept();
-                Session session = new Session(socket);
+                if (clients.get() >= MAX_CLIENTS) {
+                    try {
+                        socket.getOutputStream().write(
+                                "421 Too many connections\r\n".getBytes("UTF-8"));
+                        socket.getOutputStream().flush();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        socket.close();
+                    } catch (Throwable ignored) {
+                    }
+                    continue;
+                }
+                final Session session = new Session(socket);
                 clients.incrementAndGet();
+                sessions.add(session);
                 if (listener != null) listener.onClients(clients.get());
                 new Thread(session, "ftp-client").start();
             } catch (Throwable t) {
-                if (running) log("Accept failed: " + t.getMessage());
-                break;
+                if (!running) break;
+                if (server == null || server.isClosed()) {
+                    running = false;
+                    break;
+                }
+                log("Accept failed: " + t.getMessage());
+                try {
+                    Thread.sleep(200L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         }
     }
@@ -215,9 +255,18 @@ final class FtpServer {
         private java.net.InetSocketAddress active;
         private File renameFrom;
         private boolean loggedIn;
+        private boolean userOk;
 
         Session(Socket socket) {
             this.socket = socket;
+        }
+
+        void closeNow() {
+            closePassive();
+            try {
+                socket.close();
+            } catch (Throwable ignored) {
+            }
         }
 
         @Override
@@ -228,11 +277,12 @@ final class FtpServer {
                 out = new OutputStreamWriter(socket.getOutputStream(), "UTF-8");
                 reply("220 Pavo FTP ready");
                 String line;
-                while ((line = in.readLine()) != null) {
+                while (running && (line = in.readLine()) != null) {
                     if (!handle(line)) break;
                 }
             } catch (Throwable ignored) {
             } finally {
+                sessions.remove(this);
                 closePassive();
                 try {
                     socket.close();
@@ -244,6 +294,7 @@ final class FtpServer {
         }
 
         private boolean handle(String raw) throws IOException {
+            if (!running) return false;
             int space = raw.indexOf(' ');
             String cmd = (space < 0 ? raw : raw.substring(0, space)).trim().toUpperCase(Locale.ROOT);
             String arg = space < 0 ? "" : raw.substring(space + 1).trim();
@@ -252,21 +303,34 @@ final class FtpServer {
                 return false;
             }
             if (cmd.equals("USER")) {
+                loggedIn = false;
                 if (anonymous) {
+                    userOk = true;
                     reply("331 Anonymous login ok, send any password");
-                } else if (arg.equals(user)) {
+                } else if (!user.isEmpty() && arg.equals(user)) {
+                    userOk = true;
                     reply("331 Password required");
                 } else {
+                    userOk = false;
                     reply("530 Unknown user");
                 }
                 return true;
             }
             if (cmd.equals("PASS")) {
-                if (anonymous || arg.equals(password)) {
+                if (!userOk) {
+                    reply("503 Login with USER first");
+                } else if (anonymous || passwordMatches(arg)) {
                     loggedIn = true;
+                    userOk = false;
                     reply("230 Logged in");
                     log("Login from " + socket.getInetAddress().getHostAddress());
                 } else {
+                    try {
+                        Thread.sleep(700L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    loggedIn = false;
                     reply("530 Login incorrect");
                 }
                 return true;
@@ -277,7 +341,7 @@ final class FtpServer {
             }
             if (cmd.equals("FEAT")) {
                 replyLines("211-Features:", " UTF8", " EPSV", " PASV", " SIZE", " MDTM",
-                        " REST STREAM", "211 End");
+                        "211 End");
                 return true;
             }
             if (cmd.equals("OPTS")) {
@@ -327,6 +391,10 @@ final class FtpServer {
                     if (p.length != 6) throw new NumberFormatException();
                     String host = p[0] + "." + p[1] + "." + p[2] + "." + p[3];
                     int port = (Integer.parseInt(p[4]) << 8) + Integer.parseInt(p[5]);
+                    if (!activeTargetAllowed(host, port)) {
+                        reply("501 PORT target must be this client");
+                        return true;
+                    }
                     active = new java.net.InetSocketAddress(host, port);
                     closePassive();
                     reply("200 Active mode");
@@ -339,7 +407,12 @@ final class FtpServer {
                 try {
                     String[] p = arg.split("\\|");
                     if (p.length < 4) throw new NumberFormatException();
-                    active = new java.net.InetSocketAddress(p[2], Integer.parseInt(p[3]));
+                    int port = Integer.parseInt(p[3]);
+                    if (!activeTargetAllowed(p[2], port)) {
+                        reply("501 EPRT target must be this client");
+                        return true;
+                    }
+                    active = new java.net.InetSocketAddress(p[2], port);
                     closePassive();
                     reply("200 Active mode");
                 } catch (Throwable t) {
@@ -460,6 +533,26 @@ final class FtpServer {
             return true;
         }
 
+        private boolean activeTargetAllowed(String host, int port) {
+            if (port < 1024 || port > 65535) return false;
+            try {
+                java.net.InetAddress target = java.net.InetAddress.getByName(host);
+                return target.equals(socket.getInetAddress());
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        private boolean passwordMatches(String given) {
+            try {
+                return java.security.MessageDigest.isEqual(
+                        password.getBytes("UTF-8"),
+                        (given == null ? "" : given).getBytes("UTF-8"));
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
         private void openPassive(boolean extended) throws IOException {
             closePassive();
             passive = new ServerSocket();
@@ -484,12 +577,28 @@ final class FtpServer {
                 active = null;
                 Socket data = new Socket();
                 data.connect(target, 10_000);
+                data.setSoTimeout(60_000);
                 return data;
             }
             if (passive == null) throw new IOException("No passive socket");
-            Socket data = passive.accept();
-            closePassive();
-            return data;
+            long deadline = System.currentTimeMillis() + 15_000L;
+            while (true) {
+                Socket data = passive.accept();
+                java.net.InetAddress peer = data.getInetAddress();
+                if (peer != null && peer.equals(socket.getInetAddress())) {
+                    data.setSoTimeout(60_000);
+                    closePassive();
+                    return data;
+                }
+                try {
+                    data.close();
+                } catch (Throwable ignored) {
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    closePassive();
+                    throw new IOException("Data connection from wrong host");
+                }
+            }
         }
 
         /** Machine-readable listing used by FileZilla, WinSCP and friends. */
@@ -604,16 +713,39 @@ final class FtpServer {
                          OutputStream out = data.getOutputStream()) {
                         byte[] buf = new byte[64 * 1024];
                         int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        while ((n = in.read(buf)) > 0) {
+                            if (!running) throw new IOException("stopped");
+                            out.write(buf, 0, n);
+                        }
                     }
                 } else {
                     File parent = file.getParentFile();
-                    if (parent != null) parent.mkdirs();
+                    if (parent == null) parent = new File(".");
+                    if (!parent.exists()) parent.mkdirs();
+                    // Unique temp per session so concurrent STORs to the same
+                    // destination cannot overwrite or rename each other's file.
+                    File part = File.createTempFile(".pavo-", ".part", parent);
+                    boolean ok = false;
                     try (InputStream in = data.getInputStream();
-                         OutputStream out = new FileOutputStream(file)) {
+                         OutputStream raw = new FileOutputStream(part)) {
                         byte[] buf = new byte[64 * 1024];
                         int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        while ((n = in.read(buf)) > 0) {
+                            if (!running) throw new IOException("stopped");
+                            raw.write(buf, 0, n);
+                        }
+                        raw.flush();
+                        if (raw instanceof FileOutputStream) {
+                            ((FileOutputStream) raw).getFD().sync();
+                        }
+                        ok = true;
+                    } finally {
+                        if (!ok) part.delete();
+                    }
+                    if (!part.renameTo(file)) {
+                        part.delete();
+                        reply("550 Could not store file");
+                        return;
                     }
                 }
             } catch (Throwable t) {
@@ -624,12 +756,15 @@ final class FtpServer {
         }
 
         private boolean writable(File file) {
-            if (file == null) return false;
+            if (file == null || anonymous) return false;
             try {
                 String path = file.getCanonicalPath();
                 for (Root r : roots) {
                     String base = r.dir.getCanonicalPath();
-                    if (path.equals(base) || path.startsWith(base + "/")) return r.writable();
+                    // The shared root folder itself must never be renamed or
+                    // deleted; only entries below it may be modified.
+                    if (path.equals(base)) return false;
+                    if (path.startsWith(base + File.separator)) return r.writable();
                 }
             } catch (Throwable ignored) {
             }

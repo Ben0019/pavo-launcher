@@ -427,10 +427,26 @@ final class DisplayTuner {
         return cmd.toString();
     }
 
-    static void resetDisplay() {
+    static void resetDisplay(android.content.Context context) {
+        int peakHz = 60;
+        try {
+            android.hardware.display.DisplayManager dm =
+                    (android.hardware.display.DisplayManager) context.getSystemService(
+                            android.content.Context.DISPLAY_SERVICE);
+            android.view.Display display = dm == null ? null
+                    : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+            float peak = 0f;
+            if (display != null) {
+                for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                    if (mode != null) peak = Math.max(peak, mode.getRefreshRate());
+                }
+            }
+            if (peak > 0f) peakHz = Math.max(30, Math.round(peak));
+        } catch (Throwable ignored) {
+        }
         write("wm size reset; wm density reset; "
                 + "settings put system min_refresh_rate 0; "
-                + "settings put system peak_refresh_rate 120; "
+                + "settings put system peak_refresh_rate " + peakHz + "; "
                 + "settings put system accelerometer_rotation 1");
     }
 

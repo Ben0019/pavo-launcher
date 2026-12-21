@@ -103,19 +103,22 @@ final class ScreenStream {
         try {
             String f = fifo.getAbsolutePath();
             String p = pidFile.getAbsolutePath();
-            String sh = "#!/system/bin/sh\n"
-                    + "pkill -f 'screenrecord.*pavo_ambient' 2>/dev/null\n"
+            String uid = String.valueOf(android.os.Process.myUid());
+            String sh = "pkill -f 'screenrecord.*pavo_ambient' 2>/dev/null\n"
                     + "rm -f " + f + " " + p + "\n"
                     + "mkfifo " + f + "\n"
-                    + "chmod 666 " + f + "\n"
+                    + "chown " + uid + " " + f + "\n"
+                    + "chmod 600 " + f + "\n"
                     + "screenrecord --output-format=raw-frames --size "
                     + WIDTH + "x" + HEIGHT + " --time-limit 0 " + f
                     + " >" + logFile.getAbsolutePath() + " 2>&1 &\n"
-                    + "echo $! > " + p + "\n";
-            FileOutputStream out = new FileOutputStream(script);
-            out.write(sh.getBytes("UTF-8"));
-            out.close();
-            if (!PServer.run("sh " + script.getAbsolutePath())) return false;
+                    + "echo $! > " + p + "\n"
+                    + "chown " + uid + " " + p + " 2>/dev/null\n"
+                    + "chmod 600 " + p + " 2>/dev/null\n";
+            // Runs from a private temp script created by PServer.exec; no
+            // predictable cache script is ever executed as root.
+            PServer.exec(sh, 2000L);
+            script.delete();
             reader = new Thread(new Runnable() {
                 @Override public void run() {
                     readLoop();
@@ -226,8 +229,15 @@ final class ScreenStream {
         try {
             String f = fifo.getAbsolutePath();
             String p = pidFile.getAbsolutePath();
-            PServer.run("kill $(cat " + p + ") 2>/dev/null; rm -f "
-                    + f + " " + p + " " + logFile.getAbsolutePath());
+            int pid = -1;
+            try (java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.FileReader(pidFile))) {
+                String line = r.readLine();
+                if (line != null) pid = Integer.parseInt(line.trim());
+            } catch (Throwable ignored) {
+            }
+            if (pid > 0) PServer.killVerified(pid, "pavo_ambient", false);
+            PServer.run("rm -f " + f + " " + p + " " + logFile.getAbsolutePath());
         } catch (Throwable ignored) {
         }
     }

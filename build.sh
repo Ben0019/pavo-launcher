@@ -28,8 +28,10 @@ NATIVE_CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android3
 if [[ -x "$NATIVE_CC" ]]; then
   mkdir -p assets
   "$NATIVE_CC" -O2 -Wall -Wextra -fPIE -pie -s \
+    -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
     -o assets/pavo-remap native/pavo-remap.c -lm
   "$NATIVE_CC" -O2 -Wall -Wextra -fPIE -pie -s \
+    -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
     -o assets/pavo-touchmap native/pavo-touchmap.c -lm
 else
   echo "Android NDK compiler not found at $NATIVE_CC" >&2
@@ -71,16 +73,21 @@ PYZIP
 
 "$BT/zipalign" -f 4 build/apk/unsigned.apk build/apk/aligned.apk
 
+export PAVO_SIGN_KS_PASS="$KS_PASS"
+export PAVO_SIGN_KEY_PASS="$KEY_PASS"
 if [[ ! -f "$KS" ]]; then
   mkdir -p "$(dirname "$KS")"
   keytool -genkeypair -keystore "$KS" -alias pavo \
-    -storepass "$KS_PASS" -keypass "$KEY_PASS" -keyalg RSA -keysize 2048 \
+    -storepass:env PAVO_SIGN_KS_PASS -keypass:env PAVO_SIGN_KEY_PASS \
+    -keyalg RSA -keysize 2048 \
     -validity 10000 -dname "CN=Pavo, O=Pavo, C=US" >/dev/null 2>&1
 fi
 
 "$BT/apksigner" sign \
-  --ks "$KS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" \
+  --ks "$KS" --ks-pass env:PAVO_SIGN_KS_PASS \
+  --key-pass env:PAVO_SIGN_KEY_PASS \
   --out Pavo.apk build/apk/aligned.apk
+unset PAVO_SIGN_KS_PASS PAVO_SIGN_KEY_PASS
 
 "$BT/apksigner" verify Pavo.apk
 ls -lh Pavo.apk

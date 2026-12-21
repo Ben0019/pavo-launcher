@@ -67,6 +67,7 @@ final class ScreenRecorderEngine {
     private volatile boolean stopRequested;
     private volatile Throwable failure;
     private volatile boolean audioEnabled;
+    private volatile boolean failureReported;
     private volatile boolean paused;
     private volatile boolean deviceAudioOn;
     private volatile boolean micAudioOn;
@@ -110,12 +111,23 @@ final class ScreenRecorderEngine {
 
     void start() throws Exception {
         if (running) return;
-        output = createOutputFile();
-        prepareVideo();
-        prepareAudio();
-        sink = config.isAvi()
-                ? new AviSink(output, config, audioEnabled)
-                : new MuxerSink(output, config, audioEnabled);
+        try {
+            output = createOutputFile();
+            prepareVideo();
+            prepareAudio();
+            sink = config.isAvi()
+                    ? new AviSink(output, config, audioEnabled)
+                    : new MuxerSink(output, config, audioEnabled);
+        } catch (Throwable t) {
+            releasePartial();
+            sink = null;
+            if (output != null) {
+                try { output.delete(); } catch (Throwable ignored) {}
+                output = null;
+            }
+            throw t instanceof Exception ? (Exception) t
+                    : new IOException("Could not start screen capture", t);
+        }
         running = true;
         try {
             // Both audio and video timestamps are mapped onto this monotonic
@@ -302,9 +314,8 @@ final class ScreenRecorderEngine {
                     if (!running && emptyReads > 300L) break;
                 }
             } catch (Throwable t) {
-                failure = t;
-                running = false;
                 Log.e(TAG, "video encoder failed", t);
+                recordFailure(t);
                 break;
             }
         }
@@ -514,10 +525,7 @@ final class ScreenRecorderEngine {
                     }
                 }
             } catch (Throwable t) {
-                if (running) {
-                    failure = t;
-                    running = false;
-                }
+                if (running) recordFailure(t);
                 break;
             }
             if (!running) break;
@@ -573,8 +581,7 @@ final class ScreenRecorderEngine {
                     drainAudioEncoder(info, false);
                 }
             } catch (Throwable t) {
-                failure = t;
-                running = false;
+                recordFailure(t);
                 break;
             }
         }
@@ -586,7 +593,7 @@ final class ScreenRecorderEngine {
                 feedAudioEos(lastAudioPtsUs + 1000L);
                 drainAudioEncoder(info, true);
             } catch (Throwable t) {
-                if (failure == null) failure = t;
+                recordFailure(t);
             }
         }
     }
@@ -705,7 +712,7 @@ final class ScreenRecorderEngine {
                     return;
                 }
             } catch (Throwable t) {
-                if (failure == null) failure = t;
+                recordFailure(t);
                 return;
             }
             if (untilEos && System.nanoTime() > deadline) return;
@@ -752,6 +759,18 @@ final class ScreenRecorderEngine {
 
     private void info(String message) {
         if (listener != null) listener.onInfo(message);
+    }
+
+    /** Store the first runtime failure and tell the service so it can stop/UI-fail promptly. */
+    private void recordFailure(Throwable t) {
+        if (t == null) return;
+        if (failure == null) failure = t;
+        running = false;
+        if (failureReported) return;
+        failureReported = true;
+        String message = t.getMessage();
+        if (message == null || message.trim().isEmpty()) message = "Recording failed";
+        if (listener != null) listener.onError(message);
     }
 
     // ------------------------------------------------------------------

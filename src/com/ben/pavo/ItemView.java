@@ -101,7 +101,7 @@ final class ItemView extends LinearLayout {
         label.setGravity(Gravity.CENTER);
         label.setMaxLines(1);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        label.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        label.setTypeface(Fonts.ui());
         label.setShadowLayer(Ui.dpf(c, 3), 0, Ui.dpf(c, 1), 0xB3000000);
         // A little breathing room so scrolling names never touch the next cell.
         label.setPadding(Ui.dp(c, 3), 0, Ui.dp(c, 3), 0);

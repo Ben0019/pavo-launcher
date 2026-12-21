@@ -44,6 +44,9 @@ public final class FileEditorActivity extends PavoGlassActivity {
     private static final int TEXT = 0xF2FFFFFF;
     private static final int MUTED = 0x88FFFFFF;
     private static final long MAX_EDITABLE_BYTES = 4L * 1024L * 1024L;
+    private static final int SAVE_STATE_TEXT_LIMIT = 120_000;
+    private static final String DRAFT_NAME = "editor-draft.tmp";
+    private boolean hadBom;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private Prefs prefs;
@@ -83,7 +86,28 @@ public final class FileEditorActivity extends PavoGlassActivity {
             return;
         }
         if (savedInstanceState != null) {
-            pendingText = savedInstanceState.getCharSequence("editor_text");
+            if (savedInstanceState.getBoolean("editor_has_draft", false)) {
+                File draft = new File(getCacheDir(), DRAFT_NAME);
+                try {
+                    if (draft.isFile() && draft.length() <= MAX_EDITABLE_BYTES) {
+                        byte[] bytes = new byte[(int) draft.length()];
+                        try (FileInputStream in = new FileInputStream(draft)) {
+                            int off = 0;
+                            while (off < bytes.length) {
+                                int n = in.read(bytes, off, bytes.length - off);
+                                if (n <= 0) break;
+                                off += n;
+                            }
+                        }
+                        pendingText = new String(bytes, StandardCharsets.UTF_8);
+                    }
+                } catch (Throwable ignored) {
+                }
+                draft.delete();
+            }
+            if (pendingText == null) {
+                pendingText = savedInstanceState.getCharSequence("editor_text");
+            }
             pendingDirty = savedInstanceState.getBoolean("editor_dirty", false);
             pendingSelection = savedInstanceState.getInt("editor_selection", 0);
             wrap = savedInstanceState.getBoolean("editor_wrap", wrap);
@@ -105,7 +129,23 @@ public final class FileEditorActivity extends PavoGlassActivity {
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         if (editor != null) {
-            outState.putCharSequence("editor_text", editor.getText());
+            CharSequence text = editor.getText();
+            if (text != null && text.length() > SAVE_STATE_TEXT_LIMIT) {
+                // Large edits go to a private draft file: putting megabytes in
+                // the saved-state Bundle can exceed the Binder transaction size
+                // and crash while saving or restoring the activity.
+                try {
+                    File draft = new File(getCacheDir(), DRAFT_NAME);
+                    try (FileOutputStream fos = new FileOutputStream(draft)) {
+                        fos.write(text.toString().getBytes(StandardCharsets.UTF_8));
+                        fos.flush();
+                    }
+                    outState.putBoolean("editor_has_draft", true);
+                } catch (Throwable ignored) {
+                }
+            } else {
+                outState.putCharSequence("editor_text", text);
+            }
             outState.putInt("editor_selection", editor.getSelectionStart());
             outState.putBoolean("editor_dirty", dirty);
             outState.putBoolean("editor_wrap", wrap);
@@ -263,11 +303,11 @@ public final class FileEditorActivity extends PavoGlassActivity {
         TextView eyebrow = text(isXml() ? "XML EDITOR" : "TEXT EDITOR",
                 10f, 0xFFFFFFFF, false);
         eyebrow.setLetterSpacing(0.13f);
-        eyebrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        eyebrow.setTypeface(Fonts.uiMedium());
         title = plainText(file.getName(), 14f, TEXT, false);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         subtitle = plainText(file.getAbsolutePath(), 7.5f, MUTED, true);
         subtitle.setSingleLine(true);
         subtitle.setEllipsize(TextUtils.TruncateAt.MIDDLE);
@@ -372,8 +412,23 @@ public final class FileEditorActivity extends PavoGlassActivity {
                 if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF
                         && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
                     start = 3;
+                    hadBom = true;
                 }
-                value = new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8);
+                try {
+                    java.nio.charset.CharsetDecoder decoder = StandardCharsets.UTF_8
+                            .newDecoder()
+                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+                    value = decoder.decode(java.nio.ByteBuffer.wrap(
+                            bytes, start, bytes.length - start)).toString();
+                } catch (java.nio.charset.CharacterCodingException notUtf8) {
+                    // Opening and re-saving a non-UTF-8 or binary file would
+                    // silently corrupt it: keep it visible but read-only.
+                    value = new String(bytes, start, bytes.length - start,
+                            StandardCharsets.UTF_8);
+                    readOnly = true;
+                    error = Loc.s(this, "Not a UTF-8 text file");
+                }
             } catch (Throwable t) {
                 error = Loc.s(this, "Could not read file");
             } finally {
@@ -422,12 +477,31 @@ public final class FileEditorActivity extends PavoGlassActivity {
                     android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
-        FileOutputStream out = null;
+        File temp = null;
         try {
-            out = new FileOutputStream(file);
-            out.write(editor.getText().toString().getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            original = editor.getText().toString();
+            String text = editor.getText().toString();
+            byte[] data = text.getBytes(StandardCharsets.UTF_8);
+            File parent = file.getParentFile();
+            temp = File.createTempFile(".pavo-edit-", ".tmp",
+                    parent != null ? parent : getCacheDir());
+            try (FileOutputStream out = new FileOutputStream(temp)) {
+                if (hadBom) out.write(new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF});
+                out.write(data);
+                out.flush();
+                out.getFD().sync();
+            }
+            boolean moved = false;
+            try {
+                java.nio.file.Files.move(temp.toPath(), file.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                moved = true;
+            } catch (Throwable atomicFailed) {
+                moved = temp.renameTo(file);
+            }
+            if (!moved) throw new java.io.IOException("rename failed");
+            temp = null;
+            original = text;
             dirty = false;
             updateStatus();
             setResult(RESULT_OK);
@@ -436,7 +510,7 @@ public final class FileEditorActivity extends PavoGlassActivity {
             LToast.makeText(this, Loc.s(this, "Could not save file"),
                     android.widget.Toast.LENGTH_SHORT).show();
         } finally {
-            try { if (out != null) out.close(); } catch (Throwable ignored) {}
+            if (temp != null) temp.delete();
         }
     }
 
@@ -470,7 +544,7 @@ public final class FileEditorActivity extends PavoGlassActivity {
         panel.setBackdropScreenAnchored(true);
         panel.setPadding(dp(20), dp(15), dp(20), dp(13));
         TextView heading = text("UNSAVED CHANGES", 15f, TEXT, false);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setTypeface(Fonts.uiMedium());
         panel.addView(heading);
         TextView message = text("Discard changes to this file?", 9f, MUTED, false);
         message.setPadding(0, dp(5), 0, dp(10));

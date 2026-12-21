@@ -40,6 +40,7 @@ final class QuickPanelEdgeHandle {
     private static WindowManager windowManager;
     private static WindowManager.LayoutParams params;
     private static boolean attached;
+    private static boolean onAccessibility;
     private static long lastOpenedAt;
     private static Context hostRef;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -60,12 +61,14 @@ final class QuickPanelEdgeHandle {
 
     static void attach(final Context host) {
         if (attached || host == null) return;
-        hostRef = host;
-        Prefs prefs = new Prefs(host);
+        final Context app = host.getApplicationContext() != null
+                ? host.getApplicationContext() : host;
+        hostRef = app;
+        Prefs prefs = new Prefs(app);
         if (!prefs.quickHandleVisible()) return;
-        WindowManager wm = (WindowManager) host.getSystemService(Context.WINDOW_SERVICE);
+        WindowManager wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
         if (wm == null) return;
-        Context ui = Ui.adaptiveContext(host);
+        Context ui = Ui.adaptiveContext(app);
 
         HandleView handle = new HandleView(ui, new Runnable() {
             @Override
@@ -73,7 +76,7 @@ final class QuickPanelEdgeHandle {
                 long now = android.os.SystemClock.uptimeMillis();
                 if (now - lastOpenedAt < REOPEN_GUARD_MS) return;
                 lastOpenedAt = now;
-                QuickPanelHost.show(host);
+                QuickPanelHost.show(app);
             }
         }, new HandleView.Mover() {
             @Override
@@ -98,14 +101,17 @@ final class QuickPanelEdgeHandle {
         layout(ui, prefs, lp);
 
         boolean added = false;
+        boolean asAccessibility = false;
         if (PavoA11yService.hasAccessibility()) {
             added = PavoA11yService.addAccessibilityOverlay(handle, lp);
+            asAccessibility = added;
         }
         if (!added) {
             lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
             try {
                 wm.addView(handle, lp);
                 added = true;
+                asAccessibility = false;
             } catch (Throwable ignored) {
                 added = false;
             }
@@ -114,8 +120,9 @@ final class QuickPanelEdgeHandle {
         view = handle;
         windowManager = wm;
         params = lp;
+        onAccessibility = asAccessibility;
         attached = true;
-        watchRotation(host);
+        watchRotation(app);
     }
 
     /**
@@ -234,7 +241,7 @@ final class QuickPanelEdgeHandle {
         attached = false;
         if (!reattaching) stopWatchingRotation(hostRef);
         if (v == null) return;
-        if (PavoA11yService.hasAccessibility()) {
+        if (onAccessibility) {
             PavoA11yService.removeAccessibilityOverlay(v);
         } else if (wm != null) {
             try {
@@ -242,6 +249,7 @@ final class QuickPanelEdgeHandle {
             } catch (Throwable ignored) {
             }
         }
+        onAccessibility = false;
     }
 
     /** Window size and slot for the configured edge. */

@@ -88,7 +88,7 @@ final class ControllerRemapManager {
      * socket, so mapped shortcuts and the floating drawer keep working.
      */
     static void ensureInputDaemon(Context context) {
-        if (context == null) return;
+        if (context == null || !PServer.available()) return;
         // Touch Mapper grabs the controller exclusively; keep the pass-through
         // daemon out of the way for as long as any touch map is enabled.
         if (TouchMapManager.isActive() || TouchMapManager.isRunning(context)) return;
@@ -262,6 +262,7 @@ final class ControllerRemapManager {
                 .append(" --config ").append(shellQuote("./" + CONFIG))
                 .append(" --pid ").append(shellQuote("./" + PID))
                 .append(" --socket ").append(shellQuote(SOCKET));
+        s.append(" --uid ").append(android.os.Process.myUid());
         if (device != null && !device.isEmpty()) {
             s.append(" --device ").append(shellQuote(device));
         }
@@ -318,9 +319,9 @@ final class ControllerRemapManager {
         }
         int pid = readPid(c);
         if (pid > 0) {
-            privileged("kill -TERM " + pid);
+            PServer.killVerified(pid, BINARY, false);
             sleep(60L);
-            if (processMatches(pid)) privileged("kill -KILL " + pid);
+            if (processMatches(pid)) PServer.killVerified(pid, BINARY, true);
         }
         // A stale daemon from an older install may not have written a pid file.
         privileged("killall pavo-remap 2>/dev/null");

@@ -405,7 +405,7 @@ public final class OverlayActivity extends PavoGlassActivity {
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("OVERLAY & DRAWER", compact ? 15f : 19f, TEXT, false);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.04f);
         if (compact) title.setPadding(0, 0, 0, 0);
         titles.addView(title);
@@ -1340,8 +1340,7 @@ public final class OverlayActivity extends PavoGlassActivity {
         v.setText(value);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTextColor(color);
-        v.setTypeface(Typeface.create(medium ? "sans-serif-medium" : "sans-serif",
-                Typeface.NORMAL));
+        v.setTypeface(Fonts.ui(medium));
         return v;
     }
 

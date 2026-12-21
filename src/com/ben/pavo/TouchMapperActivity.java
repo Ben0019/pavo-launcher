@@ -341,7 +341,7 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView title = text("TOUCH MAPPER", 19f, TEXT, true);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.05f);
         title.setGravity(Gravity.CENTER);
         titles.addView(title, new LinearLayout.LayoutParams(
@@ -903,8 +903,7 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         t.setText(value);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
         t.setTextColor(color);
-        t.setTypeface(Typeface.create(
-                medium ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        t.setTypeface(Fonts.ui(medium));
         return t;
     }
 

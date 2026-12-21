@@ -117,10 +117,10 @@ final class TuneConfig {
             TuneConfig c = new TuneConfig();
             c.p0Max = Integer.parseInt(p[1]);
             c.p0Min = Integer.parseInt(p[2]);
-            c.p0Gov = p[3];
+            c.p0Gov = safeGov(p[3]);
             c.p6Max = Integer.parseInt(p[4]);
             c.p6Min = Integer.parseInt(p[5]);
-            c.p6Gov = p[6];
+            c.p6Gov = safeGov(p[6]);
             c.gpuMax = Integer.parseInt(p[7]);
             c.gpuMin = Integer.parseInt(p[8]);
             c.fanMode = Integer.parseInt(p[9]);
@@ -133,6 +133,11 @@ final class TuneConfig {
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static String safeGov(String value) {
+        if (value == null) return "";
+        return value.matches("[A-Za-z0-9_\\-]+") ? value : "";
     }
 
     private static String safe(String value) {

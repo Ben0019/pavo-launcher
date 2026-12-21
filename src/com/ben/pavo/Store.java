@@ -99,26 +99,27 @@ final class Store {
         try {
             JSONObject root = new JSONObject(raw);
             JSONArray ps = root.optJSONArray("pages");
-            if (ps == null) return false;
+            if (ps == null || ps.length() > 64) throw new org.json.JSONException("bad pages");
             for (int i = 0; i < ps.length(); i++) {
-                JSONArray arr = ps.getJSONArray(i);
+                JSONArray arr = ps.optJSONArray(i);
+                if (arr == null || arr.length() > 256) throw new org.json.JSONException("bad page");
                 List<Item> page = new ArrayList<>();
                 for (int j = 0; j < arr.length(); j++) {
-                    Object v = arr.get(j);
-                    page.add(v == JSONObject.NULL ? null : Item.fromJson((JSONObject) v));
+                    JSONObject o = arr.optJSONObject(j);
+                    page.add(o == null ? null : Item.fromJson(o));
                 }
                 pages.add(page);
             }
             JSONArray dk = root.optJSONArray("dock");
             if (dk != null) {
-                for (int i = 0; i < dk.length(); i++) {
-                    Object v = dk.get(i);
-                    if (v != JSONObject.NULL) dock.add(Item.fromJson((JSONObject) v));
+                for (int i = 0; i < Math.min(dk.length(), 64); i++) {
+                    JSONObject o = dk.optJSONObject(i);
+                    if (o != null) dock.add(Item.fromJson(o));
                 }
             }
             JSONArray ws = root.optJSONArray("widgets");
             if (ws != null) {
-                for (int i = 0; i < ws.length(); i++) {
+                for (int i = 0; i < Math.min(ws.length(), 64); i++) {
                     JSONObject o = ws.optJSONObject(i);
                     if (o != null) {
                         PlacedWidget w = PlacedWidget.fromJson(o);
@@ -128,6 +129,9 @@ final class Store {
             }
             return true;
         } catch (Throwable ignored) {
+            pages.clear();
+            dock.clear();
+            widgets.clear();
             return false;
         }
     }
@@ -143,7 +147,11 @@ final class Store {
                 if (o == null) continue;
                 Custom c = new Custom();
                 c.label = o.isNull("l") ? null : o.optString("l", null);
-                c.iconFile = o.isNull("i") ? null : o.optString("i", null);
+                String icon = o.isNull("i") ? null : o.optString("i", null);
+                c.iconFile = validIconName(icon) ? icon : null;
+                if (c.label != null && c.label.length() > 1024) {
+                    c.label = c.label.substring(0, 1024);
+                }
                 customs.put(k, c);
             }
             return true;
@@ -155,13 +163,7 @@ final class Store {
     void save() {
         try {
             String previousLayout = prefs.layoutJson();
-            if (previousLayout != null && !previousLayout.isEmpty()) {
-                prefs.setLayoutBackup(previousLayout);
-            }
             String previousCustom = prefs.customJson();
-            if (previousCustom != null && !previousCustom.isEmpty()) {
-                prefs.setCustomBackup(previousCustom);
-            }
             JSONObject root = new JSONObject();
             JSONArray ps = new JSONArray();
             for (List<Item> page : pages) {
@@ -178,7 +180,6 @@ final class Store {
                 if (w.appWidgetId >= 0 || w.kind != null) ws.put(w.toJson());
             }
             root.put("widgets", ws);
-            prefs.setLayoutJson(root.toString());
 
             JSONObject cs = new JSONObject();
             for (Map.Entry<String, Custom> e : customs.entrySet()) {
@@ -189,7 +190,7 @@ final class Store {
                 if (c.iconFile != null) o.put("i", c.iconFile);
                 cs.put(e.getKey(), o);
             }
-            prefs.setCustomJson(cs.toString());
+            prefs.saveStore(root.toString(), cs.toString(), previousLayout, previousCustom);
         } catch (Throwable ignored) {
         }
     }
@@ -208,13 +209,30 @@ final class Store {
         return fallback;
     }
 
+    private static boolean validIconName(String name) {
+        return name != null && name.matches("icon_[A-Za-z0-9-]{1,40}\\.png");
+    }
+
+    private File iconFileFor(String name) {
+        if (!validIconName(name)) return null;
+        try {
+            File dir = context.getFilesDir();
+            File f = new File(dir, name);
+            String base = dir.getCanonicalPath() + File.separator;
+            if (!f.getCanonicalPath().startsWith(base)) return null;
+            return f;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     Bitmap iconFor(Item item) {
         Custom c = custom(item);
         if (c == null || c.iconFile == null) return null;
         if (c.icon != null) return c.icon;
         try {
-            File f = new File(context.getFilesDir(), c.iconFile);
-            if (!f.exists()) return null;
+            File f = iconFileFor(c.iconFile);
+            if (f == null || !f.exists()) return null;
             Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath());
             c.icon = b;
             return b;
@@ -256,8 +274,8 @@ final class Store {
         Custom c = customs.get(item.key());
         if (c == null) return;
         if (c.iconFile != null) {
-            File f = new File(context.getFilesDir(), c.iconFile);
-            if (f.exists()) f.delete();
+            File f = iconFileFor(c.iconFile);
+            if (f != null && f.exists()) f.delete();
         }
         c.iconFile = null;
         c.icon = null;

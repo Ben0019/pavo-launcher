@@ -19,3 +19,8 @@ Public License v2.0.
 The Fusion performance HUD design and its five size modes are adapted from
 Bannerlator (https://github.com/The412Banner/Bannerlator), licensed under the
 GNU General Public License v3.0.
+
+Bundled font families (assets/fonts) come from Google Fonts and are licensed
+under the SIL Open Font License 1.1. License texts are in assets/fonts/licenses:
+Poppins, Instrument Serif, Bebas Neue, Chakra Petch, Silkscreen, VT323, Barlow,
+Barlow Condensed, Kanit and DM Mono.

@@ -2,10 +2,18 @@
 build/
 Aurora.apk
 Aurora.apk.idsig
+Pavo.apk
+Pavo.apk.idsig
 
 # native binaries built by build.sh from native/*.c
 assets/aurora-remap
 assets/aurora-touchmap
+assets/pavo-remap
+assets/pavo-touchmap
+
+# python caches
+__pycache__/
+*.pyc
 
 # signing material
 keystore.jks

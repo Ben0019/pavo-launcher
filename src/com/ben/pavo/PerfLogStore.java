@@ -95,13 +95,21 @@ final class PerfLogStore {
     }
 
     synchronized void save() {
+        File temp = null;
         try {
             JSONArray arr = new JSONArray();
             for (PerfLogEntry e : entries) arr.put(e.toJson());
-            try (FileOutputStream fos = new FileOutputStream(file)) {
+            temp = File.createTempFile(".perf-log-", ".tmp", file.getParentFile());
+            try (FileOutputStream fos = new FileOutputStream(temp)) {
                 fos.write(arr.toString().getBytes("UTF-8"));
+                fos.flush();
+                fos.getFD().sync();
             }
+            if (!temp.renameTo(file)) throw new java.io.IOException("rename failed");
+            temp = null;
         } catch (Throwable ignored) {
+        } finally {
+            if (temp != null) temp.delete();
         }
     }
 

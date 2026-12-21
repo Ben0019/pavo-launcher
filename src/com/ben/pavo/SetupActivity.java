@@ -62,9 +62,20 @@ public final class SetupActivity extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        // Back skips the remaining optional steps, same as SKIP ALL, instead
+        // of finishing and being immediately relaunched by the home activity.
+        for (Item item : items) {
+            if (!item.granted) prefs.skipSetup(item.key);
+        }
+        finishSetup();
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = new Prefs(this);
+        Loc.applyLocale(this);
         buildUi();
         hideBars();
         ensureWhitelist();
@@ -100,7 +111,6 @@ public final class SetupActivity extends Activity {
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xF2080B10);
-
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(22), dp(18), dp(22), dp(14));
@@ -184,19 +194,6 @@ public final class SetupActivity extends Activity {
                 "Used for the controller remap overlay and touch helpers.",
                 null, new Runnable() {
                     @Override public void run() {
-                        if (!A11ySetup.isEnabled(SetupActivity.this)
-                                && A11ySetup.rootEnable(SetupActivity.this)) {
-                            LToast.makeText(SetupActivity.this,
-                                    Loc.s(SetupActivity.this,
-                                            "Accessibility: enabled"),
-                                    Toast.LENGTH_SHORT).show();
-                            list.postDelayed(new Runnable() {
-                                @Override public void run() {
-                                    refresh();
-                                }
-                            }, 1500L);
-                            return;
-                        }
                         safeStart(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
                                 Settings.ACTION_SETTINGS);
                     }
@@ -562,7 +559,7 @@ public final class SetupActivity extends Activity {
         v.setText(Loc.s(this, value));
         v.setTextSize(size);
         v.setTextColor(color);
-        if (medium) v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        if (medium) v.setTypeface(Fonts.uiMedium());
         return v;
     }
 

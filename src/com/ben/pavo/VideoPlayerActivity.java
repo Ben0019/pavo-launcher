@@ -314,11 +314,11 @@ public final class VideoPlayerActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView eyebrow = text("VIDEO", 10f, 0xFFFFFFFF, false);
         eyebrow.setLetterSpacing(0.13f);
-        eyebrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        eyebrow.setTypeface(Fonts.uiMedium());
         headerTitle = plainText(file.getName(), 14f, TEXT, false);
         headerTitle.setSingleLine(true);
         headerTitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        headerTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        headerTitle.setTypeface(Fonts.uiMedium());
         headerSubtitle = plainText(file.getAbsolutePath(), 7.5f, MUTED, true);
         headerSubtitle.setSingleLine(true);
         headerSubtitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
@@ -399,6 +399,7 @@ public final class VideoPlayerActivity extends PavoGlassActivity {
     }
 
     private void startVideo() {
+        main.removeCallbacks(progress);
         releasePlayer();
         prepared = false;
         metadataDurationMs = 0;
@@ -431,10 +432,14 @@ public final class VideoPlayerActivity extends PavoGlassActivity {
                     if (surface != null) {
                         try { player.setSurface(surface); } catch (Throwable ignored) {}
                     }
-                    player.start();
-                    playButton.setText("\u275a\u275a");
-                    main.removeCallbacks(progress);
-                    main.post(progress);
+                    try {
+                        player.start();
+                        playButton.setText("\u275a\u275a");
+                        main.removeCallbacks(progress);
+                        main.post(progress);
+                    } catch (Throwable ignored) {
+                        handlePlaybackError();
+                    }
                 }
             });
             player.setOnVideoSizeChangedListener(new MediaPlayer.OnVideoSizeChangedListener() {
@@ -448,6 +453,7 @@ public final class VideoPlayerActivity extends PavoGlassActivity {
             });
             player.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
                 @Override public void onCompletion(MediaPlayer mp) {
+                    main.removeCallbacks(progress);
                     playButton.setText("\u25b6");
                     seekBar.setProgress(0);
                     timeLabel.setText("00:00 / " + formatTime(currentDuration()));
@@ -455,10 +461,7 @@ public final class VideoPlayerActivity extends PavoGlassActivity {
             });
             player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override public boolean onError(MediaPlayer mp, int what, int extra) {
-                    LToast.makeText(VideoPlayerActivity.this,
-                            Loc.s(VideoPlayerActivity.this, "Could not play video"),
-                            android.widget.Toast.LENGTH_SHORT).show();
-                    status.setText(Loc.s(VideoPlayerActivity.this, "CODEC / FILE ERROR"));
+                    handlePlaybackError();
                     return true;
                 }
             });
@@ -513,23 +516,44 @@ public final class VideoPlayerActivity extends PavoGlassActivity {
         texture.setLayoutParams(lp);
     }
 
+    private void handlePlaybackError() {
+        main.removeCallbacks(progress);
+        releasePlayer();
+        if (playButton != null) playButton.setText("\u25b6");
+        if (seekBar != null) seekBar.setProgress(0);
+        if (status != null) status.setText(Loc.s(this, "CODEC / FILE ERROR"));
+        LToast.makeText(VideoPlayerActivity.this,
+                Loc.s(VideoPlayerActivity.this, "Could not play video"),
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
     private void togglePlay() {
         if (!prepared || player == null) return;
-        if (player.isPlaying()) {
-            player.pause();
-            playButton.setText("\u25b6");
-        } else {
-            player.start();
-            playButton.setText("\u275a\u275a");
+        try {
+            if (player.isPlaying()) {
+                player.pause();
+                main.removeCallbacks(progress);
+                playButton.setText("\u25b6");
+            } else {
+                player.start();
+                playButton.setText("\u275a\u275a");
+                main.removeCallbacks(progress);
+                main.post(progress);
+            }
+        } catch (Throwable t) {
+            handlePlaybackError();
         }
     }
 
     private void seekBy(int delta) {
         if (!prepared || player == null) return;
-        int target = Math.max(0, Math.min(player.getDuration(),
-                player.getCurrentPosition() + delta));
-        player.seekTo(target);
-        seekBar.setProgress(target);
+        try {
+            int target = Math.max(0, Math.min(player.getDuration(),
+                    player.getCurrentPosition() + delta));
+            player.seekTo(target);
+            seekBar.setProgress(target);
+        } catch (Throwable ignored) {
+        }
     }
 
     private String formatTime(int ms) {

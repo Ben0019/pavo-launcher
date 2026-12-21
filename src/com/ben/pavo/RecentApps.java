@@ -124,7 +124,7 @@ final class RecentApps {
     }
 
     static void removeSystemTask(String pkg) {
-        if (pkg == null || pkg.isEmpty() || !PServer.available()) return;
+        if (pkg == null || !pkg.matches("[A-Za-z0-9._]+") || !PServer.available()) return;
         String out = PServer.exec("dumpsys activity recents | grep -A1 -F \""
                 + pkg + "\"", 1400L);
         if (out == null || out.isEmpty()) return;
@@ -158,7 +158,13 @@ final class RecentApps {
     }
 
     private static SharedPreferences prefs(Context c) {
-        return c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        try {
+            return c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        } catch (IllegalStateException locked) {
+            // Before first unlock credential-encrypted storage is unavailable.
+            return c.createDeviceProtectedStorageContext()
+                    .getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        }
     }
 
     private static boolean eligible(Context c, String pkg) {

@@ -84,8 +84,13 @@ final class Loc {
             sp = c.createDeviceProtectedStorageContext()
                     .getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE);
         }
-        String v = sp.getString("language", AUTO);
-        return v == null || v.trim().isEmpty() ? AUTO : v.trim();
+        try {
+            String v = sp.getString("language", AUTO);
+            return v == null || v.trim().isEmpty() ? AUTO : v.trim();
+        } catch (ClassCastException badType) {
+            sp.edit().remove("language").apply();
+            return AUTO;
+        }
     }
 
     static String deviceCode() {

@@ -87,32 +87,59 @@ final class PServer {
         if (context == null) return "";
         File cache = context.getCacheDir();
         if (cache == null) return "";
-        synchronized (EXEC_LOCK) {
-            try {
-                File script = new File(cache, "pavo-pserver.sh");
-                File out = new File(cache, "pavo-pserver.out");
-                write(script, "#!/system/bin/sh\n" + command + "\n");
-                out.delete();
-                String line = "cd " + cache.getAbsolutePath()
-                        + "; sh " + script.getName() + " > " + out.getName()
-                        + " 2>&1; chmod 644 " + out.getName();
-                if (line.length() > 250 || !run(line)) return "";
-                long deadline = SystemClock.uptimeMillis() + timeoutMs;
-                long last = -1L;
-                while (SystemClock.uptimeMillis() < deadline) {
-                    long size = out.length();
-                    if (size > 0 && size == last) break;
-                    last = size;
-                    Thread.sleep(15L);
-                }
-                return read(out);
-            } catch (Throwable t) {
-                return "";
+        File script = null;
+        File out = null;
+        File rc = null;
+        try {
+            String tag = "p" + Long.toHexString(
+                    EXEC_SEQ.incrementAndGet() & 0xffffffffL);
+            script = new File(cache, tag + ".sh");
+            if (!script.createNewFile()) return "";
+            out = new File(cache, tag + ".out");
+            rc = new File(cache, tag + ".rc");
+            if (!out.createNewFile() || !rc.createNewFile()) return "";
+            script.setReadable(false, false);
+            script.setWritable(false, false);
+            script.setReadable(true, true);
+            script.setWritable(true, true);
+            write(script, "#!/system/bin/sh\n" + command + "\n");
+            String line = "cd " + cache.getAbsolutePath()
+                    + "; sh " + script.getName() + " > " + out.getName()
+                    + " 2>&1; echo $? > " + rc.getName();
+            if (line.length() > 250 || !run(line)) return "";
+            long deadline = SystemClock.uptimeMillis() + timeoutMs;
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (rc.length() > 0) break;
+                Thread.sleep(15L);
             }
+            return read(out);
+        } catch (Throwable t) {
+            return "";
+        } finally {
+            if (script != null) script.delete();
+            if (out != null) out.delete();
+            if (rc != null) rc.delete();
         }
     }
 
-    private static final Object EXEC_LOCK = new Object();
+    /**
+     * Kills a PID only when its /proc cmdline still contains the expected
+     * binary name. A stale PID file after a crash or reboot can otherwise
+     * point at an unrelated process that reused the number.
+     */
+    static boolean killVerified(int pid, String marker, boolean force) {
+        if (pid <= 0 || marker == null || !marker.matches("[A-Za-z0-9._-]+")) {
+            return false;
+        }
+        String signal = force ? "-KILL" : "-TERM";
+        return run("p=" + pid + "; grep -q " + marker
+                + " /proc/$p/cmdline 2>/dev/null && kill " + signal + " $p");
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong EXEC_SEQ =
+            new java.util.concurrent.atomic.AtomicLong(
+                    new java.util.Random().nextInt(0x10000) + 1);
+    private static final int MAX_OUTPUT = 256 * 1024;
 
     private static Context appContext() {
         try {
@@ -133,8 +160,14 @@ final class PServer {
     private static String read(File file) {
         try (FileInputStream in = new FileInputStream(file)) {
             byte[] data = new byte[8192];
-            int n = in.read(data);
-            return n <= 0 ? "" : new String(data, 0, n, "UTF-8");
+            java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+            int n;
+            while ((n = in.read(data)) > 0) {
+                int room = MAX_OUTPUT - buffer.size();
+                if (room <= 0) break;
+                buffer.write(data, 0, Math.min(n, room));
+            }
+            return new String(buffer.toByteArray(), "UTF-8");
         } catch (Throwable t) {
             return "";
         }

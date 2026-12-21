@@ -1012,7 +1012,7 @@ final class Apps {
         fg.setColor(Color.WHITE);
         fg.setTextSize(px * 0.42f);
         fg.setTextAlign(Paint.Align.CENTER);
-        fg.setTypeface(android.graphics.Typeface.create("sans-serif-medium", 0));
+        fg.setTypeface(Fonts.uiMedium());
         String s = label == null || label.isEmpty() ? "?" : label.substring(0, 1).toUpperCase(Locale.getDefault());
         Paint.FontMetrics fm = fg.getFontMetrics();
         c.drawText(s, px / 2f, px / 2f - (fm.ascent + fm.descent) / 2f, fg);

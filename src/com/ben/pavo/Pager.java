@@ -587,6 +587,15 @@ final class Pager extends ViewGroup {
     }
 
     @Override
+    protected void onDetachedFromWindow() {
+        if (vt != null) {
+            vt.recycle();
+            vt = null;
+        }
+        super.onDetachedFromWindow();
+    }
+
+    @Override
     public boolean onInterceptTouchEvent(MotionEvent e) {
         if (locked) return false;
         switch (e.getActionMasked()) {

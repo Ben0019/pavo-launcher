@@ -55,6 +55,7 @@ static int hat_x;
 static int hat_y;
 static char pid_path[512];
 static int client_pid;
+static uid_t peer_uid = (uid_t)-1;
 
 static int stick_enabled;
 static int stick_axis_x = ABS_X;
@@ -231,6 +232,15 @@ static int shortcut_connect(void) {
     if (connect(fd, (struct sockaddr *)&addr, slen) < 0) {
         close(fd);
         return 0;
+    }
+    if (peer_uid != (uid_t)-1) {
+        struct ucred cred;
+        socklen_t cred_len = sizeof(cred);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0
+                || cred.uid != peer_uid) {
+            close(fd);
+            return 0;
+        }
     }
     shortcut_fd = fd;
     return 1;
@@ -1166,6 +1176,9 @@ int main(int argc, char **argv) {
             snprintf(device, sizeof(device), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--client") && i + 1 < argc) {
             client_pid = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--uid") && i + 1 < argc) {
+            long value = strtol(argv[++i], NULL, 10);
+            if (value > 0) peer_uid = (uid_t)value;
         }
     }
     if (!config_path[0] || !load_config(config_path)) {

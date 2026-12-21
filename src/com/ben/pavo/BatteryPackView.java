@@ -101,8 +101,7 @@ final class BatteryPackView extends View {
 
     BatteryPackView(Context c, AttributeSet attrs, boolean allowTilt) {
         super(c, attrs);
-        textPaint.setTypeface(android.graphics.Typeface.create(
-                "sans-serif-medium", android.graphics.Typeface.NORMAL));
+        textPaint.setTypeface(Fonts.uiMedium());
         gyro = allowTilt ? new GyroTiltController(c, this) : null;
     }
 

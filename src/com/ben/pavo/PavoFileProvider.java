@@ -55,8 +55,11 @@ public final class PavoFileProvider extends ContentProvider {
         try {
             File file = new File(path).getCanonicalFile();
             String canonical = file.getAbsolutePath();
-            if (!canonical.startsWith("/storage/")
-                    && !canonical.startsWith("/data/media/")) return null;
+            // Only user-visible shared storage volumes; never the raw
+            // /data/media alias or arbitrary app-private paths.
+            if (!canonical.matches("^/storage/(emulated/[0-9]+|[A-Za-z0-9_-]+)/.+")) {
+                return null;
+            }
             return file;
         } catch (Throwable t) {
             return null;

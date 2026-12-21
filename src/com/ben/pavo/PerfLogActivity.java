@@ -544,7 +544,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("PERFORMANCE LOG", 19f, TEXT, false);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.04f);
         titles.addView(title);
         TextView subtitle = text("Saved sessions · delete any entry or clear all", 10f, MUTED, false);
@@ -671,7 +671,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
             head.setGravity(Gravity.CENTER_VERTICAL);
             TextView app = text(e.appLabel == null || e.appLabel.isEmpty()
                     ? e.pkg : e.appLabel, 15f, TEXT, false);
-            app.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            app.setTypeface(Fonts.uiMedium());
             head.addView(app, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             TextView delete = text("\u00d7", 20f, StatusColors.ALERT, false);
@@ -834,7 +834,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("SESSION DETAILS", 10f, accent, false);
         title.setLetterSpacing(0.14f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView close = text("\u00d7", 22f, 0xCCFFFFFF, false);
@@ -855,7 +855,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
 
         TextView app = text(e.appLabel == null || e.appLabel.isEmpty()
                 ? e.pkg : e.appLabel, 26f, TEXT, false);
-        app.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        app.setTypeface(Fonts.display());
         app.setPadding(0, dp(4), 0, 0);
         content.addView(app);
         SimpleDateFormat full = new SimpleDateFormat("MMM d, yyyy · HH:mm:ss",
@@ -1122,7 +1122,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("LOG OPTIONS", 10f, accent, false);
         title.setLetterSpacing(0.14f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView close = text("\u00d7", 22f, 0xCCFFFFFF, false);
@@ -1550,7 +1550,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
     private void addDetailSection(LinearLayout parent, String title) {
         TextView t = text(title, 9f, DETAIL_LABEL, false);
         t.setLetterSpacing(0.14f);
-        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTypeface(Fonts.uiMedium());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(16);
@@ -1570,7 +1570,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
         t.setTypeface(mono ? Typeface.MONOSPACE
-                : Typeface.create("sans-serif", Typeface.NORMAL));
+                : Fonts.ui());
         return t;
     }
 
@@ -1647,9 +1647,9 @@ public final class PerfLogActivity extends PavoGlassActivity {
             line.setStrokeJoin(Paint.Join.ROUND);
             line.setStrokeCap(Paint.Cap.ROUND);
             fill.setStyle(Paint.Style.FILL);
-            legend.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            legend.setTypeface(Fonts.uiMedium());
             legend.setTextSize(dp(7.8f));
-            axis.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            axis.setTypeface(Fonts.ui());
             axis.setTextSize(dp(6.4f));
         }
 

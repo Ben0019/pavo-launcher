@@ -50,7 +50,8 @@ final class ScreenAmbient {
             File file = new File(c.getCacheDir(), "aurora_ambient.raw");
             file.delete();
             String command = "screencap " + file.getAbsolutePath()
-                    + "; chmod 666 " + file.getAbsolutePath();
+                    + "; chown " + android.os.Process.myUid() + " " + file.getAbsolutePath()
+                    + "; chmod 600 " + file.getAbsolutePath();
             PServer.run(command);
 
             long deadline = SystemClock.uptimeMillis() + 900L;

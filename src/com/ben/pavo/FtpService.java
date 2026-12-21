@@ -83,7 +83,40 @@ public final class FtpService extends Service {
             startServer();
         }
         updateNotification();
-        return START_STICKY;
+        return START_NOT_STICKY;
+    }
+
+    /** Android 15 caps dataSync foreground services at six hours. */
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        if (server != null) {
+            try {
+                server.stop();
+            } catch (Throwable ignored) {
+            }
+            server = null;
+        }
+        push("Sharing stopped: foreground service time limit reached");
+        notifyStopped();
+        stopSelf(startId);
+    }
+
+    private void notifyStopped() {
+        try {
+            NotificationManager manager =
+                    (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (manager != null) {
+                Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                        ? new Notification.Builder(this, CHANNEL)
+                        : new Notification.Builder(this);
+                b.setSmallIcon(R.mipmap.ic_launcher)
+                        .setContentTitle(Loc.s(this, "FTP sharing stopped"))
+                        .setContentText(Loc.s(this, "The sharing time limit was reached"))
+                        .setAutoCancel(true);
+                manager.notify(NOTIFICATION_ID + 1, b.build());
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void startInForeground() {
@@ -124,6 +157,13 @@ public final class FtpService extends Service {
         synchronized (log) {
             log.clear();
         }
+        if (server != null) {
+            try {
+                server.stop();
+            } catch (Throwable ignored) {
+            }
+            server = null;
+        }
         server = new FtpServer(prefs.ftpPort(), roots, prefs.ftpAnonymous(),
                 prefs.ftpUser(), prefs.ftpPassword(), new FtpServer.Listener() {
             @Override
@@ -137,7 +177,11 @@ public final class FtpService extends Service {
                 updateNotification();
             }
         });
-        server.start();
+        if (!server.start()) {
+            push("Could not start server");
+            server = null;
+            stopSelf();
+        }
     }
 
     private static void push(String line) {

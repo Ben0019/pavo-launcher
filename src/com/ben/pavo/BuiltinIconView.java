@@ -62,6 +62,10 @@ final class BuiltinIconView extends ImageView {
         else restart();
     }
 
+    private android.graphics.Path clipPath;
+    private int clipShape = -1;
+    private int clipSize = -1;
+
     private void restart() {
         stop();
         if (paused || !attached || pkg == null || getVisibility() != VISIBLE) return;
@@ -100,9 +104,13 @@ final class BuiltinIconView extends ImageView {
         float oy = (h - size) / 2f;
         int save = canvas.save();
         canvas.translate(ox, oy);
-        if (IconShape.current > IconShape.ROUNDED) {
-            canvas.clipPath(IconShape.path(IconShape.current, size));
+        int shape = IconShape.current;
+        if (clipPath == null || clipShape != shape || clipSize != size) {
+            clipPath = IconShape.path(shape, size);
+            clipShape = shape;
+            clipSize = size;
         }
+        canvas.clipPath(clipPath);
         LiveBuiltinIcons.draw(canvas, size, pkg, ThemeColors.accent(), phase);
         canvas.restoreToCount(save);
     }

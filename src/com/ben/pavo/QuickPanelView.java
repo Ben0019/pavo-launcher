@@ -205,12 +205,13 @@ final class QuickPanelView extends FrameLayout {
         title.setText(Loc.s(context, "Quick Controls"));
         title.setTextColor(0xFFF2F4F8);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView close = new LTextView(context);
         close.setText("\u00d7");
+        close.setContentDescription(Loc.s(context, "Close"));
         close.setTextColor(0xCCFFFFFF);
         close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
         close.setGravity(Gravity.CENTER);
@@ -413,7 +414,7 @@ final class QuickPanelView extends FrameLayout {
         header.setTextColor(0x99FFFFFF);
         header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
         header.setLetterSpacing(0.14f);
-        header.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        header.setTypeface(Fonts.uiMedium());
         header.setPadding(Ui.dp(context, 4), Ui.dp(context, 7), 0, Ui.dp(context, 3));
         return header;
     }
@@ -832,7 +833,7 @@ final class QuickPanelView extends FrameLayout {
         button.setAllCaps(false);
         button.setTextColor(TEXT);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        button.setTypeface(Fonts.uiMedium());
         button.setGravity(Gravity.CENTER);
         button.setMinHeight(Ui.dp(context, 38));
         button.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -1154,7 +1155,7 @@ final class QuickPanelView extends FrameLayout {
         label.setTextColor(LABEL);
         label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f);
         label.setLetterSpacing(0.12f);
-        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setTypeface(Fonts.uiMedium());
         label.setGravity(Gravity.CENTER);
         label.setPadding(0, 0, 0, Ui.dp(context, 6));
         return label;
@@ -1174,7 +1175,7 @@ final class QuickPanelView extends FrameLayout {
         TextView value = new LTextView(context);
         value.setTextColor(accent());
         value.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        value.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        value.setTypeface(Fonts.uiMedium());
         value.setGravity(Gravity.END);
         return value;
     }
@@ -1187,7 +1188,7 @@ final class QuickPanelView extends FrameLayout {
         chip.setTextColor(TEXT);
         chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, small ? 7.5f : 8.5f);
         chip.setLetterSpacing(0f);
-        chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        chip.setTypeface(Fonts.uiMedium());
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(true);
         chip.setMinHeight(Ui.dp(context, small ? 24 : 34));
@@ -1219,8 +1220,7 @@ final class QuickPanelView extends FrameLayout {
         if (base instanceof String) {
             chip.setText(selected && tick ? base + " \u2713" : (String) base);
         }
-        chip.setTypeface(Typeface.create("sans-serif-medium",
-                selected ? Typeface.BOLD : Typeface.NORMAL));
+        chip.setTypeface(selected ? Fonts.uiBold() : Fonts.uiMedium());
         if (android.os.Build.VERSION.SDK_INT >= 28) {
             chip.setElevation(selected ? Ui.dpf(context, 6) : 0f);
             chip.setOutlineSpotShadowColor(glowColor);
@@ -1352,9 +1352,19 @@ final class QuickPanelView extends FrameLayout {
         return cardW + edge;
     }
 
+    private void cancelControllerCallbacks() {
+        main.removeCallbacks(navLongPress);
+        main.removeCallbacks(stickNavRepeat);
+        main.removeCallbacks(stickAdjustRepeat);
+        stickNavDir = -1;
+        stickAdjustSlider = null;
+        navFocus = null;
+    }
+
     void dismissAnimated() {
         if (closing) return;
         closing = true;
+        cancelControllerCallbacks();
         if (card == null) {
             listener.onDismiss();
             return;
@@ -1375,6 +1385,7 @@ final class QuickPanelView extends FrameLayout {
 
     void closeNow() {
         closing = true;
+        cancelControllerCallbacks();
         if (io != null) io.shutdownNow();
     }
 

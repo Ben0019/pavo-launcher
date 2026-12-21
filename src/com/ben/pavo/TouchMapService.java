@@ -448,6 +448,12 @@ public final class TouchMapService extends Service {
                     LocalSocket client = null;
                     try {
                         client = shortcutServer.accept();
+                        android.net.Credentials cred = client.getPeerCredentials();
+                        if (cred == null || cred.getUid() != 0) {
+                            try { client.close(); } catch (Throwable ignored) {}
+                            client = null;
+                            continue;
+                        }
                         BufferedReader reader = new BufferedReader(new InputStreamReader(
                                 client.getInputStream(), StandardCharsets.UTF_8));
                         String line;
@@ -535,6 +541,9 @@ public final class TouchMapService extends Service {
         return pkg;
     }
 
+    private boolean overlayCaptureInFlight;
+    private String lastOverlayKey;
+
     private void showOverlay(final String target, final List<TouchTarget> layout,
                              final TouchStick stick, final boolean useStick,
                              final RightStick right, final List<TouchCombo> combos,
@@ -544,39 +553,117 @@ public final class TouchMapService extends Service {
             public void run() {
                 if (!running || editorOpen || !Settings.canDrawOverlays(TouchMapService.this)) return;
                 if (overlay == null) {
-                    overlay = new TouchMapOverlayView(TouchMapService.this);
-                    try {
-                        Backdrop guideBackdrop = ScreenCaptureBackdrop.capture(TouchMapService.this);
-                        if (guideBackdrop != null) overlay.setBackdrop(guideBackdrop);
-                    } catch (Throwable ignored) {
-                    }
-                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                            WindowManager.LayoutParams.MATCH_PARENT,
-                            WindowManager.LayoutParams.MATCH_PARENT,
-                            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                            PixelFormat.TRANSLUCENT);
-                    lp.gravity = Gravity.TOP | Gravity.START;
-                    lp.setTitle("Pavo touch guide");
-                    try {
-                        windowManager.addView(overlay, lp);
-                    } catch (Throwable t) {
-                        overlay = null;
-                        return;
-                    }
+                    if (overlayCaptureInFlight) return;
+                    overlayCaptureInFlight = true;
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            Backdrop captured = null;
+                            try {
+                                captured = ScreenCaptureBackdrop.capture(TouchMapService.this);
+                            } catch (Throwable ignored) {
+                            }
+                            final Backdrop guideBackdrop = captured;
+                            main.post(new Runnable() {
+                                @Override public void run() {
+                                    overlayCaptureInFlight = false;
+                                    if (!running || editorOpen || overlay != null
+                                            || !Settings.canDrawOverlays(TouchMapService.this)) {
+                                        if (guideBackdrop != null && guideBackdrop.bitmap != null) {
+                                            guideBackdrop.bitmap.recycle();
+                                        }
+                                        return;
+                                    }
+                                    TouchMapOverlayView view =
+                                            new TouchMapOverlayView(TouchMapService.this);
+                                    if (guideBackdrop != null) view.setBackdrop(guideBackdrop);
+                                    WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                                            WindowManager.LayoutParams.MATCH_PARENT,
+                                            WindowManager.LayoutParams.MATCH_PARENT,
+                                            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                                            PixelFormat.TRANSLUCENT);
+                                    lp.gravity = Gravity.TOP | Gravity.START;
+                                    lp.setTitle("Pavo touch guide");
+                                    try {
+                                        windowManager.addView(view, lp);
+                                    } catch (Throwable t) {
+                                        if (guideBackdrop != null && guideBackdrop.bitmap != null) {
+                                            guideBackdrop.bitmap.recycle();
+                                        }
+                                        return;
+                                    }
+                                    overlay = view;
+                                    lastOverlayKey = null;
+                                    applyOverlayState(target, layout, stick, useStick, right,
+                                            combos, buttonsHidden);
+                                }
+                            });
+                        }
+                    }, "touchmap-backdrop").start();
+                    return;
                 }
-                overlay.setLayout(layout, stick, useStick, right, combos);
-                overlay.setButtonsHidden(buttonsHidden);
-                overlay.setJoystickAppearance(
-                        store.leftJoyHidden(target), store.leftJoyAlpha(target),
-                        store.rightJoyHidden(target), store.rightJoyAlpha(target));
+                applyOverlayState(target, layout, stick, useStick, right, combos, buttonsHidden);
+            }
+        });
+    }
+
+    private void applyOverlayState(String target, List<TouchTarget> layout, TouchStick stick,
+                                   boolean useStick, RightStick right, List<TouchCombo> combos,
+                                   boolean buttonsHidden) {
+        if (overlay == null) return;
+        boolean leftHidden = store.leftJoyHidden(target);
+        float leftAlpha = store.leftJoyAlpha(target);
+        boolean rightHidden = store.rightJoyHidden(target);
+        float rightAlpha = store.rightJoyAlpha(target);
+        StringBuilder key = new StringBuilder(128);
+        key.append(target).append('|').append(useStick).append('|').append(buttonsHidden)
+                .append('|').append(leftHidden).append('|').append(leftAlpha)
+                .append('|').append(rightHidden).append('|').append(rightAlpha);
+        if (stick != null) {
+            key.append('|').append(stick.x).append(',').append(stick.y)
+                    .append(',').append(stick.radius);
+        }
+        if (right != null) {
+            key.append('|').append(right.mode);
+            if (right.zone != null) {
+                key.append(',').append(right.zone.x).append(',').append(right.zone.y)
+                        .append(',').append(right.zone.radius);
+            }
+        }
+        if (layout != null) {
+            for (TouchTarget t : layout) {
+                if (t == null) continue;
+                key.append('|').append(t.code).append(',').append(t.x).append(',')
+                        .append(t.y).append(',').append(t.radius).append(',')
+                        .append(t.alpha).append(',').append(t.hidden);
+            }
+        }
+        if (combos != null) {
+            for (TouchCombo c : combos) {
+                if (c == null) continue;
+                key.append('|').append(c.modifier).append(',').append(c.button).append(',')
+                        .append(c.x).append(',').append(c.y).append(',')
+                        .append(c.radius).append(',').append(c.alpha).append(',')
+                        .append(c.hidden);
+            }
+        }
+        String nextKey = key.toString();
+        if (nextKey.equals(lastOverlayKey)) {
+            if (!target.equals(shownTarget)) {
                 overlay.bringToFront();
                 shownTarget = target;
             }
-        });
+            return;
+        }
+        lastOverlayKey = nextKey;
+        overlay.setLayout(layout, stick, useStick, right, combos);
+        overlay.setButtonsHidden(buttonsHidden);
+        overlay.setJoystickAppearance(leftHidden, leftAlpha, rightHidden, rightAlpha);
+        overlay.bringToFront();
+        shownTarget = target;
     }
 
     private void showFab() {
@@ -806,6 +893,7 @@ public final class TouchMapService extends Service {
                 } catch (Throwable ignored) {
                 }
                 overlay = null;
+                lastOverlayKey = null;
             }
         });
     }

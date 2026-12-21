@@ -263,7 +263,7 @@ final class RegionCapture {
         v.setAllCaps(true);
         v.setTextColor(textColor);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f);
-        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        v.setTypeface(Fonts.uiMedium());
         v.setGravity(Gravity.CENTER);
         v.setClickable(true);
         v.setMinWidth(dp(c, 56));

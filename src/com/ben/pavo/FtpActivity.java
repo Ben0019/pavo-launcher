@@ -148,7 +148,7 @@ public final class FtpActivity extends PavoGlassActivity {
         v.setTextColor(color);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTypeface(mono ? Typeface.MONOSPACE
-                : Typeface.create("sans-serif", Typeface.NORMAL));
+                : Fonts.ui());
         return v;
     }
 
@@ -157,6 +157,7 @@ public final class FtpActivity extends PavoGlassActivity {
         e.setText(value == null ? "" : value);
         e.setHint(hint);
         e.setSingleLine(true);
+        e.setTypeface(Fonts.ui());
         e.setTextColor(0xFFFFFFFF);
         e.setHintTextColor(DIM);
         e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
@@ -269,7 +270,7 @@ public final class FtpActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("FTP", 12f, ThemeColors.accent(), false);
         title.setLetterSpacing(0.15f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         TextView sub = text("SHARE & BROWSE OVER THE NETWORK", 8.5f, MUTED, false);
         sub.setLetterSpacing(0.12f);
         titles.addView(title);
@@ -869,20 +870,31 @@ public final class FtpActivity extends PavoGlassActivity {
 
     private void download(final String remote, final String name, long size) {
         if (client == null || !client.isConnected()) return;
-        final File target = new File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                name);
+        final String safe = FtpClient.safeName(name);
+        if (safe == null) return;
+        File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null) return;
+        File target = new File(dir, safe);
+        int copy = 1;
+        while (target.exists()) {
+            int dot = safe.lastIndexOf('.');
+            String base = dot > 0 ? safe.substring(0, dot) : safe;
+            String ext = dot > 0 ? safe.substring(dot) : "";
+            target = new File(dir, base + " (" + copy++ + ")" + ext);
+        }
+        final File finalTarget = target;
+        final String savedName = target.getName();
         clientStatus.setText(Loc.s(this, "Downloading ") + name + "…");
         clientStatus.setTextColor(MUTED);
         worker.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    client.download(remote, target);
+                    client.download(remote, finalTarget);
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            clientStatus.setText(Loc.s(FtpActivity.this, "Saved to Download/") + name);
+                            clientStatus.setText(Loc.s(FtpActivity.this, "Saved to Download/") + savedName);
                             clientStatus.setTextColor(OK);
                         }
                     });

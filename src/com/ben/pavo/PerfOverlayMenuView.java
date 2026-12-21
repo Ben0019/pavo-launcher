@@ -168,7 +168,7 @@ final class PerfOverlayMenuView extends FrameLayout {
         header.setClickable(true);
         TextView title = text("OVERLAY CONTROLS", 10f, accent, false);
         title.setLetterSpacing(0.12f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         title.setOnTouchListener(menuDrag);
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -842,7 +842,7 @@ final class PerfOverlayMenuView extends FrameLayout {
     private void addSection(LinearLayout parent, String title) {
         TextView t = text(title, 9f, 0x66FFFFFF, false);
         t.setLetterSpacing(0.14f);
-        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTypeface(Fonts.uiMedium());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(14);
@@ -875,7 +875,7 @@ final class PerfOverlayMenuView extends FrameLayout {
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
         t.setTypeface(mono ? Typeface.MONOSPACE
-                : Typeface.create("sans-serif", Typeface.NORMAL));
+                : Fonts.ui());
         return t;
     }
 

@@ -44,6 +44,16 @@ final class ControllerNav {
     private boolean stickActive;
     private boolean stickEngaged;
     private static long externalDpadAt;
+    private int heldDir = -1;
+    private View pressedFocus;
+    private Runnable longPressTask;
+    private final Runnable dpadRepeat = new Runnable() {
+        @Override public void run() {
+            if (heldDpad.isEmpty() || heldDir < 0) return;
+            if (pendingDpadTask == null) performMove(heldDir);
+            handler.postDelayed(this, 115L);
+        }
+    };
 
     private final long[] sliderStickAt = {0L};
     private SeekBar sliderBar;
@@ -103,6 +113,9 @@ final class ControllerNav {
     void cancel() {
         stopSlider();
         heldDpad.clear();
+        heldDir = -1;
+        handler.removeCallbacks(dpadRepeat);
+        cancelLongPress();
         pendingDpadDir = -1;
         if (pendingDpadTask != null) {
             handler.removeCallbacks(pendingDpadTask);
@@ -110,6 +123,14 @@ final class ControllerNav {
         }
         stickEngaged = false;
         stopEqSlider();
+    }
+
+    private void cancelLongPress() {
+        if (longPressTask != null) {
+            handler.removeCallbacks(longPressTask);
+            longPressTask = null;
+        }
+        pressedFocus = null;
     }
 
     /** Permanently detach (activity destruction). */
@@ -260,9 +281,34 @@ final class ControllerNav {
                 || code == KeyEvent.KEYCODE_ENTER
                 || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
             if (down && !repeat) {
-                View focus = currentFocus();
+                final View focus = currentFocus();
                 if (focus != null && !(focus instanceof SeekBar)) {
-                    focus.performClick();
+                    if (focus.isLongClickable()) {
+                        cancelLongPress();
+                        pressedFocus = focus;
+                        longPressTask = new Runnable() {
+                            @Override public void run() {
+                                longPressTask = null;
+                                View target = pressedFocus;
+                                pressedFocus = null;
+                                if (target != null && target == currentFocus()) {
+                                    Haptics.click(target);
+                                    target.performLongClick();
+                                }
+                            }
+                        };
+                        handler.postDelayed(longPressTask,
+                                android.view.ViewConfiguration.getLongPressTimeout());
+                    } else {
+                        focus.performClick();
+                    }
+                }
+            } else if (!down) {
+                View target = pressedFocus;
+                boolean hadTimer = longPressTask != null;
+                cancelLongPress();
+                if (hadTimer && target != null && target == currentFocus()) {
+                    target.performClick();
                 }
             }
             return true;
@@ -274,6 +320,8 @@ final class ControllerNav {
         lastDpadAt = now;
         if (!down) {
             heldDpad.remove(code);
+            handler.removeCallbacks(dpadRepeat);
+            if (heldDpad.isEmpty()) heldDir = -1;
             if (pendingDpadDir == dir && pendingDpadTask != null && heldDpad.isEmpty()) {
                 handler.removeCallbacks(pendingDpadTask);
                 pendingDpadTask = null;
@@ -312,6 +360,13 @@ final class ControllerNav {
                 }
             };
             handler.postDelayed(pendingDpadTask, 180L);
+        }
+        handler.removeCallbacks(dpadRepeat);
+        if (heldDpad.size() == 1) {
+            heldDir = dir;
+            handler.postDelayed(dpadRepeat, 420L);
+        } else {
+            heldDir = -1;
         }
         return true;
     }

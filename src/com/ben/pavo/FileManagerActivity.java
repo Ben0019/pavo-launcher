@@ -878,7 +878,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("FILES", 18f, 0xFFFFFFFF, false);
         title.setLetterSpacing(0.13f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         TextView sub = text(hasRemovable ? "INTERNAL  ·  SD CARD" : "INTERNAL  ·  NO SD CARD",
                 9.5f, MUTED, false);
         sub.setLetterSpacing(0.09f);
@@ -1215,7 +1215,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
             head.setGravity(Gravity.CENTER_VERTICAL);
             title = text("FTP", 10.5f, 0xFFFFFFFF, false);
             title.setLetterSpacing(0.10f);
-            title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            title.setTypeface(Fonts.uiMedium());
             title.setSingleLine(true);
             title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             title.setBackground(Ui.rounded(0x1AFFFFFF, dp(10), 0x3DFFFFFF, dp(1)));
@@ -1952,7 +1952,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
                 labels.setOrientation(LinearLayout.VERTICAL);
                 labels.setPadding(dp(10), 0, dp(4), 0);
                 TextView name = plainText(entry.name, 11f, TEXT, false);
-                name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                name.setTypeface(Fonts.uiMedium());
                 name.setSingleLine(true);
                 name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                 labels.addView(name, matchWrap());
@@ -2000,7 +2000,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
         GlassPanel panel = dialogPanel();
         TextView head = text(pane.titleText(), 10.5f, TEXT, false);
         head.setLetterSpacing(0.10f);
-        head.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        head.setTypeface(Fonts.uiMedium());
         head.setPadding(dp(2), 0, 0, dp(5));
         panel.addView(head);
         addStorageRow(panel, d, "INTERNAL",
@@ -2035,7 +2035,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
         GlassPanel panel = dialogPanel();
         TextView head = text(ftpPane.title.getText().toString(), 10.5f, TEXT, false);
         head.setLetterSpacing(0.10f);
-        head.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        head.setTypeface(Fonts.uiMedium());
         head.setPadding(dp(2), 0, 0, dp(5));
         panel.addView(head);
         addStorageRow(panel, d, "/",
@@ -2103,7 +2103,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
         row.setBackground(Ui.ripple(this, dp(9)));
         row.setFocusable(true);
         row.setClickable(true);
-        if (current) row.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        if (current) row.setTypeface(Fonts.uiMedium());
         row.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 dialog.dismiss();
@@ -2173,7 +2173,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
             title = text(right ? (hasRemovable ? "SD CARD" : "INTERNAL") : "INTERNAL",
                     10.5f, 0xFFFFFFFF, false);
             title.setLetterSpacing(0.10f);
-            title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            title.setTypeface(Fonts.uiMedium());
             // Ringed like a chip: tapping it opens the storage picker.
             title.setBackground(Ui.rounded(0x1AFFFFFF, dp(10), 0x3DFFFFFF, dp(1)));
             title.setPadding(dp(9), dp(4), dp(9), dp(4));
@@ -2592,6 +2592,30 @@ public final class FileManagerActivity extends PavoGlassActivity {
         });
     }
 
+    private static boolean isWithin(File root, File candidate) {
+        if (root == null || candidate == null) return false;
+        try {
+            String base = root.getCanonicalPath();
+            String path = candidate.getCanonicalPath();
+            return path.equals(base) || path.startsWith(base + File.separator);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** File names must be one plain path segment; separators can escape a pane. */
+    private static String safeEntryName(String value) {
+        if (value == null) return null;
+        String name = value.trim();
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) return null;
+        if (name.length() > 200) return null;
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) return null;
+        }
+        return name;
+    }
+
     private void goUp(Pane pane) {
         if (pane == null) return;
         if (pane.query != null && !pane.query.isEmpty()) {
@@ -2606,8 +2630,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
         if (current.equals(root)) return;
         File parent = pane.dir.getParentFile();
         if (parent == null) return;
-        String next = parent.getAbsolutePath();
-        if (!next.startsWith(root)) return;
+        if (!isWithin(pane.root, parent)) return;
         pane.dir = parent;
         pane.query = "";
         pane.clearSelection();
@@ -2620,6 +2643,11 @@ public final class FileManagerActivity extends PavoGlassActivity {
             return;
         }
         if (file.isDirectory()) {
+            if (!isWithin(pane.root, file)) {
+                LToast.makeText(this, "Cannot open a folder outside this storage",
+                        android.widget.Toast.LENGTH_SHORT).show();
+                return;
+            }
             pane.dir = file;
             pane.query = "";
             pane.clearSelection();
@@ -2721,9 +2749,14 @@ public final class FileManagerActivity extends PavoGlassActivity {
     private void showZipDialog(final File zip, final Pane pane) {
         final List<ZipEntry> entries = new ArrayList<>();
         long total = 0;
+        boolean truncated = false;
         try (ZipFile zf = new ZipFile(zip)) {
             java.util.Enumeration<? extends ZipEntry> it = zf.entries();
             while (it.hasMoreElements()) {
+                if (entries.size() >= 2000) {
+                    truncated = true;
+                    break;
+                }
                 ZipEntry e = it.nextElement();
                 entries.add(e);
                 if (!e.isDirectory() && e.getSize() > 0) total += e.getSize();
@@ -2831,6 +2864,12 @@ public final class FileManagerActivity extends PavoGlassActivity {
                 }
             });
             list.addView(row, matchWrap());
+        }
+        if (truncated) {
+            TextView more = text(Loc.s(this, "Showing first 2000 entries"), 9.5f,
+                    0x99FFFFFF, false);
+            more.setPadding(dp(10), dp(7), dp(10), dp(7));
+            list.addView(more, matchWrap());
         }
         scroll.addView(list);
         listScroll[0] = scroll;
@@ -2977,6 +3016,8 @@ public final class FileManagerActivity extends PavoGlassActivity {
             @Override
             public void run() {
                 int files = 0;
+                int entries = 0;
+                long extracted = 0L;
                 String error = null;
                 try {
                     String base = target.getCanonicalPath() + File.separator;
@@ -2988,8 +3029,10 @@ public final class FileManagerActivity extends PavoGlassActivity {
                         java.util.Enumeration<? extends ZipEntry> it = zf.entries();
                         while (it.hasMoreElements()) {
                             ZipEntry e = it.nextElement();
+                            if (++entries > 20000) throw new IOException("Too many files");
                             String name = e.getName();
-                            if (name.contains("..")) continue;
+                            if (name == null || name.indexOf('\0') >= 0
+                                    || name.contains("..")) continue;
                             File out = new File(target, name);
                             String canonical = out.getCanonicalPath();
                             if (!canonical.startsWith(base)) continue;
@@ -2999,11 +3042,19 @@ public final class FileManagerActivity extends PavoGlassActivity {
                             }
                             File dir = out.getParentFile();
                             if (dir != null) dir.mkdirs();
+                            long declared = e.getSize();
+                            if (declared > 512L * 1024L * 1024L) {
+                                throw new IOException("Archive entry too large");
+                            }
                             try (InputStream in = zf.getInputStream(e);
                                  OutputStream os = new FileOutputStream(out)) {
                                 byte[] buffer = new byte[32 * 1024];
                                 int read;
                                 while ((read = in.read(buffer)) > 0) {
+                                    extracted += read;
+                                    if (extracted > 2L * 1024L * 1024L * 1024L) {
+                                        throw new IOException("Archive is too large");
+                                    }
                                     os.write(buffer, 0, read);
                                 }
                             }
@@ -3165,13 +3216,24 @@ public final class FileManagerActivity extends PavoGlassActivity {
                         updateFooter();
                         io.execute(new Runnable() {
                             @Override public void run() {
+                                int ok = 0;
+                                int failed = 0;
                                 for (File f : targets) {
-                                    try { deleteRecursive(f); } catch (Throwable ignored) {}
+                                    boolean done = false;
+                                    try { done = deleteRecursive(f); } catch (Throwable ignored) {}
+                                    if (done) ok++;
+                                    else failed++;
                                 }
+                                final int okCount = ok;
+                                final int failCount = failed;
                                 main.post(new Runnable() {
                                     @Override public void run() {
-                                        LToast.makeText(FileManagerActivity.this,
-                                                Loc.s(FileManagerActivity.this, "Deleted"),
+                                        String message = failCount == 0
+                                                ? Loc.s(FileManagerActivity.this, "Deleted")
+                                                : Loc.s(FileManagerActivity.this,
+                                                        "Could not delete")
+                                                        + " (" + failCount + ")";
+                                        LToast.makeText(FileManagerActivity.this, message,
                                                 android.widget.Toast.LENGTH_SHORT).show();
                                         reloadAll();
                                     }
@@ -3218,8 +3280,9 @@ public final class FileManagerActivity extends PavoGlassActivity {
                 new TextCallback() {
                     @Override public void onText(String value) {
                         final File dir = activePane.dir;
-                        final File target = new File(dir, value.trim());
-                        if (TextUtils.isEmpty(value.trim())) return;
+                        String safe = safeEntryName(value);
+                        if (safe == null) return;
+                        final File target = new File(dir, safe);
                         if (target.exists()) {
                             LToast.makeText(FileManagerActivity.this,
                                     Loc.s(FileManagerActivity.this, "Already exists"),
@@ -3246,8 +3309,8 @@ public final class FileManagerActivity extends PavoGlassActivity {
         showTextDialog(Loc.s(this, "NEW FILE"), "", Loc.s(this, "CREATE"), true,
                 new TextCallback() {
                     @Override public void onText(String value) {
-                        String name = value == null ? "" : value.trim();
-                        if (name.isEmpty()) return;
+                        String name = safeEntryName(value);
+                        if (name == null) return;
                         File target = new File(activePane.dir, name);
                         if (target.exists()) {
                             LToast.makeText(FileManagerActivity.this,
@@ -3277,8 +3340,8 @@ public final class FileManagerActivity extends PavoGlassActivity {
         showTextDialog(Loc.s(this, "RENAME"), file.getName(), Loc.s(this, "RENAME"), false,
                 new TextCallback() {
                     @Override public void onText(String value) {
-                        String name = value.trim();
-                        if (name.isEmpty() || name.equals(file.getName())) return;
+                        String name = safeEntryName(value);
+                        if (name == null || name.equals(file.getName())) return;
                         File target = new File(file.getParentFile(), name);
                         if (target.exists()) {
                             LToast.makeText(FileManagerActivity.this,
@@ -3305,12 +3368,12 @@ public final class FileManagerActivity extends PavoGlassActivity {
         GlassPanel panel = dialogPanel();
         TextView eyebrow = text("INFO", 10f, 0xFFFFFFFF, false);
         eyebrow.setLetterSpacing(0.14f);
-        eyebrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        eyebrow.setTypeface(Fonts.uiMedium());
         panel.addView(eyebrow);
         TextView name = plainText(file.getName(), 16f, TEXT, false);
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        name.setTypeface(Fonts.uiMedium());
         name.setPadding(0, dp(2), 0, dp(8));
         panel.addView(name, matchWrap());
 
@@ -3392,12 +3455,23 @@ public final class FileManagerActivity extends PavoGlassActivity {
     }
 
     private long folderSize(File file) {
-        if (file == null) return 0L;
+        return folderSize(file, 0, new java.util.HashSet<String>());
+    }
+
+    private long folderSize(File file, int depth, java.util.Set<String> visited) {
+        if (file == null || depth > 32) return 0L;
+        try {
+            if (java.nio.file.Files.isSymbolicLink(file.toPath())) return 0L;
+            if (depth > 0 && !visited.add(file.getCanonicalPath())) return 0L;
+        } catch (Throwable ignored) {
+            return 0L;
+        }
         if (file.isFile()) return file.length();
+        if (!file.isDirectory()) return 0L;
         long total = 0L;
         File[] children = file.listFiles();
         if (children != null) {
-            for (File child : children) total += folderSize(child);
+            for (File child : children) total += folderSize(child, depth + 1, visited);
         }
         return total;
     }
@@ -3454,13 +3528,14 @@ public final class FileManagerActivity extends PavoGlassActivity {
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         GlassPanel panel = dialogPanel();
         TextView heading = text(title, 15f, TEXT, false);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setTypeface(Fonts.uiMedium());
         heading.setPadding(0, 0, 0, dp(7));
         panel.addView(heading);
 
         final EditText input = new EditText(this);
         input.setText(initial == null ? "" : initial);
         input.setSingleLine(true);
+        input.setTypeface(Fonts.ui());
         input.setTextColor(TEXT);
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         input.setHintTextColor(0xA0FFFFFF);
@@ -3533,7 +3608,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
         eyebrow.setLetterSpacing(0.12f);
         panel.addView(eyebrow);
         TextView heading = text(title, 17f, TEXT, false);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setTypeface(Fonts.uiMedium());
         heading.setPadding(0, dp(3), 0, dp(4));
         panel.addView(heading);
         TextView body = text(message, 10f, MUTED, false);
@@ -3564,7 +3639,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         GlassPanel panel = dialogPanel();
         TextView heading = text(title, 16f, TEXT, false);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setTypeface(Fonts.uiMedium());
         panel.addView(heading);
         content.setPadding(0, dp(8), 0, dp(2));
         panel.addView(content, matchWrap());
@@ -3793,21 +3868,39 @@ public final class FileManagerActivity extends PavoGlassActivity {
     // ------------------------------------------------------------------
 
     private void copyRecursive(File src, File destDir) throws IOException {
+        if (src == null || destDir == null) throw new IOException("missing path");
+        String srcPath = src.getCanonicalPath();
+        String destPath = destDir.getCanonicalPath();
+        if (destPath.equals(srcPath) || destPath.startsWith(srcPath + File.separator)) {
+            throw new IOException("Cannot copy a folder into itself");
+        }
+        if (java.nio.file.Files.isSymbolicLink(src.toPath())) {
+            throw new IOException("Symbolic links are not copied");
+        }
         File target = uniqueTarget(destDir, src.getName());
         if (src.isDirectory()) {
             if (!target.mkdirs()) throw new IOException("mkdirs");
             File[] children = src.listFiles();
             if (children != null) for (File child : children) copyRecursive(child, target);
         } else {
-            InputStream in = new FileInputStream(src);
-            OutputStream out = new FileOutputStream(target);
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            try {
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            File part = File.createTempFile(".pavo-copy-", ".part", parent);
+            boolean ok = false;
+            try (InputStream in = new FileInputStream(src);
+                 FileOutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+                out.getFD().sync();
+                ok = true;
             } finally {
-                try { in.close(); } catch (Throwable ignored) {}
-                try { out.close(); } catch (Throwable ignored) {}
+                if (!ok) part.delete();
+            }
+            if (!part.renameTo(target)) {
+                part.delete();
+                throw new IOException("Could not save file");
             }
         }
     }
@@ -3825,13 +3918,24 @@ public final class FileManagerActivity extends PavoGlassActivity {
         return new File(dir, name + System.currentTimeMillis());
     }
 
-    private void deleteRecursive(File file) {
-        if (file == null) return;
+    private boolean deleteRecursive(File file) {
+        if (file == null) return false;
+        try {
+            if (java.nio.file.Files.isSymbolicLink(file.toPath())) {
+                return file.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+        boolean ok = true;
         if (file.isDirectory()) {
             File[] children = file.listFiles();
-            if (children != null) for (File child : children) deleteRecursive(child);
+            if (children != null) {
+                for (File child : children) {
+                    if (!deleteRecursive(child)) ok = false;
+                }
+            }
         }
-        file.delete();
+        return file.delete() && ok;
     }
 
     private String mimeOf(File file) {
@@ -3899,16 +4003,6 @@ public final class FileManagerActivity extends PavoGlassActivity {
 
     private void requestAllFilesAccess() {
         try {
-            if (Build.VERSION.SDK_INT >= 30 && PServer.available()) {
-                PServer.run("appops set " + getPackageName()
-                        + " MANAGE_EXTERNAL_STORAGE allow");
-                if (hasAllFiles()) {
-                    lastAllFiles = true;
-                    updatePermissionBanner();
-                    reloadAll();
-                    return;
-                }
-            }
             if (Build.VERSION.SDK_INT >= 30) {
                 Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + getPackageName()));
@@ -3937,9 +4031,17 @@ public final class FileManagerActivity extends PavoGlassActivity {
 
     private void readPrefs() {
         SharedPreferences sp = getSharedPreferences(Prefs.FILE, MODE_PRIVATE);
-        sortMode = sp.getInt("file_sort_mode", SORT_NAME);
-        sortAscending = sp.getBoolean("file_sort_ascending", true);
-        showHidden = sp.getBoolean("file_show_hidden", false);
+        try {
+            sortMode = sp.getInt("file_sort_mode", SORT_NAME);
+            sortAscending = sp.getBoolean("file_sort_ascending", true);
+            showHidden = sp.getBoolean("file_show_hidden", false);
+        } catch (ClassCastException badType) {
+            sp.edit().remove("file_sort_mode").remove("file_sort_ascending")
+                    .remove("file_show_hidden").apply();
+            sortMode = SORT_NAME;
+            sortAscending = true;
+            showHidden = false;
+        }
     }
 
     private void savePrefs() {
@@ -4039,7 +4141,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
             labels.setOrientation(LinearLayout.VERTICAL);
             labels.setPadding(dp(10), 0, dp(4), 0);
             TextView name = plainText(file.getName(), 11f, TEXT, false);
-            name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            name.setTypeface(Fonts.uiMedium());
             name.setSingleLine(true);
             name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             labels.addView(name, matchWrap());
@@ -4123,7 +4225,7 @@ public final class FileManagerActivity extends PavoGlassActivity {
             int dot = name.lastIndexOf('.');
             ext = dot >= 0 && dot < name.length() - 1
                     ? name.substring(dot + 1).toUpperCase(Locale.US) : "";
-            textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            textPaint.setTypeface(Fonts.uiMedium());
             textPaint.setTextAlign(Paint.Align.CENTER);
         }
 

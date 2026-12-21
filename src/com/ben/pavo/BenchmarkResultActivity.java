@@ -422,11 +422,11 @@ public final class BenchmarkResultActivity extends PavoGlassActivity {
 
         TextView eyebrow = text("RESULTS  ·  DELETE", 8f, ThemeColors.accent(), false);
         eyebrow.setLetterSpacing(0.14f);
-        eyebrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        eyebrow.setTypeface(Fonts.uiMedium());
         panel.addView(eyebrow);
 
         TextView title = text("DELETE RESULT?", 16f, TEXT, false);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         title.setPadding(0, dp(3), 0, 0);
         panel.addView(title);
 
@@ -534,7 +534,7 @@ public final class BenchmarkResultActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("STRESS TEST RESULTS", 14f, ThemeColors.accent(), false);
         title.setLetterSpacing(0.13f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         subtitle = text("", 8.5f, MUTED, false);
         subtitle.setLetterSpacing(0.08f);
         titles.addView(title);
@@ -564,7 +564,7 @@ public final class BenchmarkResultActivity extends PavoGlassActivity {
         card.setBackground(Ui.rounded(0x22101820, dp(14), 0x22FFFFFF, dp(1)));
         TextView l = text(label, 7.5f, MUTED, false);
         l.setLetterSpacing(0.12f);
-        l.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        l.setTypeface(Fonts.uiMedium());
         card.addView(l);
         TextView v = text(value, 21f, valueColor, true);
         v.setPadding(0, dp(1), 0, 0);
@@ -578,7 +578,7 @@ public final class BenchmarkResultActivity extends PavoGlassActivity {
     private void addSection(LinearLayout parent, String label) {
         TextView v = text(label, 8.5f, MUTED, false);
         v.setLetterSpacing(0.13f);
-        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        v.setTypeface(Fonts.uiMedium());
         v.setPadding(0, dp(9), 0, dp(3));
         parent.addView(v);
     }

@@ -50,15 +50,18 @@ public final class AudioPlayerActivity extends PavoGlassActivity {
     private SeekBar seekBar;
     private boolean prepared;
     private boolean dragging;
+    private boolean resumed = true;
     private final Runnable progress = new Runnable() {
         @Override public void run() {
+            main.removeCallbacks(this);
+            if (isFinishing() || isDestroyed()) return;
             if (player != null && prepared && !dragging) {
                 int position = player.getCurrentPosition();
                 seekBar.setProgress(position);
                 timeLabel.setText(formatTime(position) + " / "
                         + formatTime(player.getDuration()));
+                if (player.isPlaying()) main.postDelayed(this, 250L);
             }
-            main.postDelayed(this, 250L);
         }
     };
 
@@ -80,6 +83,8 @@ public final class AudioPlayerActivity extends PavoGlassActivity {
 
     @Override
     protected void onPause() {
+        resumed = false;
+        main.removeCallbacks(progress);
         if (controllerNav != null) controllerNav.cancel();
         if (player != null && player.isPlaying()) player.pause();
         if (playButton != null) playButton.setText("\u25b6");
@@ -89,6 +94,7 @@ public final class AudioPlayerActivity extends PavoGlassActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         hideBars();
     }
 
@@ -266,11 +272,11 @@ public final class AudioPlayerActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView eyebrow = text("AUDIO", 10f, 0xFFFFFFFF, false);
         eyebrow.setLetterSpacing(0.13f);
-        eyebrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        eyebrow.setTypeface(Fonts.uiMedium());
         headerTitle = plainText(file.getName(), 14f, TEXT, false);
         headerTitle.setSingleLine(true);
         headerTitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        headerTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        headerTitle.setTypeface(Fonts.uiMedium());
         headerSubtitle = plainText(file.getAbsolutePath(), 7.5f, MUTED, true);
         headerSubtitle.setSingleLine(true);
         headerSubtitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
@@ -365,23 +371,33 @@ public final class AudioPlayerActivity extends PavoGlassActivity {
                     timeLabel.setText("00:00 / " + formatTime(player.getDuration()));
                     status.setText((siblingIndex + 1) + " / " + siblings.size()
                             + "  ·  " + formatLabel() + "  ·  " + formatBytes(file.length()));
-                    player.start();
-                    playButton.setText("\u275a\u275a");
-                    main.post(progress);
+                    if (resumed) {
+                        try {
+                            player.start();
+                            playButton.setText("\u275a\u275a");
+                            main.removeCallbacks(progress);
+                            main.post(progress);
+                        } catch (Throwable ignored) {
+                            handlePlaybackError();
+                        }
+                    } else {
+                        playButton.setText("\u25b6");
+                    }
                 }
             });
             player.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
                 @Override public void onCompletion(MediaPlayer mp) {
+                    main.removeCallbacks(progress);
                     playButton.setText("\u25b6");
                     seekBar.setProgress(0);
-                    timeLabel.setText("00:00 / " + formatTime(player.getDuration()));
+                    int duration = 0;
+                    try { duration = mp.getDuration(); } catch (Throwable ignored) {}
+                    timeLabel.setText("00:00 / " + formatTime(duration));
                 }
             });
             player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
                 @Override public boolean onError(MediaPlayer mp, int what, int extra) {
-                    LToast.makeText(AudioPlayerActivity.this,
-                            Loc.s(AudioPlayerActivity.this, "Could not play audio"),
-                            android.widget.Toast.LENGTH_SHORT).show();
+                    handlePlaybackError();
                     return true;
                 }
             });
@@ -392,23 +408,49 @@ public final class AudioPlayerActivity extends PavoGlassActivity {
         }
     }
 
+    private void handlePlaybackError() {
+        main.removeCallbacks(progress);
+        prepared = false;
+        if (player != null) {
+            try { player.reset(); } catch (Throwable ignored) {}
+            try { player.release(); } catch (Throwable ignored) {}
+            player = null;
+        }
+        if (playButton != null) playButton.setText("\u25b6");
+        if (seekBar != null) seekBar.setProgress(0);
+        if (timeLabel != null) timeLabel.setText("00:00 / 00:00");
+        LToast.makeText(AudioPlayerActivity.this,
+                Loc.s(AudioPlayerActivity.this, "Could not play audio"),
+                android.widget.Toast.LENGTH_SHORT).show();
+    }
+
     private void togglePlay() {
         if (!prepared || player == null) return;
-        if (player.isPlaying()) {
-            player.pause();
-            playButton.setText("\u25b6");
-        } else {
-            player.start();
-            playButton.setText("\u275a\u275a");
+        try {
+            if (player.isPlaying()) {
+                player.pause();
+                main.removeCallbacks(progress);
+                playButton.setText("\u25b6");
+            } else {
+                player.start();
+                playButton.setText("\u275a\u275a");
+                main.removeCallbacks(progress);
+                main.post(progress);
+            }
+        } catch (Throwable t) {
+            handlePlaybackError();
         }
     }
 
     private void seekBy(int delta) {
         if (!prepared || player == null) return;
-        int target = Math.max(0, Math.min(player.getDuration(),
-                player.getCurrentPosition() + delta));
-        player.seekTo(target);
-        seekBar.setProgress(target);
+        try {
+            int target = Math.max(0, Math.min(player.getDuration(),
+                    player.getCurrentPosition() + delta));
+            player.seekTo(target);
+            seekBar.setProgress(target);
+        } catch (Throwable ignored) {
+        }
     }
 
     private String formatTime(int ms) {

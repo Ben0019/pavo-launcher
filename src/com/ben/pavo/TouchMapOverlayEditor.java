@@ -1394,8 +1394,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
         t.setText(value);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
         t.setTextColor(color);
-        t.setTypeface(Typeface.create(
-                medium ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        t.setTypeface(Fonts.ui(medium));
         return t;
     }
 

@@ -79,12 +79,12 @@ final class RegionCaptureView extends View {
 
         labelPaint.setColor(0xF2FFFFFF);
         labelPaint.setTextSize(sp(10.5f));
-        labelPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        labelPaint.setTypeface(Fonts.uiMedium());
         labelPaint.setAntiAlias(true);
 
         hintPaint.setColor(0xF2FFFFFF);
         hintPaint.setTextSize(sp(12f));
-        hintPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        hintPaint.setTypeface(Fonts.uiMedium());
         hintPaint.setAntiAlias(true);
         hintPaint.setTextAlign(Paint.Align.CENTER);
 

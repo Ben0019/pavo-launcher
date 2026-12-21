@@ -191,7 +191,7 @@ final class Menu {
             t.setText(title);
             t.setTextColor(0x8CFFFFFF);
             t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            t.setTypeface(Fonts.uiMedium());
             t.setLetterSpacing(0.08f);
             t.setPadding(Ui.dp(c, 12), Ui.dp(c, 6), Ui.dp(c, 12), Ui.dp(c, 8));
             t.setMaxLines(1);
@@ -204,7 +204,7 @@ final class Menu {
             TextView row = new LTextView(c);
             row.setText(e.label);
             row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            row.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            row.setTypeface(Fonts.ui());
             row.setTextColor(!e.enabled ? 0x4DFFFFFF : (e.danger ? 0xFFFF8A80 : 0xFFEEF1F6));
             row.setPadding(Ui.dp(c, 14), Ui.dp(c, 11), Ui.dp(c, 14), Ui.dp(c, 11));
             row.setBackground(Ui.ripple(c, Ui.dpf(c, 12)));

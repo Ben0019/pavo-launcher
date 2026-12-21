@@ -264,15 +264,24 @@ final class SetupBackup {
             JSONObject values = snapshot.prefs.optJSONObject(name);
             if (values == null) continue;
             SharedPreferences sp = app.getSharedPreferences(name, Context.MODE_PRIVATE);
-            SharedPreferences.Editor edit = sp.edit().clear();
+            SharedPreferences.Editor edit = sp.edit();
+            Set<String> restoreKeys = new HashSet<>();
             JSONArray keys = values.names();
             if (keys != null) {
                 for (int i = 0; i < keys.length(); i++) {
                     String key = keys.getString(i);
+                    if (isSecretKey(key)) continue;
                     JSONObject encoded = values.optJSONObject(key);
                     if (encoded == null) continue;
+                    String t = encoded.optString("t", "s");
+                    if (!restoreTypeAllowed(name, key, t, sp.getAll().get(key))) continue;
+                    restoreKeys.add(key);
                     putPreference(edit, key, encoded);
                 }
+            }
+            for (String existing : new ArrayList<>(sp.getAll().keySet())) {
+                if (isSecretKey(existing)) continue;
+                if (!restoreKeys.contains(existing)) edit.remove(existing);
             }
             if (!edit.commit()) {
                 throw new IOException("Could not save " + name);
@@ -283,7 +292,10 @@ final class SetupBackup {
     private static JSONObject encodePreferences(SharedPreferences sp) throws Exception {
         JSONObject out = new JSONObject();
         for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+            String key = e.getKey();
+            if (isSecretKey(key)) continue;
             Object value = e.getValue();
+            if (value instanceof String && ((String) value).length() > 512 * 1024) continue;
             JSONObject item = new JSONObject();
             if (value instanceof Boolean) {
                 item.put("t", "b");
@@ -318,9 +330,48 @@ final class SetupBackup {
         return out;
     }
 
+    /** Reject restored values whose type does not match what the app stores. */
+    private static boolean restoreTypeAllowed(String file, String key, String type,
+                                              Object existing) {
+        if (existing != null) {
+            String have = existing instanceof Boolean ? "b"
+                    : existing instanceof Integer ? "i"
+                    : existing instanceof Long ? "l"
+                    : existing instanceof Float ? "f"
+                    : existing instanceof String ? "s"
+                    : existing instanceof Set ? "ss" : "?";
+            if (!have.equals(type)) return false;
+        }
+        if ("pavo".equals(file)) {
+            if (key.equals("layout") || key.equals("layout_backup")
+                    || key.equals("custom") || key.equals("custom_backup")) {
+                return "s".equals(type);
+            }
+            if (key.equals("defaults_seeded") || key.equals("setup_done")
+                    || key.equals("defaults_applied") || key.equals("feature_defaults_v2")
+                    || key.equals("fan_control_enabled") || key.equals("tuner_services_enabled")
+                    || key.equals("rgb_enabled") || key.equals("perf_overlay")
+                    || key.equals("pserver_input_migrated") || key.equals("perf_panel_modular")
+                    || key.equals("remap_rootless")) {
+                return "b".equals(type);
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSecretKey(String key) {
+        if (key == null) return false;
+        return key.contains("password") || key.contains("secret") || key.contains("token");
+    }
+
     private static void putPreference(SharedPreferences.Editor edit, String key,
                                       JSONObject item) {
+        if (key == null || key.length() > 256) return;
         String type = item.optString("t");
+        if ("s".equals(type) || type.isEmpty()) {
+            String value = item.optString("v");
+            if (value.length() > 4 * 1024 * 1024) return;
+        }
         switch (type) {
             case "b":
                 edit.putBoolean(key, item.optBoolean("v"));

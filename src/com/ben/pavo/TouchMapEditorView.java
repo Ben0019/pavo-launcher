@@ -75,11 +75,11 @@ final class TouchMapEditorView extends View {
         ring.setColor(0xCC8BE9FF);
         label.setColor(0xF2FFFFFF);
         label.setTextAlign(Paint.Align.CENTER);
-        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setTypeface(Fonts.uiMedium());
         label.setTextSize(Ui.dp(context, 11));
         hint.setColor(0x77FFFFFF);
         hint.setTextSize(Ui.dp(context, 9));
-        hint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        hint.setTypeface(Fonts.ui());
         guide.setColor(0x33FFFFFF);
         guide.setStyle(Paint.Style.STROKE);
         guide.setStrokeWidth(Ui.dp(context, 1));

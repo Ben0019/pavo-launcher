@@ -58,8 +58,6 @@ public final class PavoA11yService extends AccessibilityService {
     private boolean drawerMapperMode;
     private static volatile boolean remapUiActive;
     private static volatile VisualListener visualListener;
-    private static volatile boolean autoAcceptProjection;
-    private static volatile long autoAcceptProjectionUntil;
     private static volatile String foregroundPackage;
     private static volatile String foregroundClass;
     private android.content.BroadcastReceiver screenOnReceiver;
@@ -192,13 +190,6 @@ public final class PavoA11yService extends AccessibilityService {
 
     static void setRemapUiActive(boolean active) {
         remapUiActive = active;
-    }
-
-    /** Armed immediately before launching the MediaProjection consent dialog.
-     *  The system still owns the permission; this only presses its Start button. */
-    static void armProjectionAutoAccept(boolean arm) {
-        autoAcceptProjection = arm;
-        autoAcceptProjectionUntil = arm ? SystemClock.uptimeMillis() + 20_000L : 0L;
     }
 
     static void restartControllerListener() {
@@ -603,7 +594,7 @@ public final class PavoA11yService extends AccessibilityService {
         };
         IntentFilter filter = new IntentFilter(ACTION_SHOW_RECENTS);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(recentsReceiver, filter, Context.RECEIVER_EXPORTED);
+            registerReceiver(recentsReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(recentsReceiver, filter);
         }
@@ -938,7 +929,7 @@ public final class PavoA11yService extends AccessibilityService {
                     }
                     lastMusic = music;
                     try {
-                        Thread.sleep(60L);
+                        Thread.sleep(250L);
                     } catch (InterruptedException ignored) {
                         Thread.currentThread().interrupt();
                         return;
@@ -1259,6 +1250,7 @@ public final class PavoA11yService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(android.content.Intent intent) {
+        main.removeCallbacks(profileSync);
         stopControllerListener();
         hideDrawerOverlay();
         hideRecentsOverlay();
@@ -1334,15 +1326,17 @@ public final class PavoA11yService extends AccessibilityService {
      * file and this thread tails it. No su is involved anywhere.
      */
     private void listenGetEvent(String device, int generation) {
-        if (device == null) return;
+        if (device == null || !device.matches("/dev/input/event[0-9]+")) return;
         File log = new File(getCacheDir(), "pavo-getevent.txt");
         try (FileOutputStream out = new FileOutputStream(log, false)) {
             // Truncate; the helper appends from byte zero.
         } catch (Throwable ignored) {
         }
+        File pidFile = new File(getCacheDir(), "pavo-getevent.pid");
+        pidFile.delete();
         String cache = getCacheDir().getAbsolutePath();
-        if (!PServer.run("cd " + cache + "; getevent -lt " + device
-                + " > pavo-getevent.txt 2>&1 &")) return;
+        if (!PServer.run("cd '" + cache + "'; getevent -lt " + device
+                + " > pavo-getevent.txt 2>&1 & echo $! > pavo-getevent.pid; chmod 644 pavo-getevent.pid")) return;
         long offset = 0L;
         try (RandomAccessFile raf = new RandomAccessFile(log, "r")) {
             while (controllerRunning && generation == controllerGeneration) {
@@ -1387,7 +1381,18 @@ public final class PavoA11yService extends AccessibilityService {
 
     /** The getevent child lives on when the helper shell exits. */
     private void killGeteventListeners() {
-        PServer.run("killall getevent 2>/dev/null");
+        File pidFile = new File(getCacheDir(), "pavo-getevent.pid");
+        int pid = -1;
+        try (BufferedReader r = new BufferedReader(new java.io.FileReader(pidFile))) {
+            String line = r.readLine();
+            if (line != null) pid = Integer.parseInt(line.trim());
+        } catch (Throwable ignored) {
+        }
+        pidFile.delete();
+        if (pid > 0) {
+            PServer.run("grep -q getevent /proc/" + pid
+                    + "/cmdline 2>/dev/null && kill " + pid);
+        }
     }
 
     private String findControllerDevice() {
@@ -1965,65 +1970,6 @@ public final class PavoA11yService extends AccessibilityService {
                 }
             }
         }
-        if (!autoAcceptProjection) return;
-        if (SystemClock.uptimeMillis() > autoAcceptProjectionUntil) {
-            autoAcceptProjection = false;
-            return;
-        }
-        CharSequence pkg = event == null ? null : event.getPackageName();
-        if (pkg == null || !pkg.toString().contains("systemui")) return;
-        main.removeCallbacks(projectionAcceptTask);
-        main.postDelayed(projectionAcceptTask, 260L);
-    }
-
-    private final Runnable projectionAcceptTask = new Runnable() {
-        private int attempts;
-        @Override public void run() {
-            if (!autoAcceptProjection) { attempts = 0; return; }
-            if (SystemClock.uptimeMillis() > autoAcceptProjectionUntil) {
-                autoAcceptProjection = false;
-                attempts = 0;
-                return;
-            }
-            if (acceptProjectionDialog()) {
-                autoAcceptProjection = false;
-                attempts = 0;
-                return;
-            }
-            attempts++;
-            if (attempts < 10) main.postDelayed(this, 220L);
-            else { attempts = 0; autoAcceptProjection = false; }
-        }
-    };
-
-    private boolean acceptProjectionDialog() {
-        try {
-            AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root == null) return false;
-            CharSequence pkg = root.getPackageName();
-            if (pkg == null || !pkg.toString().contains("systemui")) return false;
-            String[] labels = {"START", "Start now", "Start recording", "Start"}
-                    ;
-            for (String label : labels) {
-                List<AccessibilityNodeInfo> nodes =
-                        root.findAccessibilityNodeInfosByText(label);
-                if (nodes == null) continue;
-                for (AccessibilityNodeInfo node : nodes) {
-                    if (node == null) continue;
-                    AccessibilityNodeInfo click = node;
-                    for (int i = 0; i < 4 && click != null; i++) {
-                        if (click.isClickable() && click.performAction(
-                                AccessibilityNodeInfo.ACTION_CLICK)) {
-                            return true;
-                        }
-                        AccessibilityNodeInfo parent = click.getParent();
-                        if (parent == click) break;
-                        click = parent;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {}
-        return false;
     }
 
     @Override

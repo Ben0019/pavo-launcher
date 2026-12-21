@@ -103,7 +103,7 @@ final class IconShape {
 
     /** Re-masks an icon bitmap to the chosen shape. The default shape returns it untouched. */
     static synchronized Bitmap apply(Bitmap src, int shape) {
-        if (src == null || src.isRecycled() || shape <= ROUNDED || shape >= COUNT) return src;
+        if (src == null || src.isRecycled() || shape < ROUNDED || shape >= COUNT) return src;
         if (cacheShape != shape) {
             cache.clear();
             cacheShape = shape;

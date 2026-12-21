@@ -53,7 +53,8 @@ final class IconPack {
         final Map<String, String> map;
         final List<String> names;
         final int px;
-        final Map<String, Bitmap> cache = new HashMap<>();
+        final android.util.LruCache<String, Bitmap> cache =
+                new android.util.LruCache<>(96);
 
         private Resolver(String pkg, Context packContext, Resources resources,
                          Map<String, String> map, List<String> names, int px) {
@@ -199,7 +200,8 @@ final class IconPack {
         for (String asset : appfilters) {
             InputStream in = null;
             try {
-                in = pc.getAssets().open(asset);
+                in = openCapped(pc, asset);
+                if (in == null) continue;
                 XmlPullParser parser = Xml.newPullParser();
                 parser.setInput(in, null);
                 parse(parsed, parser);
@@ -234,7 +236,8 @@ final class IconPack {
         for (String asset : catalogues) {
             InputStream in = null;
             try {
-                in = pc.getAssets().open(asset);
+                in = openCapped(pc, asset);
+                if (in == null) continue;
                 XmlPullParser p = Xml.newPullParser();
                 p.setInput(in, null);
                 parse(parsed, p);
@@ -267,12 +270,31 @@ final class IconPack {
         return parsed;
     }
 
+    /** Reads an icon-pack catalogue only when it is within a sane size limit. */
+    private static InputStream openCapped(Context pc, String asset) {
+        try (InputStream raw = pc.getAssets().open(asset)) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            int limit = 4 * 1024 * 1024;
+            while ((n = raw.read(buf)) > 0) {
+                if (out.size() + n > limit) return null;
+                out.write(buf, 0, n);
+            }
+            return new java.io.ByteArrayInputStream(out.toByteArray());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private static void parse(Parsed parsed, XmlPullParser parser) {
+        int entries = 0;
         try {
             int event = parser.getEventType();
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG
                         && "item".equalsIgnoreCase(parser.getName())) {
+                    if (++entries > 30_000) break;
                     String component = null;
                     String drawable = null;
                     for (int i = 0; i < parser.getAttributeCount(); i++) {
@@ -287,6 +309,10 @@ final class IconPack {
                         String value = drawable.trim();
                         if (value.startsWith("@drawable/")) {
                             value = value.substring("@drawable/".length());
+                        }
+                        if (value.length() > 128 || (component != null && component.length() > 512)) {
+                            event = parser.next();
+                            continue;
                         }
                         parsed.names.add(value);
                         String key = normalizeComponent(component);

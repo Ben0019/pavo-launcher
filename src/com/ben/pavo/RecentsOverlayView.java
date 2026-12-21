@@ -457,8 +457,7 @@ final class RecentsOverlayView extends FrameLayout {
         pillMask.setColor(0xFFFFFFFF);
         pillMask.setCornerRadius(pillRadius);
         TextView clearLabel = text("CLEAR ALL", 9f * scale, 0xFFF7FAFF, false);
-        clearLabel.setTypeface(android.graphics.Typeface.create(
-                "sans-serif-medium", android.graphics.Typeface.NORMAL));
+        clearLabel.setTypeface(Fonts.uiMedium());
         clearLabel.setGravity(Gravity.CENTER);
         clearLabel.setLetterSpacing(0.10f);
         clearLabel.setPadding(dip(14), 0, dip(14), 0);
@@ -1093,7 +1092,7 @@ final class RecentsOverlayView extends FrameLayout {
         t.setText(value);
         t.setTextColor(color);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-        if (bold) t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        if (bold) t.setTypeface(Fonts.uiBold());
         return t;
     }
 

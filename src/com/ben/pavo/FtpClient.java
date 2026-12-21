@@ -39,18 +39,24 @@ final class FtpClient {
     void connect(String host, int port, String user, String password, int timeoutMs)
             throws IOException {
         control = new Socket();
-        control.connect(new InetSocketAddress(host, port), timeoutMs);
-        control.setSoTimeout(timeoutMs);
-        in = new BufferedReader(new InputStreamReader(control.getInputStream(), "UTF-8"));
-        out = new OutputStreamWriter(control.getOutputStream(), "UTF-8");
-        if (readReply() / 100 != 2) throw new IOException("Server did not greet");
-        String u = user == null || user.isEmpty() ? "anonymous" : user;
-        String p = password == null || password.isEmpty() ? "anonymous@" : password;
-        command("USER " + u);
-        if (lastCode == 331 || lastCode == 332) command("PASS " + p);
-        if (lastCode / 100 != 2) throw new IOException("Login failed (" + lastCode + ")");
-        command("TYPE I");
-        command("OPTS UTF8 ON");
+        try {
+            control.connect(new InetSocketAddress(host, port), timeoutMs);
+            control.setSoTimeout(timeoutMs);
+            in = new BufferedReader(new InputStreamReader(control.getInputStream(), "UTF-8"));
+            out = new OutputStreamWriter(control.getOutputStream(), "UTF-8");
+            if (readReply() / 100 != 2) throw new IOException("Server did not greet");
+            String u = user == null || user.isEmpty() ? "anonymous" : user;
+            String p = password == null || password.isEmpty() ? "anonymous@" : password;
+            command("USER " + u);
+            if (lastCode == 331 || lastCode == 332) command("PASS " + p);
+            if (lastCode / 100 != 2) throw new IOException("Login failed (" + lastCode + ")");
+            command("TYPE I");
+            command("OPTS UTF8 ON");
+        } catch (Throwable t) {
+            close();
+            if (t instanceof IOException) throw (IOException) t;
+            throw new IOException("FTP connect failed", t);
+        }
     }
 
     boolean isConnected() {
@@ -74,7 +80,8 @@ final class FtpClient {
             if (entry != null) entries.add(entry);
         }
         closeQuietly(data);
-        readReply();
+        int end = readReply();
+        if (end / 100 != 2) throw new IOException("LIST incomplete (" + end + ")");
         return entries;
     }
 
@@ -88,17 +95,33 @@ final class FtpClient {
         }
         File parent = local.getParentFile();
         if (parent != null) parent.mkdirs();
+        File part = new File(parent, "." + local.getName() + ".part");
+        boolean ok = false;
         try (InputStream input = data.getInputStream();
-             OutputStream output = new FileOutputStream(local)) {
+             FileOutputStream output = new FileOutputStream(part)) {
             byte[] buffer = new byte[64 * 1024];
             int read;
             while ((read = input.read(buffer)) > 0) output.write(buffer, 0, read);
+            output.flush();
+            output.getFD().sync();
+            ok = true;
         } catch (Throwable t) {
             closeQuietly(data);
+            part.delete();
             throw t;
+        } finally {
+            if (!ok) part.delete();
         }
         closeQuietly(data);
-        readReply();
+        int end = readReply();
+        if (end / 100 != 2) {
+            part.delete();
+            throw new IOException("RETR incomplete (" + end + ")");
+        }
+        if (!part.renameTo(local)) {
+            part.delete();
+            throw new IOException("Could not save " + local.getName());
+        }
     }
 
     void upload(File local, String remote) throws IOException {
@@ -119,7 +142,8 @@ final class FtpClient {
             throw t;
         }
         closeQuietly(data);
-        readReply();
+        int end = readReply();
+        if (end / 100 != 2) throw new IOException("STOR incomplete (" + end + ")");
     }
 
     void deleteFile(String path) throws IOException {
@@ -277,6 +301,22 @@ final class FtpClient {
         return code;
     }
 
+    /**
+     * Remote listings are untrusted input: a malicious server can advertise
+     * names like ../../files/pavo.xml. Only plain single-segment names are
+     * accepted; everything else is ignored before it reaches a local File.
+     */
+    static String safeName(String name) {
+        if (name == null) return null;
+        String trimmed = name.trim();
+        if (trimmed.isEmpty() || trimmed.equals(".") || trimmed.equals("..")) return null;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) return null;
+        }
+        return trimmed;
+    }
+
     private static Entry parse(String line) {
         if (line == null || line.trim().isEmpty()) return null;
         String trimmed = line.trim();
@@ -305,26 +345,28 @@ final class FtpClient {
                 }
             }
             if (nameStart < 0) return null;
-            String name = trimmed.substring(nameStart).trim();
-            if (name.isEmpty() || name.equals(".") || name.equals("..")) return null;
+            String name = safeName(trimmed.substring(nameStart));
+            if (name == null) return null;
             return new Entry(name, size, first == 'd');
         }
         // DOS listing: 01-01-24  12:00PM       <DIR>          name
         String upper = trimmed.toUpperCase(Locale.ROOT);
         int dirAt = upper.indexOf("<DIR>");
         if (dirAt >= 0) {
-            String name = trimmed.substring(dirAt + 5).trim();
-            return name.isEmpty() ? null : new Entry(name, 0, true);
+            String name = safeName(trimmed.substring(dirAt + 5));
+            return name == null ? null : new Entry(name, 0, true);
         }
         String[] parts = trimmed.split("\\s+", 4);
         if (parts.length == 4) {
             try {
                 long size = Long.parseLong(parts[2]);
-                return new Entry(parts[3], size, false);
+                String name = safeName(parts[3]);
+                return name == null ? null : new Entry(name, size, false);
             } catch (Throwable ignored) {
             }
         }
-        return new Entry(trimmed, 0, false);
+        String name = safeName(trimmed);
+        return name == null ? null : new Entry(name, 0, false);
     }
 
     private static void closeQuietly(Socket socket) {

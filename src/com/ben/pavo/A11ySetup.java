@@ -29,24 +29,4 @@ final class A11ySetup {
         }
     }
 
-    /** Append Pavo to the enabled list and turn accessibility on, via PServer. */
-    static boolean rootEnable(Context context) {
-        if (context == null || !PServer.available()) return false;
-        String component = context.getPackageName() + "/"
-                + PavoA11yService.class.getName();
-        String script = "cur=$(settings get secure enabled_accessibility_services)\n"
-                + "case \":$cur:\" in *\":$COMPONENT:\"*) ;; *) "
-                + "if [ -z \"$cur\" ] || [ \"$cur\" = \"null\" ]; then "
-                + "settings put secure enabled_accessibility_services \"$COMPONENT\"; "
-                + "else settings put secure enabled_accessibility_services "
-                + "\"$cur:$COMPONENT\"; fi ;; esac\n"
-                + "settings put secure accessibility_enabled 1\n";
-        script = script.replace("$COMPONENT", component);
-        try {
-            PServer.exec(script, 2500L);
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
 }

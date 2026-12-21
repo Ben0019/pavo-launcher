@@ -347,7 +347,7 @@ final class PerfTuner {
         min = snap(c.freqs, min);
         if (min > max) min = max;
         String d = cpuPath(c);
-        if (governor != null && !governor.isEmpty()) {
+        if (governor != null && governor.matches("[A-Za-z0-9_\\-]+")) {
             PServer.run("echo " + governor + " > " + d + "/scaling_governor");
         }
         PServer.run("echo " + lowest + " > " + d + "/scaling_min_freq");
@@ -911,17 +911,10 @@ final class PerfTuner {
                 if (command.length() <= 250) {
                     return PServer.run(command);
                 }
-                // A command that sets a shell variable cannot be split on its
-                // semicolons (the later parts would lose it): run it as a script.
-                if (command.indexOf('$') >= 0) {
-                    PServer.exec(command);
-                    return PServer.available();
-                }
-                // Keep each PServer transaction below its 255-byte limit.
-                for (String part : command.split(";")) {
-                    if (!PServer.run(part.trim())) return false;
-                }
-                return true;
+                // Long shell expressions (loops, quoted strings) cannot be split
+                // safely on semicolons; run them as a private script instead.
+                PServer.exec(command, 900L);
+                return PServer.available();
             }
         }
 

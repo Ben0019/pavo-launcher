@@ -37,6 +37,25 @@ final class Updater {
     private static final String ASSET = "Pavo.apk";
     private static final String PREFS = "pavo_update";
     private static final String KEY_LAST_CHECK = "last_check";
+    private static final String KEY_LAUNCH_TOKEN = "launch_token";
+
+    static String launchToken(Context context) {
+        SharedPreferences sp = context.getApplicationContext()
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String token = sp.getString(KEY_LAUNCH_TOKEN, null);
+        if (token == null || token.length() < 16) {
+            token = java.util.UUID.randomUUID().toString();
+            sp.edit().putString(KEY_LAUNCH_TOKEN, token).apply();
+        }
+        return token;
+    }
+
+    static boolean isTrustedUpdateIntent(Context context, Intent intent) {
+        if (context == null || intent == null) return false;
+        if (!intent.getBooleanExtra("pavo_check_updates", false)) return false;
+        String token = intent.getStringExtra("pavo_update_token");
+        return token != null && token.equals(launchToken(context));
+    }
     // Interval is user-selectable (2-24 h); see Prefs.updateCheckHours().
     private static final String CHANNEL = "aurora_update";
     private static final String KEY_AVAILABLE = "available";
@@ -183,6 +202,7 @@ final class Updater {
         }
         Intent open = new Intent(context, MainActivity.class)
                 .putExtra("pavo_check_updates", true)
+                .putExtra("pavo_update_token", launchToken(context))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent tap = PendingIntent.getActivity(context, 71, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -222,7 +242,8 @@ final class Updater {
                 c.url = asset.optString("browser_download_url", "");
                 c.digest = asset.optString("digest", "");
                 c.body = json.optString("body", "");
-                return c.url.isEmpty() ? null : c;
+                if (!trustedDownloadUrl(c.url)) return null;
+                return c;
             }
             return null;
         } finally {
@@ -277,20 +298,47 @@ final class Updater {
         return downloadCancelled;
     }
 
+    private static boolean trustedDownloadUrl(String url) {
+        if (url == null || !url.startsWith("https://")) return false;
+        try {
+            String host = new URL(url).getHost();
+            if (host == null) return false;
+            host = host.toLowerCase(Locale.US);
+            return host.equals("github.com") || host.endsWith(".github.com")
+                    || host.equals("githubusercontent.com")
+                    || host.endsWith(".githubusercontent.com");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     static File download(Context context, Check check, Progress progress) throws Exception {
         cancelDownload = false;
         downloadCancelled = false;
+        if (check == null || !trustedDownloadUrl(check.url)) {
+            throw new IllegalStateException("invalid download url");
+        }
+        String want = check.digest != null && check.digest.startsWith("sha256:")
+                ? check.digest.substring(7).trim().toLowerCase(Locale.US) : "";
+        if (want.length() != 64) {
+            throw new IllegalStateException("release has no sha256 digest");
+        }
         File dir = context.getCacheDir();
-        File out = new File(dir, "pavo-update.apk");
+        File out = File.createTempFile("pavo-update-", ".apk", dir);
         HttpURLConnection con = (HttpURLConnection) new URL(check.url).openConnection();
         con.setConnectTimeout(12000);
         con.setReadTimeout(30000);
         con.setRequestProperty("User-Agent", "Pavo-Updater");
         InputStream in = null;
         OutputStream os = null;
+        boolean ok = false;
         try {
             if (con.getResponseCode() != 200) return null;
+            if (!trustedDownloadUrl(con.getURL().toString())) {
+                throw new IllegalStateException("unexpected download host");
+            }
             long total = con.getContentLengthLong();
+            if (total > 128L * 1024L * 1024L) throw new IllegalStateException("update too large");
             in = con.getInputStream();
             os = new FileOutputStream(out);
             byte[] buf = new byte[16384];
@@ -303,24 +351,31 @@ final class Updater {
                 }
                 os.write(buf, 0, n);
                 done += n;
+                if (done > 128L * 1024L * 1024L) {
+                    throw new IllegalStateException("update too large");
+                }
                 if (progress != null) progress.onProgress(done, total);
             }
+            os.flush();
+            os.close();
+            os = null;
+            ok = true;
         } finally {
             if (in != null) try { in.close(); } catch (Throwable ignored) {}
             if (os != null) try { os.close(); } catch (Throwable ignored) {}
             con.disconnect();
+            if (!ok && out != null) out.delete();
         }
         if (downloadCancelled) {
             out.delete();
             return null;
         }
-        String want = check.digest != null && check.digest.startsWith("sha256:")
-                ? check.digest.substring(7) : null;
         String got = sha256(out);
-        if (want != null && got != null && !got.equalsIgnoreCase(want)) {
+        if (got == null || !got.toLowerCase(Locale.US).equals(want)) {
             out.delete();
             throw new IllegalStateException("checksum mismatch");
         }
+        out.setReadable(true, false);
         return out;
     }
 
@@ -336,6 +391,11 @@ final class Updater {
         } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    /** Only the no-PServer path needs the "install unknown apps" permission. */
+    static boolean needsInstallPermission(Context context) {
+        return !PServer.available() && !canInstall(context);
     }
 
     static File pendingApk() {
@@ -384,9 +444,12 @@ final class Updater {
         if (PServer.available()) {
             // PServer is fire-and-forget; `pm install` replaces the app and the
             // process is killed by the installer, so nothing needs the result.
-            PServer.exec("cp " + apk.getAbsolutePath()
-                    + " /data/local/tmp/pavo-update.apk; pm install -r"
-                    + " /data/local/tmp/pavo-update.apk", 120000L);
+            String tmp = "/data/local/tmp/pavo-update-"
+                    + java.util.UUID.randomUUID().toString().substring(0, 8) + ".apk";
+            PServer.exec("cp " + apk.getAbsolutePath() + " " + tmp
+                    + " && chmod 644 " + tmp + " && pm install -r " + tmp
+                    + "; rm -f " + tmp, 120000L);
+            clearPending();
             return true;
         }
         if (!canInstall(context)) {
@@ -408,20 +471,22 @@ final class Updater {
             int id = installer.createSession(params);
             PackageInstaller.Session session = installer.openSession(id);
             try {
-                InputStream in = new FileInputStream(apk);
-                OutputStream out = session.openWrite("base.apk", 0, apk.length());
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                session.fsync(out);
-                in.close();
-                out.close();
+                try (InputStream in = new FileInputStream(apk);
+                     OutputStream out = session.openWrite("base.apk", 0, apk.length())) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    session.fsync(out);
+                }
                 Intent result = new Intent(context, UpdateReceiver.class)
                         .setAction(UpdateReceiver.ACTION_RESULT)
                         .putExtra(UpdateReceiver.EXTRA_SESSION, id);
                 PendingIntent pending = PendingIntent.getBroadcast(context, id, result,
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
                 session.commit(pending.getIntentSender());
+            } catch (Throwable t) {
+                try { session.abandon(); } catch (Throwable ignored) {}
+                throw t;
             } finally {
                 session.close();
             }

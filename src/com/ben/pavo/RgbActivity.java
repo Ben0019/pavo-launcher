@@ -432,7 +432,7 @@ public final class RgbActivity extends PavoGlassActivity {
         hexView = new EditText(this);
         hexView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         hexView.setTextColor(TEXT);
-        hexView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        hexView.setTypeface(Fonts.uiMedium());
         hexView.setGravity(Gravity.CENTER);
         hexView.setSingleLine(true);
         hexView.setInputType(InputType.TYPE_CLASS_TEXT
@@ -600,7 +600,7 @@ public final class RgbActivity extends PavoGlassActivity {
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("RGB LIGHTING", 19f, TEXT, false);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.04f);
         titles.addView(title);
         TextView subtitle = text("JOYSTICK LIGHT RINGS", 10f, MUTED, false);
@@ -819,17 +819,17 @@ public final class RgbActivity extends PavoGlassActivity {
     private void styleModeButton(TextView b, boolean selected) {
         if (selected) {
             b.setTextColor(0xFF071018);
-            b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            b.setTypeface(Fonts.uiMedium());
             b.setBackground(b.isFocused()
                     ? Ui.rounded(accent, dp(14), 0xCCFFFFFF, dp(2))
                     : Ui.rounded(accent, dp(14)));
         } else if (b.isFocused()) {
             b.setTextColor(0xFFFFFFFF);
-            b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            b.setTypeface(Fonts.uiMedium());
             b.setBackground(Ui.rounded(0x26FFFFFF, dp(14), accent, dp(1)));
         } else {
             b.setTextColor(0xE6FFFFFF);
-            b.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            b.setTypeface(Fonts.ui());
             b.setBackground(Ui.rounded(0x14FFFFFF, dp(14), 0x22FFFFFF, dp(1)));
         }
     }
@@ -1500,8 +1500,7 @@ public final class RgbActivity extends PavoGlassActivity {
         v.setText(value);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTextColor(color);
-        v.setTypeface(Typeface.create(medium ? "sans-serif-medium" : "sans-serif",
-                Typeface.NORMAL));
+        v.setTypeface(Fonts.ui(medium));
         return v;
     }
 

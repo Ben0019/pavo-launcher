@@ -185,6 +185,7 @@ public final class MainActivity extends Activity {
     private Prefs prefs;
     private Store store;
     private BroadcastReceiver shortcutRefresh;
+    private Runnable pendingGlassDialogDismiss;
     private AppWidgetHost widgetHost;
     private AppWidgetManager widgetManager;
     private final Map<Integer, AppWidgetHostView> widgetViews = new HashMap<>();
@@ -1090,15 +1091,16 @@ public final class MainActivity extends Activity {
         prefs.iconShape();
         Updater.refreshState(this);
         Updater.checkDaily(this);
-        if (getIntent() != null
-                && getIntent().getBooleanExtra("pavo_check_updates", false)) {
+        if (Updater.isTrustedUpdateIntent(this, getIntent())) {
             getIntent().removeExtra("pavo_check_updates");
+            getIntent().removeExtra("pavo_update_token");
             Updater.checkAndInstall(this);
         }
         ThemeColors.initialize(this);
         Loc.applyLocale(this);
         store = new Store(this, prefs);
         store.load();
+        restorePickState();
         sanitizeLayout();
         widgetManager = AppWidgetManager.getInstance(this);
         widgetHost = new AppWidgetHost(this, WIDGET_HOST_ID);
@@ -1131,8 +1133,13 @@ public final class MainActivity extends Activity {
             }
         };
         try {
-            registerReceiver(shortcutRefresh,
-                    new IntentFilter(ShortcutReceiver.ACTION_ADDED));
+            IntentFilter shortcutFilter = new IntentFilter(ShortcutReceiver.ACTION_ADDED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(shortcutRefresh, shortcutFilter,
+                        Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(shortcutRefresh, shortcutFilter);
+            }
         } catch (Throwable ignored) {
         }
         handleShortcutIntent(getIntent());
@@ -1141,8 +1148,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (intent != null && intent.getBooleanExtra("pavo_check_updates", false)) {
+        if (Updater.isTrustedUpdateIntent(this, intent)) {
             intent.removeExtra("pavo_check_updates");
+            intent.removeExtra("pavo_update_token");
             Updater.checkAndInstall(this);
         }
         boolean homeIntent = intent != null
@@ -1399,21 +1407,31 @@ public final class MainActivity extends Activity {
         if (!LauncherApps.ACTION_CONFIRM_PIN_SHORTCUT.equals(intent.getAction())) return;
         LauncherApps.PinItemRequest request = intent.getParcelableExtra(
                 LauncherApps.EXTRA_PIN_ITEM_REQUEST);
-        if (request == null
+        if (request == null || !request.isValid()
                 || request.getRequestType() != LauncherApps.PinItemRequest.REQUEST_TYPE_SHORTCUT) {
             return;
         }
         ShortcutInfo info = request.getShortcutInfo();
         if (info == null) return;
-        if (!request.accept()) return;
+        String shortcutPkg = info.getPackage();
+        String shortcutId = info.getId();
+        if (shortcutPkg == null || shortcutPkg.isEmpty()
+                || shortcutId == null || shortcutId.isEmpty()) return;
+        try {
+            if (!request.accept()) return;
+        } catch (Throwable t) {
+            return;
+        }
 
         // The launcher is not given the shortcut's intent, only its identity.
-        // Keep the identity and start it later through LauncherApps.
-        String url = "shortcut://" + info.getPackage() + "/" + info.getId();
+        // Keep the identity and start it later through LauncherApps. Encode
+        // both parts so a shortcut id containing "/" cannot change the package.
+        String url = "shortcut://" + Uri.encode(shortcutPkg) + "/" + Uri.encode(shortcutId);
         prefs.restorePinnedShortcut(url);
         CharSequence label = info.getShortLabel();
         if (label == null || label.length() == 0) label = info.getLongLabel();
         String name = label == null ? null : label.toString();
+        if (name != null && name.length() > 200) name = name.substring(0, 200);
         Item item = Item.web(url, name);
         if (!store.contains(item.key())) {
             int page = placeNewItem(item);
@@ -1461,9 +1479,10 @@ public final class MainActivity extends Activity {
     private boolean launchPinnedShortcut(Item item, ItemView source) {
         String rest = item.url.substring("shortcut://".length());
         int slash = rest.lastIndexOf('/');
-        if (slash <= 0) return false;
-        String pkg = rest.substring(0, slash);
-        String id = rest.substring(slash + 1);
+        if (slash <= 0 || slash >= rest.length() - 1) return false;
+        String pkg = Uri.decode(rest.substring(0, slash));
+        String id = Uri.decode(rest.substring(slash + 1));
+        if (pkg == null || pkg.isEmpty() || id == null || id.isEmpty()) return false;
         try {
             LauncherApps launcherApps = getSystemService(LauncherApps.class);
             if (launcherApps == null) return false;
@@ -1510,7 +1529,13 @@ public final class MainActivity extends Activity {
             unregisterReceiver(packageReceiver);
         } catch (Throwable ignored) {
         }
+        try {
+            unregisterReceiver(shortcutRefresh);
+        } catch (Throwable ignored) {
+        }
         if (widgetHost != null) widgetHost.stopListening();
+        handler.removeCallbacksAndMessages(null);
+        clockHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
@@ -1554,7 +1579,7 @@ public final class MainActivity extends Activity {
             if (wallpaper.getMode() != wallMode) {
                 wallpaper.setMode(wallMode);
             } else {
-                wallpaper.refreshWallpaper();
+                wallpaper.refreshOnResume();
             }
         }
         if (pendingLiveWallpaper) {
@@ -1787,10 +1812,6 @@ public final class MainActivity extends Activity {
             unregisterReceiver(batteryReceiver);
         } catch (Throwable ignored) {
         }
-        try {
-            unregisterReceiver(shortcutRefresh);
-        } catch (Throwable ignored) {
-        }
         clockHandler.removeCallbacks(clockTick);
         handler.removeCallbacks(statsTick);
         stopBurnInProtection();
@@ -1933,6 +1954,8 @@ public final class MainActivity extends Activity {
     // Layout
     // ------------------------------------------------------------------
 
+    private int lastWallpaperAccent = 0;
+
     private FrameLayout.LayoutParams match() {
         return new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
@@ -1959,15 +1982,20 @@ public final class MainActivity extends Activity {
                 if (dock != null) dock.invalidate();
                 refreshBatteryPillBackdrop();
                 QuickPanelEdgeHandle.refresh();
+                int accent = wallpaper != null ? wallpaper.accent() : ThemeColors.accent();
                 if (search != null) {
-                    search.setCompoundDrawableTintList(ColorStateList.valueOf(
-                            wallpaper != null ? wallpaper.accent() : ThemeColors.accent()));
+                    search.setCompoundDrawableTintList(ColorStateList.valueOf(accent));
                 }
-                if (dots != null && pager != null) {
-                    lastDotsCount = -1;
-                    updateDots(pager.currentPage(), pager.pageCount());
+                // Regenerating all built-in icon bitmaps is only needed when the
+                // derived accent actually changed, not on every resume/reload.
+                if (accent != lastWallpaperAccent) {
+                    lastWallpaperAccent = accent;
+                    if (dots != null && pager != null) {
+                        lastDotsCount = -1;
+                        updateDots(pager.currentPage(), pager.pageCount());
+                    }
+                    refreshBuiltinIcons();
                 }
-                refreshBuiltinIcons();
                 handler.post(dockBackdropUpdate);
             }
         });
@@ -2076,7 +2104,7 @@ public final class MainActivity extends Activity {
         statsText = new LTextView(this);
         statsText.setTextColor(0xB3FFFFFF);
         statsText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        statsText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        statsText.setTypeface(Fonts.uiMedium());
         statsText.setLetterSpacing(0.04f);
         statsText.setPadding(0, 0, Ui.dp(this, 12), 0);
         statsText.setText("--");
@@ -2162,7 +2190,7 @@ public final class MainActivity extends Activity {
         batteryText = new LTextView(this);
         batteryText.setTextColor(0xFF00E6A8);
         batteryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        batteryText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        batteryText.setTypeface(Fonts.uiMedium());
         batteryText.setShadowLayer(Ui.dpf(this, 2.2f), 0f, 0f, 0xA000E6A8);
         batteryText.setText("--%");
         batteryPill.addView(batteryText);
@@ -2252,7 +2280,7 @@ public final class MainActivity extends Activity {
         timeView = new LTextView(this);
         timeView.setTextColor(0xFFF7F9FC);
         timeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 52);
-        timeView.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        timeView.setTypeface(Fonts.display());
         timeView.setIncludeFontPadding(false);
         timeView.setFontFeatureSettings("tnum");
         timeView.setLetterSpacing(-0.02f);
@@ -2261,7 +2289,7 @@ public final class MainActivity extends Activity {
         ampmView.setTextColor(0x99FFFFFF);
         ampmView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         ampmView.setLetterSpacing(0.10f);
-        ampmView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        ampmView.setTypeface(Fonts.displayMedium());
         ampmView.setPadding(Ui.dp(this, 8), 0, 0, Ui.dp(this, 8));
 
         clockRow.addView(timeView);
@@ -2271,14 +2299,14 @@ public final class MainActivity extends Activity {
         dateView.setTextColor(0xB3FFFFFF);
         dateView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         dateView.setLetterSpacing(0.16f);
-        dateView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        dateView.setTypeface(Fonts.displayMedium());
         dateView.setPadding(Ui.dp(this, 1), 0, 0, Ui.dp(this, 2));
 
         weatherView = new LTextView(this);
         weatherView.setTextColor(0xCCFFFFFF);
         weatherView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         weatherView.setLetterSpacing(0.01f);
-        weatherView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        weatherView.setTypeface(Fonts.uiMedium());
         weatherView.setPadding(Ui.dp(this, 4), 0, 0, 0);
         weatherView.setMaxLines(1);
         weatherView.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -4379,12 +4407,15 @@ public final class MainActivity extends Activity {
         if (overlayWasVisible) {
             PerfOverlayService.setOverlayVisible(false);
         }
+        final Runnable afterDismiss = pendingGlassDialogDismiss;
+        pendingGlassDialogDismiss = null;
         dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
             @Override
             public void onDismiss(android.content.DialogInterface d) {
                 if (overlayWasVisible) {
                     PerfOverlayService.setOverlayVisible(true);
                 }
+                if (afterDismiss != null) afterDismiss.run();
             }
         });
 
@@ -4742,6 +4773,154 @@ public final class MainActivity extends Activity {
         }, 120L);
     }
 
+    private void showFontsDialog() {
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+        Backdrop backdrop = captureBackdrop(false, 0);
+
+        GlassPanel glass = new GlassPanel(this, backdrop,
+                wallpaper.accent(), 0x330B0E14, 26, true);
+        liquidCard(glass);
+        glass.setPadding(Ui.dp(this, 22), Ui.dp(this, 18), Ui.dp(this, 22), Ui.dp(this, 12));
+
+        final List<Runnable> restylers = new ArrayList<>();
+        final boolean[] changed = {false};
+
+        final TextView title = new LTextView(this);
+        title.setText("Fonts");
+        title.setTextColor(0xFFF2F4F8);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        title.setTypeface(Fonts.display());
+        glass.addView(title);
+        restylers.add(new Runnable() {
+            @Override public void run() { title.setTypeface(Fonts.display()); }
+        });
+
+        final TextView hint = new LTextView(this);
+        hint.setText("Display font styles the clock, dates and screen titles. "
+                + "Text font styles app labels, buttons and body text.");
+        hint.setTextColor(0x80FFFFFF);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        hint.setPadding(0, Ui.dp(this, 3), 0, Ui.dp(this, 6));
+        hint.setTypeface(Fonts.ui());
+        glass.addView(hint);
+        restylers.add(new Runnable() {
+            @Override public void run() { hint.setTypeface(Fonts.ui()); }
+        });
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 8));
+        scroll.addView(list);
+
+        addFontSection(list, true, restylers, changed);
+        addFontSection(list, false, restylers, changed);
+
+        glass.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        int screenDp = Math.round(getResources().getDisplayMetrics().heightPixels
+                / getResources().getDisplayMetrics().density);
+        float height = Math.min(0.78f,
+                ((Fonts.DISPLAY_COUNT + Fonts.TEXT_COUNT) * 52f + 250f)
+                        / Math.max(1, screenDp));
+        pendingGlassDialogDismiss = new Runnable() {
+            @Override public void run() {
+                if (changed[0] && !isFinishing() && !isDestroyed()) recreate();
+            }
+        };
+        showGlassDialog(dialog, glass, backdrop, 480, height);
+        dialog.show();
+        attachCardListController(dialog, glass, glass, new RowSource() {
+            @Override public List<View> rows() {
+                List<View> out = new ArrayList<>();
+                collectCardRows(list, out);
+                return out;
+            }
+        }, null, null);
+    }
+
+    private void addFontSection(LinearLayout list, final boolean display,
+                                final List<Runnable> restylers, final boolean[] changed) {
+        final TextView header = new LTextView(this);
+        header.setText(display ? "DISPLAY FONT" : "TEXT FONT");
+        header.setTextColor(0x99FFFFFF);
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        header.setLetterSpacing(0.14f);
+        header.setTypeface(Fonts.uiMedium());
+        header.setPadding(Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 4));
+        list.addView(header);
+        restylers.add(new Runnable() {
+            @Override public void run() { header.setTypeface(Fonts.uiMedium()); }
+        });
+
+        final int count = display ? Fonts.DISPLAY_COUNT : Fonts.TEXT_COUNT;
+        for (int i = 0; i < count; i++) {
+            final int index = i;
+            final boolean isDisplay = display;
+            final LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+            row.setClickable(true);
+            row.setFocusable(true);
+
+            final TextView sample = new TextView(this);
+            sample.setTextSize(TypedValue.COMPLEX_UNIT_SP, isDisplay ? 23 : 16);
+            sample.setTextColor(0xFFF2F4F8);
+            sample.setPadding(0, 0, Ui.dp(this, 12), 0);
+            sample.setMinWidth(Ui.dp(this, isDisplay ? 112 : 78));
+            row.addView(sample);
+
+            final TextView name = new TextView(this);
+            name.setText(isDisplay ? Fonts.DISPLAY_NAMES[index] : Fonts.TEXT_NAMES[index]);
+            name.setTextColor(0xCCFFFFFF);
+            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            row.addView(name, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView check = new TextView(this);
+            check.setTextColor(0xFF7CF7C4);
+            check.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            check.setPadding(Ui.dp(this, 8), 0, 0, 0);
+            row.addView(check);
+
+            final Runnable style = new Runnable() {
+                @Override public void run() {
+                    boolean selected = isDisplay
+                            ? prefs.displayFont() == index : prefs.textFont() == index;
+                    sample.setText(isDisplay ? "12:45" : "Aa 123");
+                    sample.setTypeface(isDisplay ? Fonts.display(index) : Fonts.ui(index));
+                    name.setTypeface(selected ? Fonts.uiMedium() : Fonts.ui());
+                    check.setText(selected ? "\u2713" : "");
+                    row.setBackground(selected
+                            ? Ui.rounded(0x22FFFFFF, Ui.dpf(MainActivity.this, 14),
+                                    ColorTuning.withAlpha(
+                                            ColorTuning.colour(wallpaper.accent()), 0x88),
+                                    Ui.dpf(MainActivity.this, 1))
+                            : Ui.ripple(MainActivity.this, Ui.dpf(MainActivity.this, 14)));
+                }
+            };
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    Haptics.click(v);
+                    if (isDisplay) prefs.setDisplayFont(index);
+                    else prefs.setTextFont(index);
+                    changed[0] = true;
+                    for (Runnable r : restylers) r.run();
+                }
+            });
+            restylers.add(style);
+            style.run();
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = Ui.dp(this, 3);
+            list.addView(row, rlp);
+        }
+    }
+
     private void showIconPackDialog(final List<IconPack.Pack> packs) {
         final Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -4757,7 +4936,7 @@ public final class MainActivity extends Activity {
         title.setText("Icon packs");
         title.setTextColor(0xFFF2F4F8);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         glass.addView(title);
 
         TextView hint = new LTextView(this);
@@ -4904,6 +5083,7 @@ public final class MainActivity extends Activity {
         name.setText(label);
         name.setTextColor(0xFFF2F4F8);
         name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        name.setTypeface(Fonts.ui());
         row.addView(name, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -5027,7 +5207,7 @@ public final class MainActivity extends Activity {
         title.setText(dockButton ? "Drawer icon" : "Change icon");
         title.setTextColor(0xFFF2F4F8);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         glass.addView(title);
 
         TextView hint = new LTextView(this);
@@ -5150,6 +5330,7 @@ public final class MainActivity extends Activity {
             final IconPack.Pack pack = packs.get(i);
             final TextView chip = new TextView(this);
             chip.setText(pack.label);
+            chip.setTypeface(Fonts.uiMedium());
             chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
             chip.setPadding(Ui.dp(this, 13), Ui.dp(this, 7),
                     Ui.dp(this, 13), Ui.dp(this, 7));
@@ -5300,7 +5481,7 @@ public final class MainActivity extends Activity {
         title.setText("Add widget");
         title.setTextColor(0xFFF2F4F8);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setPadding(Ui.dp(this, 9), Ui.dp(this, 3),
                 Ui.dp(this, 9), Ui.dp(this, 3));
         title.setBackground(Ui.rounded(0x0EFFFFFF, Ui.dpf(this, 10),
@@ -5475,7 +5656,7 @@ public final class MainActivity extends Activity {
         tab.setText(text);
         tab.setGravity(Gravity.CENTER);
         tab.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        tab.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tab.setTypeface(Fonts.uiMedium());
         tab.setLetterSpacing(0.08f);
         tab.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
                 Ui.dp(this, 8), Ui.dp(this, 8));
@@ -6016,6 +6197,7 @@ public final class MainActivity extends Activity {
 
         final EditText input = new EditText(this);
         input.setSingleLine(true);
+        input.setTypeface(Fonts.ui());
         input.setText(prefs.dockDrawerName());
         input.setSelectAllOnFocus(true);
         input.setTextColor(0xFFFFFFFF);
@@ -6150,7 +6332,7 @@ public final class MainActivity extends Activity {
                     drawerName.setTextColor(0xFFFFFFFF);
                     drawerName.setTextSize(TypedValue.COMPLEX_UNIT_SP,
                             side ? 9f : Math.max(8f, Math.min(13f, 10f * s)));
-                    drawerName.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+                    drawerName.setTypeface(Fonts.ui());
                     drawerName.setGravity(Gravity.CENTER);
                     drawerName.setSingleLine(true);
                     drawerName.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -6637,14 +6819,31 @@ public final class MainActivity extends Activity {
         return v;
     }
 
-    /** Web links open directly; shortcut intents keep their original action. */
+    /** Web links open directly; shortcut intents are restricted to safe web actions. */
     private static Intent parseWebIntent(String url) {
-        if (url != null && url.startsWith("intent:")) {
+        if (url == null) return new Intent(Intent.ACTION_VIEW, Uri.parse(""));
+        if (url.startsWith("intent:")) {
             try {
                 Intent parsed = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
-                if (parsed != null) return parsed;
+                if (parsed != null
+                        && parsed.getComponent() == null
+                        && parsed.getSelector() == null
+                        && (parsed.getExtras() == null || parsed.getExtras().isEmpty())
+                        && Intent.ACTION_VIEW.equals(parsed.getAction())
+                        && parsed.getData() != null) {
+                    String scheme = parsed.getData().getScheme();
+                    scheme = scheme == null ? "" : scheme.toLowerCase(java.util.Locale.US);
+                    if ("http".equals(scheme) || "https".equals(scheme)) {
+                        parsed.setFlags(parsed.getFlags() & ~Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                & ~Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                        return parsed;
+                    }
+                }
             } catch (Throwable ignored) {
             }
+            // Unsupported shortcut intent: fall back to a harmless web search.
+            return new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q="
+                    + Uri.encode(url.length() > 120 ? url.substring(0, 120) : url)));
         }
         return new Intent(Intent.ACTION_VIEW, Uri.parse(url));
     }
@@ -7154,6 +7353,12 @@ public final class MainActivity extends Activity {
     }
 
     private void performLaunch(Item item, ItemView source, boolean fromLamp) {
+        if (item == null) return;
+        if (item.type == Item.TYPE_APP && (item.pkg == null || item.pkg.isEmpty())) {
+            LToast.makeText(this, "App is not installed", Toast.LENGTH_SHORT).show();
+            restoreLaunchVisuals(source);
+            return;
+        }
         if (item.type == Item.TYPE_WEB && item.url != null
                 && item.url.startsWith("shortcut://")) {
             if (launchPinnedShortcut(item, source)) return;
@@ -7226,6 +7431,11 @@ public final class MainActivity extends Activity {
         if (item.type == Item.TYPE_WEB) {
             intent = parseWebIntent(item.url);
         } else {
+            if (item.cls == null || item.cls.isEmpty()) {
+                LToast.makeText(this, "App is not installed", Toast.LENGTH_SHORT).show();
+                restoreLaunchVisuals(source);
+                return;
+            }
             intent = new Intent(Intent.ACTION_MAIN);
             intent.addCategory(Intent.CATEGORY_LAUNCHER);
             intent.setComponent(new ComponentName(item.pkg, item.cls));
@@ -9452,6 +9662,12 @@ public final class MainActivity extends Activity {
                 showIconPackPicker();
             }
         }));
+        entries.add(new Menu.Entry("Fonts", new Runnable() {
+            @Override
+            public void run() {
+                showFontsDialog();
+            }
+        }));
         showMenuAt(rawX, rawY, entries);
     }
 
@@ -10047,6 +10263,7 @@ public final class MainActivity extends Activity {
         final EditText input = new EditText(this);
         input.setText(current == null ? "" : current);
         input.setSingleLine(true);
+        input.setTypeface(Fonts.ui());
         input.setImeOptions(EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
@@ -10130,6 +10347,7 @@ public final class MainActivity extends Activity {
         final EditText name = new EditText(this);
         name.setHint(Loc.t(this, "Name"));
         name.setSingleLine(true);
+        name.setTypeface(Fonts.ui());
         name.setImeOptions(EditorInfo.IME_ACTION_NEXT
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
@@ -10145,6 +10363,7 @@ public final class MainActivity extends Activity {
         final EditText url = new EditText(this);
         url.setHint(intentShortcut ? Loc.t(this, "Intent URI") : "https://example.com");
         url.setSingleLine(true);
+        url.setTypeface(Fonts.ui());
         url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         url.setImeOptions(EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
@@ -10326,7 +10545,7 @@ public final class MainActivity extends Activity {
         v.setPadding(Ui.dp(this, 18), Ui.dp(this, 10), Ui.dp(this, 18), Ui.dp(this, 10));
         if (primary) {
             v.setTextColor(0xFF0B0D12);
-            v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            v.setTypeface(Fonts.uiMedium());
             v.setBackground(Ui.rounded(0xFFF2F4F8, Ui.dpf(this, 20)));
         } else {
             v.setTextColor(0xE6FFFFFF);
@@ -10428,6 +10647,7 @@ public final class MainActivity extends Activity {
 
         search = new EditText(this);
         search.setSingleLine(true);
+        search.setTypeface(Fonts.ui());
         search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         search.setTextColor(0xFFFFFFFF);
         search.setHintTextColor(0x80FFFFFF);
@@ -11738,7 +11958,7 @@ public final class MainActivity extends Activity {
         folderTitle.setTextColor(0xFFF5F7FA);
         folderTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
         folderTitle.setShadowLayer(Ui.dpf(this, 5), 0, Ui.dpf(this, 1), 0x99000000);
-        folderTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        folderTitle.setTypeface(Fonts.uiMedium());
         folderTitle.setLetterSpacing(0.04f);
         panel.addView(folderTitle, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -12244,7 +12464,12 @@ public final class MainActivity extends Activity {
                                 SCREEN_RECORDER_PKG, "");
                         screenRecorderEntry.icon = Apps.screenRecorderIcon(
                                 Ui.dp(MainActivity.this, 72), wallpaper.accent());
-                        if (store.isEmpty()) seedLayout();
+                        // Seed the default home only once per install. An
+                        // intentionally emptied layout must stay empty.
+                        if (store.isEmpty() && !prefs.layoutSeeded()) {
+                            seedLayout();
+                            prefs.setLayoutSeeded(true);
+                        }
                         renderHome();
                         populateDock();
                         filter(search == null ? "" : search.getText().toString());
@@ -13135,6 +13360,8 @@ public final class MainActivity extends Activity {
                 }
                 try {
                     SetupBackup.apply(app, snapshot);
+                    Fonts.invalidate();
+                    prefs.iconShape();
                     final String saved = safetyName;
                     runOnUiThread(new Runnable() {
                         @Override
@@ -13159,7 +13386,58 @@ public final class MainActivity extends Activity {
         }, "aurora-setup-restore").start();
     }
 
+    /**
+     * The picker runs in another app and the launcher may be recreated while it
+     * is open, so remember what the chosen image is for across process death.
+     */
+    private void persistPickState() {
+        getSharedPreferences("pavo_pick", MODE_PRIVATE).edit()
+                .putInt("mode", pickMode)
+                .putString("target", pickMode == PICK_ICON && pickTarget != null
+                        ? pickTarget.key() : "")
+                .apply();
+    }
+
+    private void restorePickState() {
+        android.content.SharedPreferences sp =
+                getSharedPreferences("pavo_pick", MODE_PRIVATE);
+        int mode = sp.getInt("mode", PICK_WALLPAPER);
+        if (mode != PICK_ICON && mode != PICK_DOCK_ICON) {
+            pickMode = PICK_WALLPAPER;
+            pickTarget = null;
+            return;
+        }
+        pickMode = mode;
+        pickTarget = mode == PICK_ICON ? findItemByKey(sp.getString("target", "")) : null;
+    }
+
+    private Item findItemByKey(String key) {
+        if (key == null || key.isEmpty()) return null;
+        for (List<Item> page : store.pages) {
+            for (Item it : page) {
+                Item found = itemByKey(it, key);
+                if (found != null) return found;
+            }
+        }
+        for (Item it : store.dock) {
+            Item found = itemByKey(it, key);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static Item itemByKey(Item it, String key) {
+        if (it == null) return null;
+        if (key.equals(it.key())) return it;
+        for (Item child : it.children) {
+            Item found = itemByKey(child, key);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
     private void launchImagePicker() {
+        persistPickState();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("image/*");
@@ -13172,6 +13450,9 @@ public final class MainActivity extends Activity {
 
     /** Wallpaper picker that accepts stills and video files. */
     private void launchWallpaperPicker() {
+        pickMode = PICK_WALLPAPER;
+        pickTarget = null;
+        persistPickState();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -13260,55 +13541,157 @@ public final class MainActivity extends Activity {
                 || data == null || data.getData() == null) {
             return;
         }
-        if (pickMode == PICK_DOCK_ICON) {
-            try {
-                Bitmap bmp = decodeScaled(data.getData(), 320);
-                if (bmp == null) throw new IllegalStateException();
-                saveDockIcon(bmp);
-                populateDock();
-                LToast.makeText(this, "Drawer icon updated", Toast.LENGTH_SHORT).show();
-            } catch (Throwable t) {
-                LToast.makeText(this, "Could not load that image", Toast.LENGTH_SHORT).show();
-            }
-            pickMode = PICK_WALLPAPER;
+        getSharedPreferences("pavo_pick", MODE_PRIVATE).edit().clear().apply();
+        final int chosenMode = pickMode;
+        final Item chosenTarget = pickTarget;
+        final Uri pickedUri = data.getData();
+        pickMode = PICK_WALLPAPER;
+        pickTarget = null;
+        if (chosenMode == PICK_DOCK_ICON) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    final boolean ok = saveDockIconFile(MainActivity.this, pickedUri, 320);
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (ok) {
+                                populateDock();
+                                LToast.makeText(MainActivity.this, "Drawer icon updated",
+                                        Toast.LENGTH_SHORT).show();
+                            } else {
+                                LToast.makeText(MainActivity.this, "Could not load that image",
+                                        Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                }
+            }, "pick-dock-icon").start();
             return;
         }
-        if (pickMode == PICK_ICON && pickTarget != null) {
-            try {
-                Bitmap bmp = decodeScaled(data.getData(), 320);
-                if (bmp == null) throw new IllegalStateException();
-                store.setIcon(pickTarget, bmp);
-                refreshVisible();
-                LToast.makeText(this, "Icon updated", Toast.LENGTH_SHORT).show();
-            } catch (Throwable t) {
-                LToast.makeText(this, "Could not load that image", Toast.LENGTH_SHORT).show();
-            }
-            pickTarget = null;
-            pickMode = PICK_WALLPAPER;
-        } else if (isVideoUri(data.getData())) {
-            applyPickedVideo(data.getData());
-        } else {
-            try {
-                Bitmap bmp = decodeScaled(data.getData(), 2560);
-                if (bmp == null) throw new IllegalStateException();
-                FileOutputStream fos = new FileOutputStream(new File(getFilesDir(), "wallpaper.png"));
-                bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
-                fos.flush();
-                fos.close();
-                File archived = archiveWallpaper(bmp);
-                if (archived != null) {
-                    prefs.setWallpaperHistoryPath(archived.getAbsolutePath());
+        if (chosenMode == PICK_ICON && chosenTarget != null) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    final Bitmap bmp;
+                    try {
+                        bmp = decodeScaled(pickedUri, 320);
+                    } catch (Throwable t) {
+                        showPickImageFailed();
+                        return;
+                    }
+                    if (bmp == null) {
+                        showPickImageFailed();
+                        return;
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                bmp.recycle();
+                                return;
+                            }
+                            store.setIcon(chosenTarget, bmp);
+                            bmp.recycle();
+                            refreshVisible();
+                            LToast.makeText(MainActivity.this, "Icon updated",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    });
                 }
-                bmp.recycle();
-                prefs.setWallpaperMode(Prefs.MODE_CUSTOM);
-                wallpaper.setMode(Prefs.MODE_CUSTOM);
-                applyWallpaperPresentation();
-                LToast.makeText(this, "Wallpaper updated", Toast.LENGTH_SHORT).show();
-            } catch (Throwable t) {
-                LToast.makeText(this, "Could not load that image", Toast.LENGTH_SHORT).show();
-            }
-            pickMode = PICK_WALLPAPER;
+            }, "pick-icon").start();
+        } else if (isVideoUri(pickedUri)) {
+            applyPickedVideo(pickedUri);
+        } else {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    boolean success = false;
+                    try {
+                        Bitmap bmp = decodeScaled(pickedUri, 2560);
+                        if (bmp == null) throw new IllegalStateException();
+                        FileOutputStream fos = new FileOutputStream(
+                                new File(getFilesDir(), "wallpaper.png"));
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 92, fos);
+                        fos.flush();
+                        fos.getFD().sync();
+                        fos.close();
+                        File archived = archiveWallpaper(bmp);
+                        if (archived != null) {
+                            prefs.setWallpaperHistoryPath(archived.getAbsolutePath());
+                        }
+                        bmp.recycle();
+                        success = true;
+                    } catch (Throwable t) {
+                        success = false;
+                    }
+                    final boolean ok = success;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (!ok) {
+                                LToast.makeText(MainActivity.this, "Could not load that image",
+                                        Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            prefs.setWallpaperMode(Prefs.MODE_CUSTOM);
+                            wallpaper.setMode(Prefs.MODE_CUSTOM);
+                            applyWallpaperPresentation();
+                            LToast.makeText(MainActivity.this, "Wallpaper updated",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+            }, "pick-wallpaper").start();
         }
+    }
+
+    private void showPickImageFailed() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                LToast.makeText(MainActivity.this, "Could not load that image",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private static boolean saveDockIconFile(Context context, Uri uri, int max) {
+        Bitmap bmp = null;
+        try {
+            bmp = decodeScaledStatic(context, uri, max);
+            if (bmp == null) return false;
+            FileOutputStream fos = new FileOutputStream(
+                    new File(context.getFilesDir(), "dock_icon.png"));
+            try {
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                fos.flush();
+                fos.getFD().sync();
+            } finally {
+                fos.close();
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (bmp != null) bmp.recycle();
+        }
+    }
+
+    private static Bitmap decodeScaledStatic(Context context, Uri uri, int max) throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        InputStream s = context.getContentResolver().openInputStream(uri);
+        BitmapFactory.decodeStream(s, null, bounds);
+        if (s != null) s.close();
+        int sample = 1;
+        while (bounds.outWidth > 0 && bounds.outHeight > 0
+                && (bounds.outWidth / (sample * 2) >= max
+                || bounds.outHeight / (sample * 2) >= max)) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        InputStream s2 = context.getContentResolver().openInputStream(uri);
+        Bitmap bmp = BitmapFactory.decodeStream(s2, null, opts);
+        if (s2 != null) s2.close();
+        return bmp;
     }
 
     private File wallpaperHistoryDir() {
@@ -13728,7 +14111,14 @@ public final class MainActivity extends Activity {
                 String name = parser.getAttributeValue(null, "name");
                 if (name == null) continue;
                 String tag = parser.getName();
-                String text = parser.nextText();
+                String value = parser.getAttributeValue(null, "value");
+                String text = value != null ? value : parser.nextText();
+                if (value != null && !"string".equals(tag)) {
+                    // self-closing element: leave the tag alone
+                } else if (value != null) {
+                    text = parser.nextText();
+                }
+                if (sp.contains(name)) continue;
                 try {
                     if ("string".equals(tag)) edit.putString(name, text);
                     else if ("int".equals(tag)) edit.putInt(name, Integer.parseInt(text.trim()));
@@ -14025,7 +14415,7 @@ public final class MainActivity extends Activity {
         title.setText("WALLPAPER");
         title.setTextColor(0xFFFFFFFF);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         title.setLetterSpacing(0.10f);
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView close = new LTextView(this);
@@ -14150,7 +14540,7 @@ public final class MainActivity extends Activity {
                     badge.setTextColor(0xFF071015);
                     badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f);
                     badge.setLetterSpacing(0.12f);
-                    badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                    badge.setTypeface(Fonts.uiMedium());
                     badge.setPadding(Ui.dp(MainActivity.this, 6),
                             Ui.dp(MainActivity.this, 2),
                             Ui.dp(MainActivity.this, 6),
@@ -14173,7 +14563,7 @@ public final class MainActivity extends Activity {
                     inUse.setTextColor(0xFF071015);
                     inUse.setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f);
                     inUse.setLetterSpacing(0.12f);
-                    inUse.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                    inUse.setTypeface(Fonts.uiMedium());
                     inUse.setPadding(Ui.dp(MainActivity.this, 6),
                             Ui.dp(MainActivity.this, 2),
                             Ui.dp(MainActivity.this, 6),
@@ -14223,8 +14613,7 @@ public final class MainActivity extends Activity {
                         remove.setTextColor(0xFFFFFFFF);
                         remove.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
                         remove.setGravity(Gravity.CENTER);
-                        remove.setTypeface(Typeface.create("sans-serif-medium",
-                                Typeface.NORMAL));
+                        remove.setTypeface(Fonts.uiMedium());
                         remove.setBackground(Ui.rounded(0xE6101418,
                                 Ui.dpf(MainActivity.this, 11), ThemeColors.accent(),
                                 Ui.dpf(MainActivity.this, 1)));
@@ -14319,7 +14708,7 @@ public final class MainActivity extends Activity {
         choose.setGravity(Gravity.CENTER);
         choose.setTextColor(0xFF071015);
         choose.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        choose.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        choose.setTypeface(Fonts.uiMedium());
         choose.setBackground(Ui.rounded(ThemeColors.accent(), Ui.dpf(this, 10),
                 0x55FFFFFF, Ui.dpf(this, 1)));
         choose.setOnClickListener(new View.OnClickListener() {
@@ -14485,6 +14874,7 @@ public final class MainActivity extends Activity {
             case "Transparency": return 0xFF00E6A8;
             case "Glass": return 0xFF00E6A8;
             case "Home": return 0xFFFF8A00;
+            case "Fonts": return 0xFFB388FF;
             case "Display": return 0xFFFFC857;
             case "Colors": return 0xFFFF6FD8;
             case "Gestures": return 0xFF8B5CF6;
@@ -14640,7 +15030,7 @@ public final class MainActivity extends Activity {
         subTitle.setTextColor(wallpaper.accent());
         subTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         subTitle.setLetterSpacing(0.10f);
-        subTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        subTitle.setTypeface(Fonts.uiMedium());
         subHeader.addView(subTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         final float[] subDrag = new float[4];
@@ -15308,7 +15698,7 @@ public final class MainActivity extends Activity {
         title.setText("Launcher settings");
         title.setTextColor(0xFFF7F9FC);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setPadding(Ui.dp(this, 9), Ui.dp(this, 2),
                 Ui.dp(this, 9), Ui.dp(this, 2));
         title.setBackground(Ui.rounded(0x0EFFFFFF, Ui.dpf(this, 10),
@@ -15489,6 +15879,30 @@ public final class MainActivity extends Activity {
         panel.addView(dotsHint);
         addPageAnimationChooser(panel);
 
+
+        panel.use("Fonts");
+        addSection(panel, "Fonts");
+        TextView fontsHint = new LTextView(this);
+        fontsHint.setText("Display font styles the clock, dates and screen titles. "
+                + "Text font styles app labels, buttons and body text.");
+        fontsHint.setTextColor(0x80FFFFFF);
+        fontsHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        fontsHint.setPadding(0, 0, 0, Ui.dp(this, 8));
+        panel.addView(fontsHint);
+        TextView fontsButton = new LTextView(this);
+        fontsButton.setText(Loc.s(this, "Fonts") + ": "
+                + Fonts.displayName(prefs.displayFont()) + " · "
+                + Fonts.textName(prefs.textFont()));
+        styleTextButton(fontsButton, false);
+        fontsButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                dialog.dismiss();
+                showFontsDialog();
+            }
+        });
+        panel.addView(fontsButton);
 
         panel.use("Gestures");
         addSection(panel, "Gestures");
@@ -15900,7 +16314,7 @@ public final class MainActivity extends Activity {
         metricsTitle.setTextColor(0x66FFFFFF);
         metricsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         metricsTitle.setLetterSpacing(0.14f);
-        metricsTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        metricsTitle.setTypeface(Fonts.uiMedium());
         metricsTitle.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 2));
         panel.addView(metricsTitle);
 
@@ -16135,6 +16549,7 @@ public final class MainActivity extends Activity {
                 {"Drawer", "App drawer"},
                 {"Dock", "Dock"},
                 {"Glass", "Glass"},
+                {"Fonts", "Fonts"},
                 {"Gestures", "Gestures"},
                 {"Feedback", "Feedback & haptics"},
                 {"Widgets", "Clock, weather & status"},
@@ -16176,6 +16591,9 @@ public final class MainActivity extends Activity {
                 applyColorTuning();
                 dialog.dismiss();
                 LToast.makeText(MainActivity.this, "Style reset", Toast.LENGTH_SHORT).show();
+                // Fonts, shape caches and live LTextViews all need a fresh
+                // inflation to reflect the reset style.
+                recreate();
             }
         });
         buttons.addView(reset);
@@ -16437,7 +16855,7 @@ public final class MainActivity extends Activity {
         title.setText("Language");
         title.setTextColor(0xFFF2F4F8);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setPadding(Ui.dp(this, 9), Ui.dp(this, 3),
                 Ui.dp(this, 9), Ui.dp(this, 3));
         title.setBackground(Ui.rounded(0x0EFFFFFF, Ui.dpf(this, 10),
@@ -16496,7 +16914,7 @@ public final class MainActivity extends Activity {
             check.setTextColor(selected ? accent : 0x55FFFFFF);
             check.setTextSize(TypedValue.COMPLEX_UNIT_SP, selected ? 17 : 14);
             check.setGravity(Gravity.CENTER);
-            check.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            check.setTypeface(Fonts.ui());
             row.addView(check, new LinearLayout.LayoutParams(Ui.dp(this, 28),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -16504,8 +16922,7 @@ public final class MainActivity extends Activity {
             name.setText(label);
             name.setTextColor(selected ? 0xFFFFFFFF : 0xE6FFFFFF);
             name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-            name.setTypeface(Typeface.create(selected ? "sans-serif-medium" : "sans-serif",
-                    Typeface.NORMAL));
+            name.setTypeface(Fonts.ui(selected));
             name.setPadding(Ui.dp(this, 4), 0, 0, 0);
             row.addView(name, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -16581,7 +16998,7 @@ public final class MainActivity extends Activity {
         t.setTextColor(0x66FFFFFF);
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         t.setLetterSpacing(0.14f);
-        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTypeface(Fonts.uiMedium());
         t.setPadding(0, Ui.dp(this, 16), 0, Ui.dp(this, 2));
         parent.addView(t);
     }

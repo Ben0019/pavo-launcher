@@ -652,7 +652,7 @@ public final class GalleryActivity extends PavoGlassActivity {
         titles.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView title = text(("Pavo " + Loc.s(this, "Gallery"))
                 .toUpperCase(Locale.getDefault()), 20f, TEXT, true);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.05f);
         title.setGravity(Gravity.CENTER);
         titles.addView(title, new LinearLayout.LayoutParams(
@@ -748,7 +748,7 @@ public final class GalleryActivity extends PavoGlassActivity {
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTextColor(color);
         v.setIncludeFontPadding(false);
-        v.setTypeface(mono ? Typeface.MONOSPACE : Typeface.create("sans-serif", Typeface.NORMAL));
+        v.setTypeface(mono ? Typeface.MONOSPACE : Fonts.ui());
         return v;
     }
 
@@ -761,13 +761,25 @@ public final class GalleryActivity extends PavoGlassActivity {
     // ------------------------------------------------------------------
 
     private void requestMediaAccess() {
-        if (Build.VERSION.SDK_INT < 33) return;
         if (Environment.isExternalStorageManager()) return;
+        if (Build.VERSION.SDK_INT < 33) {
+            if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.READ_EXTERNAL_STORAGE}, 1);
+            }
+            return;
+        }
         boolean images = checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES)
                 == PackageManager.PERMISSION_GRANTED;
         boolean videos = checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO)
                 == PackageManager.PERMISSION_GRANTED;
-        if (images && videos) return;
+        boolean selected = Build.VERSION.SDK_INT >= 34
+                && checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                == PackageManager.PERMISSION_GRANTED;
+        // Partial ("selected photos") access is a valid user choice on 14+;
+        // don't re-prompt on every open once it has been granted.
+        if ((images && videos) || selected) return;
         List<String> request = new ArrayList<>();
         request.add(Manifest.permission.READ_MEDIA_IMAGES);
         request.add(Manifest.permission.READ_MEDIA_VIDEO);
@@ -1274,7 +1286,7 @@ public final class GalleryActivity extends PavoGlassActivity {
         eyebrow.setLetterSpacing(0.12f);
         col.addView(eyebrow);
         TextView heading = text(headingText, 17f, TEXT, false);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setTypeface(Fonts.uiMedium());
         heading.setSingleLine(true);
         heading.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         heading.setPadding(0, dp(3), 0, dp(4));
@@ -1341,14 +1353,18 @@ public final class GalleryActivity extends PavoGlassActivity {
     }
 
     private void deleteItems(List<MediaItem> targets) {
-        boolean any = false;
-        for (MediaItem item : targets) any |= deleteFile(item);
-        if (!any) {
+        List<MediaItem> removed = new ArrayList<>();
+        int failed = 0;
+        for (MediaItem item : targets) {
+            if (deleteFile(item)) removed.add(item);
+            else failed++;
+        }
+        if (removed.isEmpty()) {
             LToast.makeText(this, Loc.s(this, "Could not delete"),
                     Toast.LENGTH_SHORT).show();
             return;
         }
-        for (MediaItem item : targets) {
+        for (MediaItem item : removed) {
             cache.remove(item.path + "|" + (item.video ? 1 : 0));
             allPhotos.remove(item);
             allVideos.remove(item);
@@ -1356,7 +1372,12 @@ public final class GalleryActivity extends PavoGlassActivity {
         allFolders.clear();
         allFolders.addAll(buildFolders(allPhotos, allVideos));
         populate();
-        LToast.makeText(this, Loc.s(this, "Deleted"), Toast.LENGTH_SHORT).show();
+        if (failed > 0) {
+            LToast.makeText(this, Loc.s(this, "Could not delete")
+                    + " (" + failed + ")", Toast.LENGTH_SHORT).show();
+        } else {
+            LToast.makeText(this, Loc.s(this, "Deleted"), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private boolean deleteFile(MediaItem item) {
@@ -1428,6 +1449,7 @@ public final class GalleryActivity extends PavoGlassActivity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
             label = new TextView(GalleryActivity.this);
+            label.setTypeface(Fonts.ui());
             label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f);
             label.setTextColor(0xF2FFFFFF);
             label.setSingleLine(true);
@@ -1441,6 +1463,7 @@ public final class GalleryActivity extends PavoGlassActivity {
             addView(label, llp);
 
             badge = new TextView(GalleryActivity.this);
+            badge.setTypeface(Fonts.uiMedium());
             badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f);
             badge.setTextColor(0xFFFFFFFF);
             badge.setPadding(dp(5), dp(2), dp(5), dp(2));

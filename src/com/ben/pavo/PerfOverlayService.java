@@ -223,6 +223,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                             @Override
                             public void run() {
                                 sampling = false;
+                                if (!running) return;
                                 lastSample = stats;
                                 updateSession(stats);
                                 // Never re-lay-out the strip while a finger is
@@ -1026,7 +1027,6 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             stopSelf();
             return;
         }
-        ensureScreenshotAccessibility();
         addOverlay();
         running = true;
         main.removeCallbacks(mapperTick);
@@ -1168,36 +1168,6 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent);
         return b.build();
-    }
-
-    /**
-     * The zero-blink window capture needs Pavo's own accessibility service.
-     * Android removes accessibility services when the package is force-stopped
-     * or updated, so restore the previously available screenshot capability via
-     * the privileged launcher path when needed.
-     */
-    private void ensureScreenshotAccessibility() {
-        if (Build.VERSION.SDK_INT < 30) return;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String component = getPackageName() + "/"
-                            + PavoA11yService.class.getName();
-                    String current = PerfTuner.Root.run(
-                            "settings get secure enabled_accessibility_services").trim();
-                    if ("null".equals(current)) current = "";
-                    if (!current.contains(component)) {
-                        String value = current.isEmpty() ? component
-                                : current + ":" + component;
-                        PerfTuner.Root.write("settings put secure "
-                                + "enabled_accessibility_services '" + value + "'");
-                    }
-                    PerfTuner.Root.write("settings put secure accessibility_enabled 1");
-                } catch (Throwable ignored) {
-                }
-            }
-        }, "overlay-screenshot-accessibility").start();
     }
 
     private void addOverlay() {
@@ -2111,14 +2081,11 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         currentLog.appRamKb = Math.max(currentLog.appRamKb, s.appRamKb);
         currentLog.memPercent = Math.max(currentLog.memPercent, s.memPercent);
 
-        if (now - lastLogSaveMs >= 5000L) {
+        if (now - lastLogSaveMs >= 15_000L) {
             lastLogSaveMs = now;
             if (logStore != null) {
                 logStore.addOrUpdate(currentLog);
                 logStore.save();
-                if (prefs != null) {
-                    logStore.cleanupAll(prefs.perfCleanupHours());
-                }
             }
         }
     }

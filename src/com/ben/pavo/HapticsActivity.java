@@ -184,7 +184,7 @@ public final class HapticsActivity extends PavoGlassActivity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("HAPTICS", tight ? 18f : 22f, TEXT, true);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.06f);
         title.setGravity(Gravity.CENTER);
         top.addView(title, new LinearLayout.LayoutParams(
@@ -677,7 +677,7 @@ public final class HapticsActivity extends PavoGlassActivity {
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
         t.setTextColor(color);
         if (medium) {
-            t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            t.setTypeface(Fonts.uiMedium());
         }
         return t;
     }

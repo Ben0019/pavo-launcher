@@ -101,7 +101,7 @@ final class PerfDetailView extends FrameLayout {
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("PERFORMANCE DETAILS", 10f, accent, false);
         title.setLetterSpacing(0.14f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView close = text("\u00d7", 22f, 0xCCFFFFFF, false);
@@ -119,7 +119,7 @@ final class PerfDetailView extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         appName = text("Waiting for an app", 24f, TEXT, false);
-        appName.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        appName.setTypeface(Fonts.display());
         appName.setPadding(0, dp(4), 0, 0);
         content.addView(appName);
         packageName = text("", 10f, MUTED, true);
@@ -131,7 +131,7 @@ final class PerfDetailView extends FrameLayout {
         fpsRow.setGravity(Gravity.BOTTOM);
         TextView fpsLabel = text("FPS", 9f, MUTED, false);
         fpsLabel.setLetterSpacing(0.12f);
-        fpsLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        fpsLabel.setTypeface(Fonts.uiMedium());
         fpsLabel.setPadding(0, 0, 0, dp(5));
         fpsRow.addView(fpsLabel);
         fpsBig = text("\u2014", 46f, TEXT, true);
@@ -284,7 +284,7 @@ final class PerfDetailView extends FrameLayout {
         card.setBackground(Ui.rounded(0x14FFFFFF, dp(12), 0x1FFFFFFF, dp(1)));
         TextView title = text(name, 9f, accent, false);
         title.setLetterSpacing(0.12f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         card.addView(title);
         parent.addView(card, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -323,7 +323,7 @@ final class PerfDetailView extends FrameLayout {
     private void addSection(LinearLayout parent, String title) {
         TextView t = text(title, 9f, 0x66FFFFFF, false);
         t.setLetterSpacing(0.14f);
-        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTypeface(Fonts.uiMedium());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(16);
@@ -360,7 +360,7 @@ final class PerfDetailView extends FrameLayout {
         t.setTextColor(color);
         t.setIncludeFontPadding(false);
         t.setTypeface(mono ? Typeface.MONOSPACE
-                : Typeface.create("sans-serif", Typeface.NORMAL));
+                : Fonts.ui());
         return t;
     }
 

@@ -136,6 +136,7 @@ final class VideoWallpaperView extends ViewGroup {
         path = null;
         prepared = false;
         preparedPath = null;
+        listener = null;
         if (surface != null) {
             surface.release();
             surface = null;
@@ -145,8 +146,8 @@ final class VideoWallpaperView extends ViewGroup {
     private void prepare() {
         if (path == null || path.isEmpty() || surface == null) return;
         final String source = path;
-        final int generation = ++token;
         releasePlayer();
+        final int generation = ++token;
         try {
             MediaPlayer media = new MediaPlayer();
             media.setDataSource(source);
@@ -187,6 +188,9 @@ final class VideoWallpaperView extends ViewGroup {
     }
 
     private void releasePlayer() {
+        // Invalidate any in-flight prepare/accent callbacks from a previous
+        // source or a released player.
+        token++;
         prepared = false;
         if (player != null) {
             try {

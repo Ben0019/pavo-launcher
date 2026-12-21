@@ -71,9 +71,21 @@ final class SettingsOptionIcon extends View {
             case "Wallpaper": drawWallpaper(canvas, s); break;
             case "Backup": drawBackup(canvas, s); break;
             case "Language": drawLanguage(canvas, s); break;
+            case "Fonts": drawFonts(canvas, s); break;
             default: drawDots(canvas, s); break;
         }
         canvas.restore();
+    }
+
+    private void drawFonts(Canvas c, float s) {
+        // A capital A and a lowercase a, drawn with the same stroke as the
+        // other category glyphs.
+        c.drawLine(3.5f * s, 19.5f * s, 8.2f * s, 4.5f * s, stroke);
+        c.drawLine(8.2f * s, 4.5f * s, 12.9f * s, 19.5f * s, stroke);
+        c.drawLine(5.3f * s, 14f * s, 11.1f * s, 14f * s, stroke);
+        rect.set(14f * s, 11f * s, 20.5f * s, 19.5f * s);
+        c.drawOval(rect, stroke);
+        c.drawLine(20.5f * s, 11f * s, 20.5f * s, 19.5f * s, stroke);
     }
 
     private void drawLanguage(Canvas c, float s) {

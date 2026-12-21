@@ -111,7 +111,7 @@ final class PerfOverlayView extends LinearLayout {
         titleView = label(presetName(), 11f, presetColor());
         TextView title = titleView;
         title.setLetterSpacing(0.10f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         title.setPadding(dp(9), dp(3), dp(9), dp(3));
         stylePresetChip();
         header.addView(title, new LinearLayout.LayoutParams(
@@ -214,7 +214,7 @@ final class PerfOverlayView extends LinearLayout {
         coresBox.setOrientation(VERTICAL);
         TextView coresLabel = label("CORES", 9.5f, MUTED);
         coresLabel.setLetterSpacing(0.16f);
-        coresLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        coresLabel.setTypeface(Fonts.uiMedium());
         coresBox.addView(coresLabel, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         for (int r = 0; r < 4; r++) {
@@ -240,7 +240,7 @@ final class PerfOverlayView extends LinearLayout {
         editDoneBar = text("DONE", 11f, 0xFF061015, false);
         editDoneBar.setGravity(Gravity.CENTER);
         editDoneBar.setSingleLine(true);
-        editDoneBar.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        editDoneBar.setTypeface(Fonts.uiMedium());
         editDoneBar.setPadding(dp(8), dp(7), dp(8), dp(7));
         editDoneBar.setBackground(Ui.rounded(accent, dp(9)));
         editDoneBar.setContentDescription("Finish moving and resizing the overlay");
@@ -270,7 +270,7 @@ final class PerfOverlayView extends LinearLayout {
         titleView.setSingleLine(true);
         titleView.setIncludeFontPadding(false);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleView.setTypeface(Fonts.uiMedium());
         titleView.setLetterSpacing(0.08f);
         titleView.setPadding(dp(9), dp(3), dp(9), dp(3));
         titleView.setText(presetName());
@@ -286,7 +286,7 @@ final class PerfOverlayView extends LinearLayout {
         float stripSp = ("ja".equals(lang) || "zh-CN".equals(lang)) ? 8f
                 : ("ko".equals(lang) || "th".equals(lang)) ? 8.8f : 10f;
         stripText.setTextSize(TypedValue.COMPLEX_UNIT_SP, stripSp);
-        stripText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        stripText.setTypeface(Fonts.uiMedium());
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         textLp.leftMargin = dp(8);
@@ -543,7 +543,7 @@ final class PerfOverlayView extends LinearLayout {
         editDoneBar = text("DONE", 11f, 0xFF061015, false);
         editDoneBar.setGravity(Gravity.CENTER);
         editDoneBar.setSingleLine(true);
-        editDoneBar.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        editDoneBar.setTypeface(Fonts.uiMedium());
         editDoneBar.setPadding(dp(8), dp(7), dp(8), dp(7));
         editDoneBar.setBackground(Ui.rounded(accent, dp(9)));
         editDoneBar.setContentDescription("Finish moving and resizing the overlay");
@@ -891,7 +891,7 @@ final class PerfOverlayView extends LinearLayout {
 
     private TextView label(String text, float sp, int color) {
         TextView v = text(text, sp, color, false);
-        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        v.setTypeface(Fonts.uiMedium());
         return v;
     }
 
@@ -902,7 +902,7 @@ final class PerfOverlayView extends LinearLayout {
         v.setTextColor(color);
         v.setIncludeFontPadding(false);
         v.setTypeface(mono ? Typeface.MONOSPACE
-                : Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                : Fonts.uiMedium());
         return v;
     }
 

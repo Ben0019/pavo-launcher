@@ -20,7 +20,7 @@ final class JoystickArt {
         ring.setStrokeWidth(dp1);
         fill.setStyle(Paint.Style.FILL);
         text.setTextAlign(Paint.Align.CENTER);
-        text.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        text.setTypeface(Fonts.uiMedium());
         text.setTextSize(textSize);
     }
 

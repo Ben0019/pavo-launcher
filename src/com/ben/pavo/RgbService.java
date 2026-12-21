@@ -303,15 +303,23 @@ public final class RgbService extends Service {
             return START_NOT_STICKY;
         }
 
-        int nextLM = intent != null ? intent.getIntExtra(EXTRA_LEFT_MODE, leftMode) : leftMode;
-        int nextRM = intent != null ? intent.getIntExtra(EXTRA_RIGHT_MODE, rightMode) : rightMode;
-        int nextLC = intent != null ? intent.getIntExtra(EXTRA_LEFT_COLOR, leftColor) : leftColor;
+        // A null intent is a START_STICKY restart after process reclaim: restore
+        // the saved configuration instead of treating the LEDs as OFF.
+        Prefs saved = intent == null ? new Prefs(this) : null;
+        int nextLM = intent != null ? intent.getIntExtra(EXTRA_LEFT_MODE, leftMode)
+                : saved.rgbLeftMode();
+        int nextRM = intent != null ? intent.getIntExtra(EXTRA_RIGHT_MODE, rightMode)
+                : saved.rgbRightMode();
+        int nextLC = intent != null ? intent.getIntExtra(EXTRA_LEFT_COLOR, leftColor)
+                : saved.rgbLeftColor();
         int nextRC = intent != null
-                ? intent.getIntExtra(EXTRA_RIGHT_COLOR, rightColor) : rightColor;
+                ? intent.getIntExtra(EXTRA_RIGHT_COLOR, rightColor) : saved.rgbRightColor();
         int nextBrightness = intent != null
-                ? intent.getIntExtra(EXTRA_BRIGHTNESS, brightness) : brightness;
-        int nextSpeed = intent != null ? intent.getIntExtra(EXTRA_SPEED, speed) : speed;
-        boolean linked = intent != null && intent.getBooleanExtra(EXTRA_LINKED, false);
+                ? intent.getIntExtra(EXTRA_BRIGHTNESS, brightness) : saved.rgbBrightness();
+        int nextSpeed = intent != null ? intent.getIntExtra(EXTRA_SPEED, speed)
+                : saved.rgbSpeed();
+        boolean linked = intent != null ? intent.getBooleanExtra(EXTRA_LINKED, false)
+                : saved.rgbLinked();
         boolean leftChanged = nextLM != leftMode;
         boolean rightChanged = nextRM != rightMode;
         boolean anyChanged = leftChanged || rightChanged;

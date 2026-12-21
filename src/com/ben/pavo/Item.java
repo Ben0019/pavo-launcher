@@ -96,22 +96,37 @@ final class Item {
         return o;
     }
 
+    private static final int MAX_DEPTH = 4;
+    private static final int MAX_CHILDREN = 64;
+
     static Item fromJson(JSONObject o) {
+        return fromJson(o, 0);
+    }
+
+    private static Item fromJson(JSONObject o, int depth) {
         Item i = new Item();
-        i.type = o.optInt("t", TYPE_APP);
-        i.pkg = o.isNull("p") ? null : o.optString("p", null);
-        i.cls = o.isNull("c") ? null : o.optString("c", null);
-        i.url = o.isNull("u") ? null : o.optString("u", null);
-        i.title = o.isNull("n") ? null : o.optString("n", null);
-        i.id = o.isNull("id") ? null : o.optString("id", null);
+        i.type = Math.max(TYPE_APP, Math.min(TYPE_FOLDER, o.optInt("t", TYPE_APP)));
+        i.pkg = str(o, "p", 512);
+        i.cls = str(o, "c", 512);
+        i.url = str(o, "u", 4096);
+        i.title = str(o, "n", 1024);
+        i.id = str(o, "id", 256);
         i.widgetId = o.optInt("w", -1);
         JSONArray kids = o.optJSONArray("kids");
-        if (kids != null) {
-            for (int k = 0; k < kids.length(); k++) {
+        if (kids != null && depth < MAX_DEPTH) {
+            int count = Math.min(kids.length(), MAX_CHILDREN);
+            for (int k = 0; k < count; k++) {
                 JSONObject ko = kids.optJSONObject(k);
-                if (ko != null) i.children.add(fromJson(ko));
+                if (ko != null) i.children.add(fromJson(ko, depth + 1));
             }
         }
         return i;
+    }
+
+    private static String str(JSONObject o, String key, int maxLength) {
+        if (o.isNull(key)) return null;
+        String value = o.optString(key, null);
+        if (value == null) return null;
+        return value.length() > maxLength ? value.substring(0, maxLength) : value;
     }
 }

@@ -1078,7 +1078,7 @@ public final class FanActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView title = text("FAN CONTROL", 19f, TEXT, false);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.04f);
         title.setGravity(Gravity.CENTER);
         titles.addView(title, new LinearLayout.LayoutParams(
@@ -1996,8 +1996,7 @@ public final class FanActivity extends PavoGlassActivity {
         v.setText(value);
         v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         v.setTextColor(color);
-        v.setTypeface(Typeface.create(medium ? "sans-serif-medium" : "sans-serif",
-                Typeface.NORMAL));
+        v.setTypeface(Fonts.ui(medium));
         return v;
     }
 

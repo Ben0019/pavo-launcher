@@ -503,7 +503,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView title = text("PERFORMANCE TUNER", 19f, TEXT, true);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.05f);
         title.setGravity(Gravity.CENTER);
         title.setSingleLine(true);
@@ -2863,7 +2863,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
         t.setTextColor(color);
         if (medium) {
-            t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            t.setTypeface(Fonts.uiMedium());
         }
         return t;
     }

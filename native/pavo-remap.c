@@ -136,6 +136,7 @@ static void update_scope(void);
 static long long next_scope_check;
 static char capture_path[512];
 static char socket_name[108];
+static uid_t peer_uid = (uid_t)-1;
 static char command_buffer[1024];
 static size_t command_length;
 static char config_path[512];
@@ -242,6 +243,15 @@ static void accept_client(void) {
     if (server_fd < 0 || client_fd >= 0) return;
     int fd = accept4(server_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (fd < 0) return;
+    if (peer_uid != (uid_t)-1) {
+        struct ucred cred;
+        socklen_t len = sizeof(cred);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0
+                || cred.uid != peer_uid) {
+            close(fd);
+            return;
+        }
+    }
     client_fd = fd;
     command_length = 0;
     socket_sendf("HELLO 1\n");
@@ -1218,7 +1228,7 @@ static void update_scope(void) {
 }
 
 static void usage(const char *name) {
-    fprintf(stderr, "usage: %s [--device PATH] --config PATH [--pid PATH] [--socket NAME]\n", name);
+    fprintf(stderr, "usage: %s [--device PATH] --config PATH [--pid PATH] [--socket NAME] [--uid N]\n", name);
 }
 
 int main(int argc, char **argv) {
@@ -1235,6 +1245,9 @@ int main(int argc, char **argv) {
             snprintf(pid_path, sizeof(pid_path), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--socket") && i + 1 < argc) {
             snprintf(socket_name, sizeof(socket_name), "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--uid") && i + 1 < argc) {
+            long value = strtol(argv[++i], NULL, 10);
+            if (value > 0) peer_uid = (uid_t)value;
         } else {
             usage(argv[0]);
             return 2;
@@ -1250,6 +1263,10 @@ int main(int argc, char **argv) {
      * already redirected to the log; drop everything else. */
     for (int fd = 3; fd < 1024; fd++) close(fd);
     derive_park_path();
+    /* A marker left behind by a killed app must not grab or swallow the pad
+     * as soon as a new client connects; the app recreates it when needed. */
+    if (l3r3_path[0]) unlink(l3r3_path);
+    l3r3_marker = 0;
     if (!device[0] && !find_default_device(device, sizeof(device))) {
         fprintf(stderr, "controller not found\n");
         return 1;

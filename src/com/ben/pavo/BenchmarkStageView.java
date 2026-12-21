@@ -71,9 +71,9 @@ final class BenchmarkStageView extends View {
         line.setStrokeJoin(Paint.Join.ROUND);
         line.setStrokeCap(Paint.Cap.ROUND);
         fill.setStyle(Paint.Style.FILL);
-        legend.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        legend.setTypeface(Fonts.uiMedium());
         legend.setTextSize(dp(7.8f));
-        axis.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        axis.setTypeface(Fonts.ui());
         axis.setTextSize(dp(6.4f));
     }
 

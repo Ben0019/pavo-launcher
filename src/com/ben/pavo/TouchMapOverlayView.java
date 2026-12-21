@@ -50,7 +50,7 @@ final class TouchMapOverlayView extends View {
         stroke.setColor(0x99FFFFFF);
         text.setColor(0xE6FFFFFF);
         text.setTextAlign(Paint.Align.CENTER);
-        text.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        text.setTypeface(Fonts.uiMedium());
         text.setTextSize(Ui.dp(context, 15));
         stickPaint.setStyle(Paint.Style.STROKE);
         stickPaint.setStrokeWidth(Ui.dp(context, 1.6f));

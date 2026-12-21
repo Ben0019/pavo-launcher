@@ -110,11 +110,15 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
     private boolean demoActive;
     private long demoStart;
     private float demoLevel = 22f;
+    private boolean pollInFlight;
+    private int pollGeneration;
 
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
-            if (!resumed) return;
+            if (!resumed || pollInFlight) return;
+            pollInFlight = true;
+            final int generation = ++pollGeneration;
             worker.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -122,12 +126,16 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (resumed) update(s);
+                            if (generation != pollGeneration) return;
+                            pollInFlight = false;
+                            if (!resumed) return;
+                            update(s);
+                            main.removeCallbacks(poll);
+                            main.postDelayed(poll, 1000L);
                         }
                     });
                 }
             });
-            main.postDelayed(this, 1000L);
         }
     };
 
@@ -253,6 +261,8 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        pollGeneration++;
+        pollInFlight = false;
         hideBars();
         hidePerformanceOverlay();
         if (batteryView != null) batteryView.setAnimating(true);
@@ -312,6 +322,8 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
     @Override
     protected void onPause() {
         resumed = false;
+        pollGeneration++;
+        pollInFlight = false;
         if (batteryView != null) batteryView.setAnimating(false);
         main.removeCallbacks(poll);
         rightStickValue = 0f;
@@ -454,7 +466,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("DEVICE HEALTH", 12f, accent(), false);
         title.setLetterSpacing(0.15f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         TextView sub = text(DeviceProfile.get(this).name.toUpperCase()
                 + "  ·  " + Loc.s(this, "BATTERY & POWER"), 8.5f, MUTED, false);
         sub.setLetterSpacing(0.12f);
@@ -529,7 +541,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
         levelRow.setOrientation(LinearLayout.HORIZONTAL);
         levelRow.setGravity(Gravity.BOTTOM);
         levelText = text("--%", 38f, TEXT, false);
-        levelText.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        levelText.setTypeface(Fonts.display());
         levelRow.addView(levelText);
         levelSub = text("  -- / -- mAh", 11f, MUTED, false);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -560,7 +572,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
         TextView l = text(label, 7.5f, MUTED, false);
         l.setLetterSpacing(0.12f);
         TextView v = text(value, 13f, TEXT, false);
-        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        v.setTypeface(Fonts.uiMedium());
         tile.addView(l);
         tile.addView(v);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -584,7 +596,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
         TextView heading = text(title, Ui.widthDp(this) < 700 ? 8f : 8.5f,
                 accent(), false);
         heading.setLetterSpacing(0.14f);
-        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setTypeface(Fonts.uiMedium());
         heading.setPadding(0, 0, 0, dp(3));
         card.addView(heading);
         return card;
@@ -1360,7 +1372,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
         v.setTextColor(color);
         v.setIncludeFontPadding(false);
         v.setTypeface(mono ? Typeface.MONOSPACE
-                : Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                : Fonts.uiMedium());
         return v;
     }
 

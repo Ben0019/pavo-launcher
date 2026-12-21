@@ -179,11 +179,11 @@ public final class ImageViewerActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView eyebrow = text("IMAGE", 10f, 0xFFFFFFFF, false);
         eyebrow.setLetterSpacing(0.13f);
-        eyebrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        eyebrow.setTypeface(Fonts.uiMedium());
         title = plainText(file.getName(), 14f, TEXT, false);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         subtitle = plainText(file.getAbsolutePath(), 7.5f, MUTED, true);
         subtitle.setSingleLine(true);
         subtitle.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);

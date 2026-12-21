@@ -22,8 +22,9 @@ final class TouchMapManager {
     private static final String LAUNCHER = "touchmap-launch.sh";
     private static final String LOG = "touchmap.log";
 
-    private static boolean starting;
+    private static volatile boolean starting;
     private static volatile boolean active;
+    private static final Object START_LOCK = new Object();
 
     private TouchMapManager() {
     }
@@ -32,7 +33,7 @@ final class TouchMapManager {
         return new File(c.getFilesDir(), PID);
     }
 
-    static synchronized boolean isRunning(Context c) {
+    static boolean isRunning(Context c) {
         // /proc is hidepid-protected for this app UID, so the pid file is the
         // readiness signal. The helper refreshes it every second, so an old
         // timestamp means the process died without cleaning up.
@@ -42,7 +43,7 @@ final class TouchMapManager {
         return readPid(c) > 0;
     }
 
-    static synchronized boolean isStarting() {
+    static boolean isStarting() {
         return starting;
     }
 
@@ -55,10 +56,10 @@ final class TouchMapManager {
      * Starts (or restarts) the helper. Call only from a worker thread; the
      * controller daemon shutdown and PID handshake take a few hundred ms.
      */
-    static synchronized boolean start(Context context, List<TouchTarget> targets,
-                                      TouchStick stick, boolean useStick, RightStick right,
-                                      List<TouchCombo> combos, boolean rightHold,
-                                      boolean controllerAlreadyStopped) {
+    static boolean start(Context context, List<TouchTarget> targets,
+                         TouchStick stick, boolean useStick, RightStick right,
+                         List<TouchCombo> combos, boolean rightHold,
+                         boolean controllerAlreadyStopped) {
         if (context == null || targets == null || combos == null) return false;
         boolean hasControls = !targets.isEmpty() || useStick || !combos.isEmpty()
                 || (right != null && right.mode != RightStick.OFF);
@@ -67,8 +68,10 @@ final class TouchMapManager {
             Log.w(TAG, "PServerBinder unavailable");
             return false;
         }
-        if (starting) return isRunning(context);
-        starting = true;
+        synchronized (START_LOCK) {
+            if (starting) return isRunning(context);
+            starting = true;
+        }
         boolean success = false;
         Context app = context.getApplicationContext();
         try {
@@ -116,7 +119,7 @@ final class TouchMapManager {
         }
     }
 
-    static synchronized void stop(Context context) {
+    static void stop(Context context) {
         if (context == null) return;
         stopBlocking(context.getApplicationContext());
     }
@@ -125,13 +128,13 @@ final class TouchMapManager {
         active = false;
         int pid = readPid(app);
         if (pid > 0) {
-            if (PServer.available()) PServer.run("kill -TERM " + pid);
+            if (PServer.available()) PServer.killVerified(pid, BINARY, false);
             try {
                 Thread.sleep(60L);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
-            if (PServer.available()) PServer.run("kill -KILL " + pid + " 2>/dev/null");
+            if (PServer.available()) PServer.killVerified(pid, BINARY, true);
         }
         pidFile(app).delete();
     }
@@ -208,6 +211,8 @@ final class TouchMapManager {
         s.append("nohup setsid ./").append(BINARY)
                 .append(" --config ").append(shellQuote("./" + CONFIG))
                 .append(" --pid ").append(shellQuote("./" + PID))
+                .append(" --client ").append(android.os.Process.myPid())
+                .append(" --uid ").append(android.os.Process.myUid())
                 .append(" >").append(shellQuote("./" + LOG))
                 .append(" 2>&1 </dev/null &\n");
         try (FileOutputStream out = new FileOutputStream(launcher)) {

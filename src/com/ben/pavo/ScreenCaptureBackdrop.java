@@ -38,11 +38,16 @@ final class ScreenCaptureBackdrop {
     }
 
     private static Backdrop capture(Context c, boolean blur) {
-        if (c == null) return null;
-        File file = new File(c.getCacheDir(), "aurora_side_backdrop.raw");
-        file.delete();
+        if (c == null || c.getCacheDir() == null) return null;
+        File file;
+        try {
+            file = File.createTempFile("bd-", ".raw", c.getCacheDir());
+        } catch (Throwable t) {
+            return null;
+        }
         String command = "screencap " + file.getAbsolutePath()
-                + "; chmod 666 " + file.getAbsolutePath();
+                + "; chown " + android.os.Process.myUid() + " " + file.getAbsolutePath()
+                + "; chmod 600 " + file.getAbsolutePath();
         PServer.run(command);
 
         long deadline = SystemClock.uptimeMillis() + 1200L;
@@ -113,11 +118,16 @@ final class ScreenCaptureBackdrop {
      * this keeps every pixel, because the user crops an exact rectangle.
      */
     static Bitmap captureFull(Context c) {
-        if (c == null) return null;
-        File file = new File(c.getCacheDir(), "aurora_region_capture.raw");
-        file.delete();
+        if (c == null || c.getCacheDir() == null) return null;
+        File file;
+        try {
+            file = File.createTempFile("cap-", ".raw", c.getCacheDir());
+        } catch (Throwable t) {
+            return null;
+        }
         PServer.run("screencap " + file.getAbsolutePath()
-                + "; chmod 666 " + file.getAbsolutePath());
+                + "; chown " + android.os.Process.myUid() + " " + file.getAbsolutePath()
+                + "; chmod 600 " + file.getAbsolutePath());
 
         long deadline = SystemClock.uptimeMillis() + 1500L;
         long last = -1L;
@@ -137,6 +147,7 @@ final class ScreenCaptureBackdrop {
             return null;
         }
 
+        Bitmap bitmap = null;
         try (FileInputStream in = new FileInputStream(file)) {
             byte[] header = new byte[16];
             if (!readFully(in, header, 16)) return null;
@@ -145,7 +156,7 @@ final class ScreenCaptureBackdrop {
             int format = littleInt(header, 8);
             if (w <= 0 || h <= 0 || format != 1) return null;
 
-            Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             byte[] row = new byte[w * 4];
             int[] pixels = new int[w];
             for (int y = 0; y < h; y++) {
@@ -165,6 +176,9 @@ final class ScreenCaptureBackdrop {
             }
             return bitmap;
         } catch (Throwable ignored) {
+            if (bitmap != null) {
+                try { bitmap.recycle(); } catch (Throwable ignored2) {}
+            }
             return null;
         } finally {
             file.delete();

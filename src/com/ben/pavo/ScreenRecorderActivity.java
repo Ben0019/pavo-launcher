@@ -136,9 +136,6 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             buildUi();
             hideBars();
         }
-        if (!ScreenRecorderService.isRecording() && !ScreenRecorderService.isSaving()) {
-            ScreenRecorderService.forceTouchDotsOff(this);
-        }
         if (quickStart) {
             main.postDelayed(new Runnable() {
                 @Override public void run() {
@@ -509,7 +506,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         titles.setOrientation(LinearLayout.VERTICAL);
         TextView title = text("SCREEN RECORDER", 18f, 0xFFFFFFFF, false);
         title.setLetterSpacing(0.13f);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setTypeface(Fonts.uiMedium());
         TextView sub = text("CAPTURE  \u00b7  ENCODE  \u00b7  SAVE", 9.5f, MUTED, false);
         sub.setLetterSpacing(0.09f);
         titles.addView(title);
@@ -825,7 +822,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         textColumn.setOrientation(LinearLayout.VERTICAL);
         TextView label = text(title, Ui.widthDp(this) < 700 ? 9f : 10f,
                 0xFFFFFFFF, false);
-        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setTypeface(Fonts.uiMedium());
         TextView desc = note(description);
         textColumn.addView(label);
         textColumn.addView(desc);
@@ -866,7 +863,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 dp(tight ? 11 : 14), dp(tight ? 8 : 11));
         section.setBackground(Ui.rounded(0x30000000, dp(12), 0x33FFFFFF, dp(1)));
         TextView label = text(title, tight ? 9f : 10f, 0xFFFFFFFF, false);
-        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setTypeface(Fonts.uiMedium());
         label.setLetterSpacing(0.11f);
         section.addView(label, matchWrap());
         TextView sub = note(subtitle);
@@ -1118,10 +1115,12 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             }
         }
         if (audioDenied) {
-            pendingStart = false;
-            toast("Microphone permission is needed for audio capture.");
+            // The user declined microphone access: continue with video only
+            // instead of cancelling the whole recording request.
+            deviceAudio = false;
+            micAudio = false;
             updateAll();
-            return;
+            toast("Recording without audio.");
         }
         if (pendingStart) {
             pendingStart = false;
@@ -1150,13 +1149,9 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             } else {
                 intent = manager.createScreenCaptureIntent();
             }
-            PavoA11yService.armProjectionAutoAccept(
-                    mode == ScreenRecorderConfig.MODE_FULLSCREEN
-                            || (quickStart && quickSingleApp));
             startActivityForResult(intent, REQ_PROJECTION);
         } catch (Throwable t) {
             projectionRequestActive = false;
-            PavoA11yService.armProjectionAutoAccept(false);
             toast(t.getMessage() == null ? "Could not open screen capture." : t.getMessage());
             if (quickStart) finish();
         }
@@ -1167,7 +1162,6 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQ_PROJECTION) return;
         projectionRequestActive = false;
-        PavoA11yService.armProjectionAutoAccept(false);
         if (resultCode != Activity.RESULT_OK || data == null) {
             if (quickStart) {
                 toast("Screen capture permission was cancelled.");

@@ -2105,7 +2105,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Udržuje uložené předvolby CPU a GPU aktivní na pozadí.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo samo řídí ventilátor, včetně režimu Smart a profilů pro aplikace. Vypnuto vrátí řízení firmwaru Odinu.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Rozsvítí kroužky páček efektem, který zvolíte v aplikaci RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Zobrazuje plovoucí kartu FPS, CPU, GPU, RAM a ventilátoru nad hrami."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Zobrazuje plovoucí kartu FPS, CPU, GPU, RAM a ventilátoru nad hrami.",
+    "Fonts": "Písma",
+    "DISPLAY FONT": "PÍSMO NADPISŮ",
+    "TEXT FONT": "PÍSMO TEXTU",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Písmo nadpisů styluje hodiny, datum a názvy obrazovek. Písmo textu styluje popisky aplikací, tlačítka a text.",
+    "Not a UTF-8 text file": "Soubor není text UTF-8",
+    "FTP sharing stopped": "Sdílení FTP zastaveno",
+    "The sharing time limit was reached": "Byl dosažen časový limit sdílení",
+    "Showing first 2000 entries": "Zobrazeno prvních 2000 položek"
   },
   "da": {
     "Quick Controls": "Hurtigbetjening",
@@ -4213,7 +4221,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Holder de gemte CPU- og GPU-profiler anvendt i baggrunden.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo styrer selv blæseren, også Smart og profiler pr. app. Slået fra overlader den til Odins firmware.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Lyser ringene om styrepindene med den effekt, du vælger i RGB-appen.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Viser det flydende FPS-, CPU-, GPU-, RAM- og blæserkort oven over spil."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Viser det flydende FPS-, CPU-, GPU-, RAM- og blæserkort oven over spil.",
+    "Fonts": "Skrifter",
+    "DISPLAY FONT": "VISNINGSSKRIFT",
+    "TEXT FONT": "TEKSTSKRIFT",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Visningsskriften former uret, datoer og skærmtitler. Tekstskriften former appnavne, knapper og brødtekst.",
+    "Not a UTF-8 text file": "Ikke en UTF-8-tekstfil",
+    "FTP sharing stopped": "FTP-deling stoppet",
+    "The sharing time limit was reached": "Tidsgrænsen for deling blev nået",
+    "Showing first 2000 entries": "Viser de første 2000 elementer"
   },
   "de": {
     "Quick Controls": "Schnellsteuerung",
@@ -6321,7 +6337,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Hält die gespeicherten CPU- und GPU-Profile im Hintergrund aktiv.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo steuert den Lüfter selbst, auch Smart und Profile pro App. Aus gibt ihn an Odins Firmware zurück.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Beleuchtet die Ringe der Sticks mit dem Effekt, den du in der RGB-App wählst.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Zeigt die schwebende Karte mit FPS, CPU, GPU, RAM und Lüfter über Spielen."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Zeigt die schwebende Karte mit FPS, CPU, GPU, RAM und Lüfter über Spielen.",
+    "Fonts": "Schriftarten",
+    "DISPLAY FONT": "ANZEIGESCHRIFT",
+    "TEXT FONT": "TEXTSCHRIFT",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Die Anzeigeschrift gestaltet Uhr, Datum und Bildschirmtitel. Die Textschrift gestaltet App-Beschriftungen, Schaltflächen und Fließtext.",
+    "Not a UTF-8 text file": "Keine UTF-8-Textdatei",
+    "FTP sharing stopped": "FTP-Freigabe beendet",
+    "The sharing time limit was reached": "Das Zeitlimit für die Freigabe wurde erreicht",
+    "Showing first 2000 entries": "Die ersten 2000 Einträge werden angezeigt"
   },
   "el": {
     "Quick Controls": "Γρήγοροι έλεγχοι",
@@ -8429,7 +8453,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Διατηρεί ενεργά στο παρασκήνιο τα αποθηκευμένα προφίλ CPU και GPU.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Το Pavo οδηγεί το ανεμιστηράκι μόνο του, μαζί με Smart και προφίλ ανά εφαρμογή. Ανενεργό το επιστρέφει στο firmware του Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Φωτίζει τους δακτυλίους των μοχλών με το εφέ που επιλέγετε στην εφαρμογή RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Εμφανίζει την αιωρούμενη κάρτα FPS, CPU, GPU, RAM και ανεμιστήρα πάνω από τα παιχνίδια."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Εμφανίζει την αιωρούμενη κάρτα FPS, CPU, GPU, RAM και ανεμιστήρα πάνω από τα παιχνίδια.",
+    "Fonts": "Γραμματοσειρές",
+    "DISPLAY FONT": "ΓΡΑΜΜΑΤΟΣΕΙΡΑ ΤΙΤΛΩΝ",
+    "TEXT FONT": "ΓΡΑΜΜΑΤΟΣΕΙΡΑ ΚΕΙΜΕΝΟΥ",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Η γραμματοσειρά τίτλων διαμορφώνει το ρολόι, τις ημερομηνίες και τους τίτλους οθονών. Η γραμματοσειρά κειμένου διαμορφώνει ετικέτες εφαρμογών, κουμπιά και κείμενο.",
+    "Not a UTF-8 text file": "Δεν είναι αρχείο κειμένου UTF-8",
+    "FTP sharing stopped": "Ο διαμοιρασμός FTP σταμάτησε",
+    "The sharing time limit was reached": "Συμπληρώθηκε το χρονικό όριο διαμοιρασμού",
+    "Showing first 2000 entries": "Εμφανίζονται οι πρώτες 2000 καταχωρήσεις"
   },
   "es": {
     "Quick Controls": "Controles rápidos",
@@ -10537,7 +10569,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Mantiene aplicados en segundo plano los perfiles de CPU y GPU guardados.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo controla el ventilador, incluidos Smart y los perfiles por app. Al desactivarlo vuelve al firmware de Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Ilumina los anillos de los sticks con el efecto que elijas en la app RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Muestra la tarjeta flotante de FPS, CPU, GPU, RAM y ventilador sobre los juegos."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Muestra la tarjeta flotante de FPS, CPU, GPU, RAM y ventilador sobre los juegos.",
+    "Fonts": "Fuentes",
+    "DISPLAY FONT": "FUENTE DE TÍTULOS",
+    "TEXT FONT": "FUENTE DE TEXTO",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "La fuente de títulos da estilo al reloj, las fechas y los títulos de pantalla. La fuente de texto da estilo a las etiquetas de apps, botones y cuerpo de texto.",
+    "Not a UTF-8 text file": "No es un archivo de texto UTF-8",
+    "FTP sharing stopped": "Uso compartido FTP detenido",
+    "The sharing time limit was reached": "Se alcanzó el límite de tiempo para compartir",
+    "Showing first 2000 entries": "Mostrando las primeras 2000 entradas"
   },
   "fi": {
     "Quick Controls": "Pika-asetukset",
@@ -12645,7 +12685,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Pitää tallennetut CPU- ja GPU-profiilit käytössä taustalla.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo ohjaa tuuletinta itse, myös Smart- ja sovelluskohtaiset profiilit. Pois päältä antaa sen Odinin firmwarelle.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Valaisee tikkujen renkaat RGB-sovelluksessa valitsemallasi tehosteella.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Näyttää kelluvan FPS-, CPU-, GPU-, RAM- ja tuuletinkortin pelien päällä."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Näyttää kelluvan FPS-, CPU-, GPU-, RAM- ja tuuletinkortin pelien päällä.",
+    "Fonts": "Fontit",
+    "DISPLAY FONT": "NÄYTÖNFONTTI",
+    "TEXT FONT": "TEKSTIFONTTI",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Näyttöfontti muotoilee kellon, päivämäärät ja näyttöjen otsikot. Tekstifontti muotoilee sovellusnimet, painikkeet ja leipätekstin.",
+    "Not a UTF-8 text file": "Ei UTF-8-tekstitiedosto",
+    "FTP sharing stopped": "FTP-jakaminen pysäytetty",
+    "The sharing time limit was reached": "Jakamisen aikaraja saavutettiin",
+    "Showing first 2000 entries": "Näytetään ensimmäiset 2000 kohdetta"
   },
   "fr": {
     "Quick Controls": "Contrôles rapides",
@@ -14753,7 +14801,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Maintient les profils CPU et GPU enregistrés actifs en arrière-plan.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo pilote lui-même le ventilateur, y compris Smart et les profils par app. Désactivé, il revient au firmware de l'Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Éclaire les anneaux des sticks avec l'effet choisi dans l'app RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Affiche la carte flottante FPS, CPU, GPU, RAM et ventilateur par-dessus les jeux."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Affiche la carte flottante FPS, CPU, GPU, RAM et ventilateur par-dessus les jeux.",
+    "Fonts": "Polices",
+    "DISPLAY FONT": "POLICE D'AFFICHAGE",
+    "TEXT FONT": "POLICE DE TEXTE",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "La police d'affichage stylise l'horloge, les dates et les titres d'écran. La police de texte stylise les noms d'applications, les boutons et le corps du texte.",
+    "Not a UTF-8 text file": "Ce n’est pas un fichier texte UTF-8",
+    "FTP sharing stopped": "Partage FTP arrêté",
+    "The sharing time limit was reached": "La limite de durée de partage est atteinte",
+    "Showing first 2000 entries": "Affichage des 2000 premières entrées"
   },
   "he": {
     "Quick Controls": "בקרות מהירות",
@@ -16861,7 +16917,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "שומר על פרופילי ה-CPU וה-GPU השמורים פעילים ברקע.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo מפעיל את המאוורר בעצמו, כולל Smart ופרופילים לפי אפליקציה. כבוי מחזיר אותו לקושחת Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "מאיר את טבעות הג'ויסטיקים באפקט שתבחרו באפליקציית RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "מציג את כרטיס ה-FPS, CPU, GPU, RAM והמאוורר הצף מעל משחקים."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "מציג את כרטיס ה-FPS, CPU, GPU, RAM והמאוורר הצף מעל משחקים.",
+    "Fonts": "גופנים",
+    "DISPLAY FONT": "גופן כותרות",
+    "TEXT FONT": "גופן טקסט",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "גופן הכותרות מעצב את השעון, התאריכים וכותרות המסכים. גופן הטקסט מעצב את שמות האפליקציות, הכפתורים והטקסט.",
+    "Not a UTF-8 text file": "לא קובץ טקסט UTF-8",
+    "FTP sharing stopped": "שיתוף FTP הופסק",
+    "The sharing time limit was reached": "הגעת למגבלת הזמן לשיתוף",
+    "Showing first 2000 entries": "מציג את 2000 הרשומות הראשונות"
   },
   "hu": {
     "Quick Controls": "Gyorsvezérlők",
@@ -18969,7 +19033,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "A háttérben alkalmazva tartja a mentett CPU- és GPU-profilokat.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "A Pavo maga vezérli a ventilátort, a Smart és az apponkénti profilokkal együtt. Kikapcsolva visszaadja az Odin firmware-ének.",
     "Lights the stick rings with the effect you choose in the RGB app.": "A RGB-appban választott effekttel világítja meg a karok gyűrűit.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "A játékok fölött úszó FPS-, CPU-, GPU-, RAM- és ventilátorkártyát mutat."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "A játékok fölött úszó FPS-, CPU-, GPU-, RAM- és ventilátorkártyát mutat.",
+    "Fonts": "Betűtípusok",
+    "DISPLAY FONT": "CÍMSORBETŰ",
+    "TEXT FONT": "SZÖVEGBETŰ",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "A címsorbetű az órát, a dátumokat és a képernyők címeit formázza. A szövegbetű az alkalmazáscímkéket, a gombokat és a törzsszöveget formázza.",
+    "Not a UTF-8 text file": "Nem UTF-8 szövegfájl",
+    "FTP sharing stopped": "Az FTP-megosztás leállt",
+    "The sharing time limit was reached": "Elérte a megosztás időkorlátját",
+    "Showing first 2000 entries": "Az első 2000 bejegyzés látható"
   },
   "id": {
     "Quick Controls": "Kontrol Cepat",
@@ -21077,7 +21149,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Menjaga profil CPU dan GPU tersimpan tetap diterapkan di latar belakang.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo mengendalikan kipas sendiri, termasuk Smart dan profil per aplikasi. Saat mati, kipas dikembalikan ke firmware Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Menyalakan cincin stik dengan efek yang Anda pilih di aplikasi RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Menampilkan kartu FPS, CPU, GPU, RAM, dan kipas melayang di atas game."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Menampilkan kartu FPS, CPU, GPU, RAM, dan kipas melayang di atas game.",
+    "Fonts": "Font",
+    "DISPLAY FONT": "FONT TAMPILAN",
+    "TEXT FONT": "FONT TEKS",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Font tampilan memberi gaya pada jam, tanggal, dan judul layar. Font teks memberi gaya pada label aplikasi, tombol, dan isi teks.",
+    "Not a UTF-8 text file": "Bukan file teks UTF-8",
+    "FTP sharing stopped": "Berbagi FTP dihentikan",
+    "The sharing time limit was reached": "Batas waktu berbagi tercapai",
+    "Showing first 2000 entries": "Menampilkan 2000 entri pertama"
   },
   "it": {
     "Quick Controls": "Controlli rapidi",
@@ -23185,7 +23265,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Mantiene attivi in background i profili CPU e GPU salvati.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo pilota la ventola da solo, inclusi Smart e i profili per app. Disattivato la restituisce al firmware dell'Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Illumina gli anelli degli stick con l'effetto scelto nell'app RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Mostra la scheda flottante di FPS, CPU, GPU, RAM e ventola sopra i giochi."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Mostra la scheda flottante di FPS, CPU, GPU, RAM e ventola sopra i giochi.",
+    "Fonts": "Caratteri",
+    "DISPLAY FONT": "CARATTERE DISPLAY",
+    "TEXT FONT": "CARATTERE TESTO",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Il carattere display stilizza orologio, date e titoli delle schermate. Il carattere testo stilizza etichette delle app, pulsanti e corpo del testo.",
+    "Not a UTF-8 text file": "Non è un file di testo UTF-8",
+    "FTP sharing stopped": "Condivisione FTP interrotta",
+    "The sharing time limit was reached": "Raggiunto il limite di tempo per la condivisione",
+    "Showing first 2000 entries": "Visualizzazione delle prime 2000 voci"
   },
   "ja": {
     "Quick Controls": "クイックコントロール",
@@ -25293,7 +25381,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "保存した CPU / GPU プリセットをバックグラウンドで適用し続けます。",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo が Smart やアプリ別プロファイルを含めてファンを制御します。オフにすると Odin のファームウェアに戻します。",
     "Lights the stick rings with the effect you choose in the RGB app.": "RGB アプリで選んだエフェクトでスティックのリングを光らせます。",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "ゲームの上に FPS・CPU・GPU・RAM・ファンのフローティングカードを表示します。"
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "ゲームの上に FPS・CPU・GPU・RAM・ファンのフローティングカードを表示します。",
+    "Fonts": "フォント",
+    "DISPLAY FONT": "ディスプレイフォント",
+    "TEXT FONT": "テキストフォント",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "ディスプレイフォントは時計、日付、画面タイトルに使われます。テキストフォントはアプリ名、ボタン、本文に使われます。",
+    "Not a UTF-8 text file": "UTF-8 テキストファイルではありません",
+    "FTP sharing stopped": "FTP共有を停止しました",
+    "The sharing time limit was reached": "共有の時間制限に達しました",
+    "Showing first 2000 entries": "最初の2000項目を表示"
   },
   "ko": {
     "Quick Controls": "빠른 컨트롤",
@@ -27401,7 +27497,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "저장된 CPU 및 GPU 프리셋을 백그라운드에서 계속 적용합니다.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo가 Smart 및 앱별 프로필을 포함해 팬을 직접 제어합니다. 끄면 Odin 펌웨어로 돌려줍니다.",
     "Lights the stick rings with the effect you choose in the RGB app.": "RGB 앱에서 선택한 효과로 스틱 링을 켭니다.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "게임 위에 FPS, CPU, GPU, RAM, 팬 카드를 띄웁니다."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "게임 위에 FPS, CPU, GPU, RAM, 팬 카드를 띄웁니다.",
+    "Fonts": "글꼴",
+    "DISPLAY FONT": "디스플레이 글꼴",
+    "TEXT FONT": "텍스트 글꼴",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "디스플레이 글꼴은 시계, 날짜, 화면 제목에 사용됩니다. 텍스트 글꼴은 앱 이름, 버튼, 본문에 사용됩니다.",
+    "Not a UTF-8 text file": "UTF-8 텍스트 파일이 아닙니다",
+    "FTP sharing stopped": "FTP 공유가 중지되었습니다",
+    "The sharing time limit was reached": "공유 시간 제한에 도달했습니다",
+    "Showing first 2000 entries": "처음 2000개 항목 표시"
   },
   "nb": {
     "Quick Controls": "Hurtigkontroller",
@@ -29509,7 +29613,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Holder de lagrede CPU- og GPU-profilene aktive i bakgrunnen.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo styrer viften selv, også Smart og profiler per app. Av gir den tilbake til Odins fastvare.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Lyser ringene rundt stikkene med effekten du velger i RGB-appen.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Viser det flytende FPS-, CPU-, GPU-, RAM- og viftekortet over spill."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Viser det flytende FPS-, CPU-, GPU-, RAM- og viftekortet over spill.",
+    "Fonts": "Skrifter",
+    "DISPLAY FONT": "VISNINGSSKRIFT",
+    "TEXT FONT": "TEKSTSKRIFT",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Visningsskriften former klokken, datoene og skjermtitlene. Tekstskriften former appetiketter, knapper og brødtekst.",
+    "Not a UTF-8 text file": "Ikke en UTF-8-tekstfil",
+    "FTP sharing stopped": "FTP-deling stoppet",
+    "The sharing time limit was reached": "Tidsgrensen for deling er nådd",
+    "Showing first 2000 entries": "Viser de første 2000 elementene"
   },
   "nl": {
     "Quick Controls": "Snelle bediening",
@@ -31617,7 +31729,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Houdt de opgeslagen CPU- en GPU-profielen actief op de achtergrond.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo bestuurt de ventilator zelf, inclusief Smart en profielen per app. Uit geeft hem terug aan Odins firmware.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Verlicht de ringen van de sticks met het effect dat je in de RGB-app kiest.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Toont de zwevende FPS-, CPU-, GPU-, RAM- en ventilatorkaart over games."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Toont de zwevende FPS-, CPU-, GPU-, RAM- en ventilatorkaart over games.",
+    "Fonts": "Lettertypen",
+    "DISPLAY FONT": "WEERGAVELETTER",
+    "TEXT FONT": "TEKSTLETTER",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "De weergaveletter stijlt de klok, datums en schermtitels. De tekstletter stijlt app-labels, knoppen en lopende tekst.",
+    "Not a UTF-8 text file": "Geen UTF-8-tekstbestand",
+    "FTP sharing stopped": "FTP-delen gestopt",
+    "The sharing time limit was reached": "De tijdslimiet voor delen is bereikt",
+    "Showing first 2000 entries": "Eerste 2000 items worden weergegeven"
   },
   "pl": {
     "Quick Controls": "Szybkie sterowanie",
@@ -33725,7 +33845,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Utrzymuje zapisane profile CPU i GPU aktywne w tle.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo sam steruje wentylatorem, także trybem Smart i profilami dla aplikacji. Wyłączone oddaje go firmware'owi Odina.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Podświetla pierścienie drążków efektem wybranym w aplikacji RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Pokazuje pływającą kartę FPS, CPU, GPU, RAM i wentylatora nad grami."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Pokazuje pływającą kartę FPS, CPU, GPU, RAM i wentylatora nad grami.",
+    "Fonts": "Czcionki",
+    "DISPLAY FONT": "CZCIONKA EKRANU",
+    "TEXT FONT": "CZCIONKA TEKSTU",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Czcionka ekranu nadaje styl zegarowi, datom i tytułom ekranów. Czcionka tekstu nadaje styl etykietom aplikacji, przyciskom i treści.",
+    "Not a UTF-8 text file": "To nie jest plik tekstowy UTF-8",
+    "FTP sharing stopped": "Udostępnianie FTP zatrzymane",
+    "The sharing time limit was reached": "Osiągnięto limit czasu udostępniania",
+    "Showing first 2000 entries": "Wyświetlanie pierwszych 2000 pozycji"
   },
   "pt": {
     "Quick Controls": "Controles rápidos",
@@ -35833,7 +35961,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Mantém os perfis de CPU e GPU guardados aplicados em segundo plano.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "O Pavo controla a ventoinha, incluindo Smart e perfis por app. Desligado devolve-a ao firmware do Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Ilumina os anéis dos sticks com o efeito que escolher na app RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Mostra o cartão flutuante de FPS, CPU, GPU, RAM e ventoinha sobre os jogos."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Mostra o cartão flutuante de FPS, CPU, GPU, RAM e ventoinha sobre os jogos.",
+    "Fonts": "Tipos de letra",
+    "DISPLAY FONT": "TIPO DE LETRA DE ECRÃ",
+    "TEXT FONT": "TIPO DE LETRA DE TEXTO",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "O tipo de letra de ecrã estiliza o relógio, as datas e os títulos dos ecrãs. O tipo de letra de texto estiliza as etiquetas das apps, botões e corpo do texto.",
+    "Not a UTF-8 text file": "Não é um ficheiro de texto UTF-8",
+    "FTP sharing stopped": "Partilha FTP interrompida",
+    "The sharing time limit was reached": "Atingido o limite de tempo de partilha",
+    "Showing first 2000 entries": "A mostrar as primeiras 2000 entradas"
   },
   "ro": {
     "Quick Controls": "Comenzi rapide",
@@ -37941,7 +38077,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Menține profilele CPU și GPU salvate aplicate în fundal.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo controlează singur ventilatorul, inclusiv Smart și profilele pe aplicație. Oprit îl predă firmware-ului Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Aprinde inelele stick-urilor cu efectul ales în aplicația RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Afișează cardul flotant FPS, CPU, GPU, RAM și ventilator peste jocuri."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Afișează cardul flotant FPS, CPU, GPU, RAM și ventilator peste jocuri.",
+    "Fonts": "Fonturi",
+    "DISPLAY FONT": "FONT ECRAN",
+    "TEXT FONT": "FONT TEXT",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Fontul de ecran stilizează ceasul, datele și titlurile ecranelor. Fontul de text stilizează etichetele aplicațiilor, butoanele și corpul textului.",
+    "Not a UTF-8 text file": "Nu este un fișier text UTF-8",
+    "FTP sharing stopped": "Partajarea FTP s-a oprit",
+    "The sharing time limit was reached": "S-a atins limita de timp pentru partajare",
+    "Showing first 2000 entries": "Se afișează primele 2000 de intrări"
   },
   "ru": {
     "Quick Controls": "Быстрое управление",
@@ -40049,7 +40193,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Поддерживает сохранённые профили CPU и GPU активными в фоне.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo сам управляет вентилятором, включая Smart и профили для приложений. Выключено — передаёт его прошивке Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Подсвечивает кольца стиков эффектом, выбранным в приложении RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Показывает плавающую карточку FPS, CPU, GPU, RAM и вентилятора поверх игр."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Показывает плавающую карточку FPS, CPU, GPU, RAM и вентилятора поверх игр.",
+    "Fonts": "Шрифты",
+    "DISPLAY FONT": "ШРИФТ ЗАГОЛОВКОВ",
+    "TEXT FONT": "ШРИФТ ТЕКСТА",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Шрифт заголовков оформляет часы, даты и названия экранов. Шрифт текста оформляет подписи приложений, кнопки и основной текст.",
+    "Not a UTF-8 text file": "Это не текстовый файл UTF-8",
+    "FTP sharing stopped": "Общий доступ по FTP остановлен",
+    "The sharing time limit was reached": "Достигнут лимит времени общего доступа",
+    "Showing first 2000 entries": "Показаны первые 2000 записей"
   },
   "sv": {
     "Quick Controls": "Snabbkontroller",
@@ -42157,7 +42309,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Håller de sparade CPU- och GPU-profilerna aktiva i bakgrunden.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo styr fläkten själv, inklusive Smart och profiler per app. Av lämnar tillbaka den till Odins firmware.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Tänder ringarna runt spakarna med effekten du väljer i RGB-appen.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Visar det flytande FPS-, CPU-, GPU-, RAM- och fläktkortet ovanför spel."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Visar det flytande FPS-, CPU-, GPU-, RAM- och fläktkortet ovanför spel.",
+    "Fonts": "Typsnitt",
+    "DISPLAY FONT": "VISNINGSTYPSNITT",
+    "TEXT FONT": "TEXTSTYPSNITT",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Visningstypsnittet formar klockan, datumen och skärmtitlarna. Texttypsnittet formar appetiketter, knappar och brödtext.",
+    "Not a UTF-8 text file": "Inte en UTF-8-textfil",
+    "FTP sharing stopped": "FTP-delning stoppad",
+    "The sharing time limit was reached": "Tidsgränsen för delning har nåtts",
+    "Showing first 2000 entries": "Visar de första 2000 posterna"
   },
   "th": {
     "Quick Controls": "การควบคุมด่วน",
@@ -44265,7 +44425,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "คงโปรไฟล์ CPU และ GPU ที่บันทึกไว้ให้ทำงานอยู่เบื้องหลัง",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo ควบคุมพัดลมเอง รวมถึง Smart และโปรไฟล์แยกตามแอป เมื่อปิดจะคืนให้เฟิร์มแวร์ของ Odin",
     "Lights the stick rings with the effect you choose in the RGB app.": "ส่องสว่างวงแหวนของสติกด้วยเอฟเฟกต์ที่เลือกในแอป RGB",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "แสดงการ์ดลอย FPS, CPU, GPU, RAM และพัดลมเหนือเกม"
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "แสดงการ์ดลอย FPS, CPU, GPU, RAM และพัดลมเหนือเกม",
+    "Fonts": "แบบอักษร",
+    "DISPLAY FONT": "แบบอักษรแสดงผล",
+    "TEXT FONT": "แบบอักษรข้อความ",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "แบบอักษรแสดงผลใช้กับนาฬิกา วันที่ และชื่อหน้าจอ ส่วนแบบอักษรข้อความใช้กับชื่อแอป ปุ่ม และเนื้อหา",
+    "Not a UTF-8 text file": "ไม่ใช่ไฟล์ข้อความ UTF-8",
+    "FTP sharing stopped": "หยุดแชร์ FTP แล้ว",
+    "The sharing time limit was reached": "ถึงขีดจำกัดเวลาในการแชร์",
+    "Showing first 2000 entries": "กำลังแสดง 2000 รายการแรก"
   },
   "tr": {
     "Quick Controls": "Hızlı Kontroller",
@@ -46373,7 +46541,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Kaydedilmiş CPU ve GPU profillerini arka planda uygulanmış tutar.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo fanı Smart ve uygulama başına profiller dahil kendisi sürer. Kapalıyken Odin'in yazılımına bırakır.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Çubukların halkalarını RGB uygulamasında seçtiğiniz efektle aydınlatır.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Oyunların üzerinde yüzen FPS, CPU, GPU, RAM ve fan kartını gösterir."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Oyunların üzerinde yüzen FPS, CPU, GPU, RAM ve fan kartını gösterir.",
+    "Fonts": "Yazı tipleri",
+    "DISPLAY FONT": "GÖRÜNÜM YAZI TİPİ",
+    "TEXT FONT": "METİN YAZI TİPİ",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Görünüm yazı tipi saati, tarihleri ve ekran başlıklarını biçimlendirir. Metin yazı tipi uygulama adlarını, düğmeleri ve gövde metnini biçimlendirir.",
+    "Not a UTF-8 text file": "UTF-8 metin dosyası değil",
+    "FTP sharing stopped": "FTP paylaşımı durduruldu",
+    "The sharing time limit was reached": "Paylaşım süre sınırına ulaşıldı",
+    "Showing first 2000 entries": "İlk 2000 girdi gösteriliyor"
   },
   "uk": {
     "Quick Controls": "Швидке керування",
@@ -48481,7 +48657,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Тримає збережені профілі CPU і GPU застосованими у фоні.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo сам керує вентилятором, включно з Smart і профілями для застосунків. Вимкнено — повертає його прошивці Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Підсвічує кільця стіків ефектом, вибраним у застосунку RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Показує плаваючу картку FPS, CPU, GPU, RAM і вентилятора над іграми."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Показує плаваючу картку FPS, CPU, GPU, RAM і вентилятора над іграми.",
+    "Fonts": "Шрифти",
+    "DISPLAY FONT": "ШРИФТ ЗАГОЛОВКІВ",
+    "TEXT FONT": "ШРИФТ ТЕКСТУ",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Шрифт заголовків оформлює годинник, дати та назви екранів. Шрифт тексту оформлює підписи застосунків, кнопки та основний текст.",
+    "Not a UTF-8 text file": "Це не текстовий файл UTF-8",
+    "FTP sharing stopped": "Спільний доступ FTP зупинено",
+    "The sharing time limit was reached": "Досягнуто ліміту часу спільного доступу",
+    "Showing first 2000 entries": "Показано перші 2000 записів"
   },
   "vi": {
     "Quick Controls": "Điều khiển nhanh",
@@ -50589,7 +50773,15 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "Giữ các cấu hình CPU và GPU đã lưu được áp dụng trong nền.",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "Pavo tự điều khiển quạt, gồm cả Smart và cấu hình theo ứng dụng. Khi tắt sẽ trả lại cho firmware của Odin.",
     "Lights the stick rings with the effect you choose in the RGB app.": "Thắp sáng vòng quanh cần điều khiển bằng hiệu ứng bạn chọn trong ứng dụng RGB.",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Hiển thị thẻ nổi FPS, CPU, GPU, RAM và quạt trên game."
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "Hiển thị thẻ nổi FPS, CPU, GPU, RAM và quạt trên game.",
+    "Fonts": "Phông chữ",
+    "DISPLAY FONT": "PHÔNG HIỂN THỊ",
+    "TEXT FONT": "PHÔNG VĂN BẢN",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "Phông hiển thị tạo kiểu cho đồng hồ, ngày tháng và tiêu đề màn hình. Phông văn bản tạo kiểu cho tên ứng dụng, nút và nội dung.",
+    "Not a UTF-8 text file": "Không phải tệp văn bản UTF-8",
+    "FTP sharing stopped": "Đã dừng chia sẻ FTP",
+    "The sharing time limit was reached": "Đã đạt giới hạn thời gian chia sẻ",
+    "Showing first 2000 entries": "Đang hiển thị 2000 mục đầu tiên"
   },
   "zh-CN": {
     "Quick Controls": "快捷控制",
@@ -52697,6 +52889,14 @@
     "Keeps the saved CPU and GPU presets applied in the background.": "在后台持续应用已保存的 CPU 和 GPU 预设。",
     "Pavo drives the fan itself, including Smart and per-app profiles. Off hands it back to Odin.": "由 Pavo 自行驱动风扇，包括 Smart 和按应用配置。关闭后交回 Odin 固件。",
     "Lights the stick rings with the effect you choose in the RGB app.": "用你在 RGB 应用中选择的效果点亮摇杆光环。",
-    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "在游戏上方显示浮动的 FPS、CPU、GPU、RAM 和风扇卡片。"
+    "Shows the floating FPS, CPU, GPU, RAM and fan card over games.": "在游戏上方显示浮动的 FPS、CPU、GPU、RAM 和风扇卡片。",
+    "Fonts": "字体",
+    "DISPLAY FONT": "显示字体",
+    "TEXT FONT": "正文字体",
+    "Display font styles the clock, dates and screen titles. Text font styles app labels, buttons and body text.": "显示字体用于时钟、日期和屏幕标题。正文字体用于应用名称、按钮和正文。",
+    "Not a UTF-8 text file": "不是 UTF-8 文本文件",
+    "FTP sharing stopped": "FTP 共享已停止",
+    "The sharing time limit was reached": "已达到共享时间限制",
+    "Showing first 2000 entries": "正在显示前 2000 个条目"
   }
 }

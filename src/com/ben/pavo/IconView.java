@@ -39,7 +39,7 @@ final class IconView extends LinearLayout {
         label.setGravity(Gravity.CENTER);
         label.setMaxLines(1);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        label.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        label.setTypeface(Fonts.ui());
         label.setShadowLayer(Ui.dpf(c, 3), 0, Ui.dpf(c, 1), 0xB3000000);
         LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         lp.topMargin = Ui.dp(c, 5);

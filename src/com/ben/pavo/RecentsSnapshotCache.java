@@ -25,12 +25,12 @@ final class RecentsSnapshotCache {
         }
         try {
             if (!PServer.available()) return;
-            File script = new File(c.getCacheDir(), "pavo-recents-cache.sh");
-            String text = "#!/system/bin/sh\n"
-                    + "dir=/data/data/com.ben.pavo/cache/recents\n"
+            File dir = new File(c.getCacheDir(), "recents");
+            String dirPath = dir.getAbsolutePath().replace("'", "'\\''");
+            String uid = String.valueOf(android.os.Process.myUid());
+            String text = "dir='" + dirPath + "'\n"
                     + "rm -rf \"$dir\"\n"
                     + "mkdir -p \"$dir\"\n"
-                    + "chmod 755 \"$dir\"\n"
                     + ": > \"$dir/map.txt\"\n"
                     + "for f in /data/system_ce/0/recent_tasks/*_task.xml; do\n"
                     + "  [ -f \"$f\" ] || continue\n"
@@ -43,14 +43,14 @@ final class RecentsSnapshotCache {
                     + "  [ -f \"$img\" ] || img=/data/system_ce/0/snapshots/${id}.jpg\n"
                     + "  [ -f \"$img\" ] || continue\n"
                     + "  cp \"$img\" \"$dir/$id.jpg\"\n"
-                    + "  chmod 644 \"$dir/$id.jpg\"\n"
                     + "  echo \"$pkg|$act|$id\" >> \"$dir/map.txt\"\n"
                     + "done\n"
-                    + "chmod 644 \"$dir/map.txt\"\n";
-            try (FileOutputStream out = new FileOutputStream(script)) {
-                out.write(text.getBytes(StandardCharsets.UTF_8));
-            }
-            PServer.exec("sh " + script.getAbsolutePath(), 1800L);
+                    + "chown -R " + uid + ":" + uid + " \"$dir\" 2>/dev/null\n"
+                    + "chmod 700 \"$dir\" 2>/dev/null\n"
+                    + "chmod 600 \"$dir\"/* 2>/dev/null\n";
+            // PServer.exec creates a fresh private script, so no predictable
+            // cache file is ever executed as root.
+            PServer.exec(text, 1800L);
             lastRefresh = android.os.SystemClock.uptimeMillis();
         } catch (Throwable ignored) {
         } finally {
@@ -73,8 +73,14 @@ final class RecentsSnapshotCache {
                 if (a <= 0 || b <= a) continue;
                 if (!pkg.equals(line.substring(0, a))) continue;
                 String id = line.substring(b + 1).trim();
-                if (id.isEmpty()) continue;
+                if (!id.matches("[A-Za-z0-9_.-]+") || id.contains("..")) continue;
                 File img = new File(dir, id + ".jpg");
+                try {
+                    if (!img.getCanonicalPath().startsWith(
+                            dir.getCanonicalPath() + File.separator)) continue;
+                } catch (Throwable ignored) {
+                    continue;
+                }
                 if (img.isFile()) return img;
             }
         } catch (Throwable ignored) {

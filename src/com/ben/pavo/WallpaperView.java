@@ -97,11 +97,47 @@ final class WallpaperView extends View {
         reload();
     }
 
+    private long lastSystemWallpaperId = Long.MIN_VALUE;
+
+    private long systemWallpaperId() {
+        try {
+            WallpaperManager manager = WallpaperManager.getInstance(getContext());
+            return manager == null ? -1L : manager.getWallpaperId(WallpaperManager.FLAG_SYSTEM);
+        } catch (Throwable t) {
+            return -1L;
+        }
+    }
+
+    /**
+     * Called from onResume. Avoids re-decoding, re-cropping and re-blurring the
+     * same wallpaper on every activity switch; only a new system wallpaper id
+     * (for device mode) triggers a reload.
+     */
+    void refreshOnResume() {
+        if (sourceCache != null && !systemWallpaperMissing) {
+            if (mode != Prefs.MODE_DEVICE) return;
+            long id = systemWallpaperId();
+            if (id == -1L || id == lastSystemWallpaperId) return;
+        }
+        refreshWallpaper();
+    }
+
     /** Retry only the source load, without resetting the retry budget. */
     private void retrySystemWallpaper() {
+        if (sourceCache != null && !systemWallpaperMissing) return;
+        int oldAccent = accent;
+        boolean previous = notifyWallpaper;
+        notifyWallpaper = false;
         clearSourceCache();
-        reload();
+        try {
+            reload();
+        } finally {
+            notifyWallpaper = previous;
+        }
+        if (accent != oldAccent && listener != null) listener.onWallpaperChanged();
     }
+
+    private boolean notifyWallpaper = true;
 
     private int accent = 0xFFA9BEFF;
     private boolean trackAccent = true;
@@ -196,7 +232,6 @@ final class WallpaperView extends View {
         }
         rebuildBlur();
         syncSystemWallpaper(next, w, h);
-        if (listener != null) listener.onWallpaperChanged();
         invalidate();
         if (systemWallpaperMissing && mode == Prefs.MODE_DEVICE
                 && systemWallpaperRetries < 8) {
@@ -321,10 +356,11 @@ final class WallpaperView extends View {
         small.recycle();
         if (blurred != null && blurred != next) blurred.recycle();
         blurred = next;
-        if (listener != null) listener.onWallpaperChanged();
+        if (listener != null && notifyWallpaper) listener.onWallpaperChanged();
     }
 
     private Bitmap loadSystemWallpaper() {
+        lastSystemWallpaperId = systemWallpaperId();
         try {
             WallpaperManager manager = WallpaperManager.getInstance(getContext());
             Drawable d = manager == null ? null : manager.getDrawable();
