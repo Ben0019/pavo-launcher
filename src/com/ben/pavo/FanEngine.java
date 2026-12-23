@@ -27,6 +27,8 @@ final class FanEngine {
     private static final FanTempGuard tempGuard = new FanTempGuard();
     private static boolean manualHeld;
     private static boolean modeNormalized;
+    /** True while another app's tuner owns the fan and our loop is yielding. */
+    private static boolean yieldedToExternal;
     private static long startedAt;
 
     private FanEngine() {}
@@ -57,6 +59,7 @@ final class FanEngine {
             lastDuty = -1;
             manualHeld = false;
             modeNormalized = false;
+            yieldedToExternal = false;
             lastCurve = "";
             controller.reset();
             handler.removeCallbacks(tick);
@@ -94,6 +97,17 @@ final class FanEngine {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
+                try {
+                    Thread.sleep(250L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                // Another Pavo loop may have taken over (accessibility host
+                // switch or per-app watcher); never let this release thread
+                // stomp the duty that loop is now applying.
+                if (FanEngine.isRunning() || FanCurveService.isActive()
+                        || PerAppFanService.isRunning()) return;
                 PerfTuner.releaseFanToFirmware(target);
             }
         }, "PavoFanRelease");
@@ -113,12 +127,25 @@ final class FanEngine {
             FanWatchdog.beat(app);
             if (ExternalTuner.ownsFan(app)) {
                 // A game in the Winlator fork drives the fan; take it back afresh afterwards.
+                yieldedToExternal = true;
                 lastCurve = "";
                 manualHeld = false;
                 modeNormalized = false;
                 Handler h = handler;
                 if (h != null) h.postDelayed(this, 1000L);
                 return;
+            }
+            boolean resumedFromExternal = yieldedToExternal;
+            if (resumedFromExternal) {
+                yieldedToExternal = false;
+                // The other tuner may have left the blower at 100%. Start from
+                // the curve value immediately instead of seeding the controller
+                // with that stale duty and re-writing it (which kept the fan at
+                // full speed for ten-plus seconds after the game closed).
+                lastCurve = "";
+                manualHeld = false;
+                modeNormalized = false;
+                controller.reset();
             }
             int appMode = prefs.fanAppMode();
             boolean smart = appMode == PerfTuner.FAN_SMART;
@@ -148,8 +175,9 @@ final class FanEngine {
             if (!curve.equals(lastCurve)) {
                 lastCurve = curve;
                 controller.reset();
-                // Keep the fan where it is and ease from there.
-                controller.seed(PerfTuner.fanPercent(app));
+                // Keep the fan where it is and ease from there - except after
+                // an external tuner, where the current duty is theirs, not ours.
+                if (!resumedFromExternal) controller.seed(PerfTuner.fanPercent(app));
             }
             // High is a hard maximum: do not ease into it.
             controller.setResponse(prefs.fanResponse());

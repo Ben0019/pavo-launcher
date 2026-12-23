@@ -36,10 +36,10 @@ public final class FanCurveService extends Service {
     private final FanTempGuard tempGuard = new FanTempGuard();
     private boolean manualHeld;
     private boolean modeNormalized;
+    private boolean yieldedToExternal;
     private long startedAt;
 
     static void start(Context c) {
-        if (c == null) return;
         if (c == null) return;
         Intent i = new Intent(c, FanCurveService.class).setAction(ACTION_START);
         try {
@@ -132,6 +132,7 @@ public final class FanCurveService extends Service {
         lastDuty = -1;
         manualHeld = false;
         modeNormalized = false;
+        yieldedToExternal = false;
         lastCurve = "";
         controller.reset();
         if (handler != null) {
@@ -159,12 +160,21 @@ public final class FanCurveService extends Service {
             if (ExternalTuner.ownsFan(FanCurveService.this)) {
                 // A game in the Winlator fork drives the fan: writing our curve too makes the
                 // two loops take turns, which is the audible up/down. Take it back afresh after.
+                yieldedToExternal = true;
                 lastCurve = "";
                 manualHeld = false;
                 modeNormalized = false;
                 Handler h = handler;
                 if (h != null) h.postDelayed(this, 1000L);
                 return;
+            }
+            boolean resumedFromExternal = yieldedToExternal;
+            if (resumedFromExternal) {
+                yieldedToExternal = false;
+                lastCurve = "";
+                manualHeld = false;
+                modeNormalized = false;
+                controller.reset();
             }
             int appMode = prefs.fanAppMode();
             boolean smart = appMode == PerfTuner.FAN_SMART;
@@ -200,9 +210,11 @@ public final class FanCurveService extends Service {
             if (!curve.equals(lastCurve)) {
                 lastCurve = curve;
                 controller.reset();
-                // A reset would forget the seed and jump to the curve value on
-                // the next tick; keep the fan where it is and ease from there.
-                controller.seed(PerfTuner.fanPercent(FanCurveService.this));
+                // Keep the fan where it is and ease from there, unless we are
+                // taking back from an external tuner (its duty may be 100%).
+                if (!resumedFromExternal) {
+                    controller.seed(PerfTuner.fanPercent(FanCurveService.this));
+                }
             }
             // High is a hard maximum: do not ease into it or let the curve
             // controller round it down.
@@ -277,6 +289,14 @@ public final class FanCurveService extends Service {
             new Thread(new Runnable() {
                 @Override
                 public void run() {
+                    try {
+                        Thread.sleep(250L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    // A new host may have taken over; don't clobber its duty.
+                    if (FanEngine.isRunning() || PerAppFanService.isRunning()) return;
                     PerfTuner.releaseFanToFirmware(app);
                 }
             }, "PavoFanRelease").start();

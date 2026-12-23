@@ -24,6 +24,7 @@ final class FanWatchdog {
     static final int STALE_SEC = 20;
 
     private static long lastBeatMs;
+    private static int armGeneration;
 
     private FanWatchdog() {}
 
@@ -31,16 +32,27 @@ final class FanWatchdog {
     static void arm(final Context context) {
         if (context == null) return;
         final Context app = context.getApplicationContext();
+        final int generation;
+        synchronized (FanWatchdog.class) {
+            generation = ++armGeneration;
+        }
         new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
+                    synchronized (FanWatchdog.class) {
+                        // A disarm (or newer arm) happened before this thread ran.
+                        if (generation != armGeneration) return;
+                    }
                     File cache = app.getCacheDir();
                     if (cache == null) return;
                     File script = new File(cache, SCRIPT);
                     copyScript(app.getAssets(), script);
                     touch(new File(cache, BEAT));
                     touch(new File(cache, ARMED));
+                    synchronized (FanWatchdog.class) {
+                        if (generation != armGeneration) return;
+                    }
                     if (!PServer.available()) return;
                     PServer.run("cd " + cache.getAbsolutePath() + "; nohup sh " + SCRIPT
                             + " " + cache.getAbsolutePath() + " " + STALE_SEC
@@ -67,6 +79,9 @@ final class FanWatchdog {
     /** The loop stopped on purpose; the script exits on its next check. */
     static void disarm(Context context) {
         if (context == null) return;
+        synchronized (FanWatchdog.class) {
+            armGeneration++;
+        }
         try {
             File cache = context.getApplicationContext().getCacheDir();
             if (cache != null) new File(cache, ARMED).delete();

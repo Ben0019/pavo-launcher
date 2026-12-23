@@ -147,6 +147,13 @@ public final class FanActivity extends PavoGlassActivity {
         public void run() {
             if (!localCurve || !resumed || mode != MODE_CURVE
                     || !prefs.fanControlEnabled()) return;
+            if (ExternalTuner.ownsFan(FanActivity.this)) {
+                // Another tuner drives the fan for its game; take it back cleanly.
+                curveController.reset();
+                curveManualHeld = false;
+                main.postDelayed(this, 1500L);
+                return;
+            }
             final String currentCurve = curve;
             worker.execute(new Runnable() {
                 @Override

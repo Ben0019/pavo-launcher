@@ -211,10 +211,17 @@ public final class PerAppFanService extends Service {
         }
 
         String preset = FanCurve.presetCurve(prefs, profile.mode);
-        if (profile.mode == FanProfile.MODE_CURVE || profile.mode == FanProfile.MODE_HOLD
-                || preset != null) {
-            String activeCurve = profile.mode == FanProfile.MODE_HOLD
-                    ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())
+        boolean smart = profile.mode == PerfTuner.FAN_SMART;
+        boolean high = profile.mode == PerfTuner.FAN_HIGH;
+        boolean hold = profile.mode == FanProfile.MODE_HOLD;
+        // SMART and HIGH must go through the duty controller too. Merely
+        // writing fan_mode=4 is a no-op when it is already 4, so a stale manual
+        // duty left by an earlier curve/profile or an external tuner kept the
+        // fan at full speed indefinitely.
+        if (profile.mode == FanProfile.MODE_CURVE || hold || smart || high || preset != null) {
+            String activeCurve = high ? FanCurve.flat(100)
+                    : smart ? FanCurve.SMART
+                    : hold ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())
                     : preset != null ? preset : profile.curve;
             if (!key.equals(lastKey)) {
                 lastKey = key;
@@ -227,9 +234,8 @@ public final class PerAppFanService extends Service {
             float temp = FanCurve.sourceTemp(temps[0], temps[1], prefs.fanTempSource());
             temp = tempGuard.resolve(temp);
             curveController.setResponse(prefs.fanResponse());
-            int duty = curveController.next(activeCurve, temp,
-                    SystemClock.uptimeMillis(), false,
-                    profile.mode == FanProfile.MODE_HOLD);
+            int duty = high ? 100 : curveController.next(activeCurve, temp,
+                    SystemClock.uptimeMillis(), smart, hold);
             // Same write path as the global loops: the vendor provider holds a
             // steady duty without the audible mode-switch ramp.
             if (duty >= 0) {
