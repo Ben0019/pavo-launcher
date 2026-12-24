@@ -1,14 +1,21 @@
 package com.ben.pavo;
 
 import android.content.Context;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.SystemClock;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 
 /**
  * AYN/Retroid firmware exposes a privileged PServerBinder service. It accepts a
@@ -18,7 +25,12 @@ import java.lang.reflect.Method;
  */
 final class PServer {
 
+    private static final String WP_SOCKET = "/dev/socket/wpserver";
+    private static final int WP_MAGIC = 0x57505331;
+    private static final int WP_CMD_RUN = 1;
+    private static final int WP_CMD_SELINUX_GET = 2;
     private static IBinder binder;
+    private static boolean wpserver;
     private static boolean checked;
     private static long checkedAt;
     /** A failed lookup must not disable every later write for the whole process. */
@@ -29,6 +41,7 @@ final class PServer {
     static boolean available() {
         synchronized (PServer.class) {
             if (binder != null && binder.isBinderAlive()) return true;
+            if (wpserver) return true;
             binder = null;
             long now = SystemClock.uptimeMillis();
             if (checked && now - checkedAt < RETRY_MS) return false;
@@ -42,32 +55,78 @@ final class PServer {
             } catch (Throwable ignored) {
                 binder = null;
             }
-            return binder != null && binder.isBinderAlive();
+            if (binder != null && binder.isBinderAlive()) return true;
+            binder = null;
+            // Winplay OS uses the wpserver Unix-socket daemon instead of PServerBinder.
+            wpserver = wpRequest(WP_CMD_SELINUX_GET, "", 1500L) != null;
+            return wpserver;
         }
     }
 
-    /** Fire-and-forget. PServer truncates commands beyond roughly 255 bytes. */
+    /** Runs fire-and-forget commands through PServerBinder or the wpserver root daemon. */
     static boolean run(String command) {
         if (command == null || command.isEmpty()) return false;
         if (!available()) return false;
-        try {
-            Parcel data = Parcel.obtain();
-            Parcel reply = Parcel.obtain();
+        IBinder b = binder;
+        if (b != null && b.isBinderAlive()) {
             try {
-                data.writeStringArray(new String[]{command, "0"});
-                return binder.transact(0, data, reply, 0);
-            } finally {
-                data.recycle();
-                reply.recycle();
-            }
-        } catch (Throwable t) {
-            synchronized (PServer.class) {
-                if (binder != null && !binder.isBinderAlive()) {
-                    binder = null;
-                    checked = false;
+                Parcel data = Parcel.obtain();
+                Parcel reply = Parcel.obtain();
+                try {
+                    data.writeStringArray(new String[]{command, "0"});
+                    return b.transact(0, data, reply, 0);
+                } finally {
+                    data.recycle();
+                    reply.recycle();
                 }
+            } catch (Throwable t) {
+                synchronized (PServer.class) {
+                    if (binder != null && !binder.isBinderAlive()) {
+                        binder = null;
+                        checked = false;
+                    }
+                }
+                if (binder != null) return false;
             }
-            return false;
+        }
+        if (wpserver) {
+            String result = wpRequest(WP_CMD_RUN, command, 15000L);
+            if (result != null) return true;
+            synchronized (PServer.class) {
+                wpserver = false;
+                checked = false;
+            }
+        }
+        return false;
+    }
+
+    /** Sends one framed request to the Winplay OS wpserver daemon. Null on transport failure. */
+    private static String wpRequest(int cmd, String payload, long timeoutMs) {
+        LocalSocket socket = new LocalSocket();
+        try {
+            socket.connect(new LocalSocketAddress(WP_SOCKET, LocalSocketAddress.Namespace.FILESYSTEM));
+            int t = (int) Math.max(100L, Math.min(60000L, timeoutMs));
+            socket.setSoTimeout(t + 2000);
+            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+            DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+            byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+            out.writeInt(WP_MAGIC);
+            out.writeInt(cmd);
+            out.writeInt(t);
+            out.writeInt(bytes.length);
+            out.write(bytes);
+            out.flush();
+            int magic = in.readInt();
+            int status = in.readInt();
+            int length = in.readInt();
+            if (magic != WP_MAGIC || length < 0 || length > MAX_OUTPUT) return null;
+            byte[] response = new byte[length];
+            in.readFully(response);
+            return new String(response, StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            try { socket.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -83,6 +142,18 @@ final class PServer {
 
     static String exec(String command, long timeoutMs) {
         if (command == null || command.isEmpty() || !available()) return "";
+        IBinder b = binder;
+        if (b == null || !b.isBinderAlive()) {
+            if (wpserver) {
+                String out = wpRequest(WP_CMD_RUN, command, timeoutMs);
+                if (out != null) return out;
+                synchronized (PServer.class) {
+                    wpserver = false;
+                    checked = false;
+                }
+            }
+            return "";
+        }
         Context context = appContext();
         if (context == null) return "";
         File cache = context.getCacheDir();
@@ -176,6 +247,7 @@ final class PServer {
     static void reset() {
         synchronized (PServer.class) {
             binder = null;
+            wpserver = false;
             checked = false;
         }
     }
