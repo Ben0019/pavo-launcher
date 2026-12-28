@@ -120,9 +120,9 @@ public final class FanCurveService extends Service {
             return START_NOT_STICKY;
         }
         int appMode = prefs.fanAppMode();
-        if (appMode != FanActivity.MODE_CURVE && !FanCurve.isPresetMode(appMode)
-                && appMode != FanActivity.MODE_HOLD
-                && appMode != PerfTuner.FAN_SMART && appMode != PerfTuner.FAN_HIGH) {
+        if (!FanProfile.isLoopMode(appMode)) {
+            // STOCK (FAN_SMART) hands the fan to the system; retired CURVE
+            // migrates to STOCK and never starts this service.
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -177,14 +177,14 @@ public final class FanCurveService extends Service {
                 controller.reset();
             }
             int appMode = prefs.fanAppMode();
-            boolean smart = appMode == PerfTuner.FAN_SMART;
-            boolean high = appMode == PerfTuner.FAN_HIGH;
-            boolean hold = appMode == FanActivity.MODE_HOLD;
-            String preset = FanCurve.presetCurve(prefs, appMode);
-            if (appMode != FanActivity.MODE_CURVE && preset == null && !hold && !smart && !high) {
+            if (!FanProfile.isLoopMode(appMode)) {
+                stopForeground(true);
                 stopSelf();
                 return;
             }
+            boolean high = appMode == PerfTuner.FAN_HIGH;
+            boolean hold = appMode == FanActivity.MODE_HOLD;
+            String preset = FanCurve.presetCurve(prefs, appMode);
             if (!modeNormalized) {
                 modeNormalized = true;
                 // Leave the firmware on a sane preset. Our duty writes below
@@ -198,15 +198,11 @@ public final class FanCurveService extends Service {
             float temp = Math.max(hal, 0f);
             boolean warmup = SystemClock.uptimeMillis() - startedAt < 3000L;
             temp = tempGuard.resolve(temp);
-            // Smart used to be the firmware's own curve, which reacts slowly.
-            // Driving the built-in smart curve here makes it as responsive as
-            // the user's curve mode.
             // High is always full speed, driven by the same controller so it
             // holds a flat duty instead of being re-written every tick.
             String curve = high ? FanCurve.flat(100)
-                    : smart ? FanCurve.SMART
                     : hold ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())
-                    : preset != null ? preset : prefs.fanCurve();
+                    : preset;
             if (!curve.equals(lastCurve)) {
                 lastCurve = curve;
                 controller.reset();
@@ -220,7 +216,7 @@ public final class FanCurveService extends Service {
             // controller round it down.
             controller.setResponse(prefs.fanResponse());
             int duty = high ? 100
-                    : controller.next(curve, temp, SystemClock.uptimeMillis(), smart, hold);
+                    : controller.next(curve, temp, SystemClock.uptimeMillis(), false, hold);
             if (warmup) duty = -1;  // start silently, keep the current speed
             if (duty >= 0) {
                 lastDuty = duty;
@@ -246,7 +242,7 @@ public final class FanCurveService extends Service {
                     PerfTuner.setFanManual(controller.applied());
                 }
             }
-            handler.postDelayed(this, smart || high ? 750L : hold ? 1000L : 500L);
+            handler.postDelayed(this, high ? 750L : hold ? 1000L : 500L);
         }
     };
 
@@ -282,9 +278,7 @@ public final class FanCurveService extends Service {
         if (!FanEngine.isRunning()) FanWatchdog.disarm(app);
         Prefs prefs = new Prefs(app);
         int selected = prefs.fanAppMode();
-        boolean managed = selected == FanActivity.MODE_CURVE || FanCurve.isPresetMode(selected)
-                || selected == FanActivity.MODE_HOLD
-                || selected == PerfTuner.FAN_SMART || selected == PerfTuner.FAN_HIGH;
+        boolean managed = FanProfile.isLoopMode(selected);
         if (managed && prefs.fanControlEnabled() && !FanEngine.isRunning()) {
             new Thread(new Runnable() {
                 @Override

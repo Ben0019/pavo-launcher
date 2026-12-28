@@ -53,10 +53,10 @@ public final class FanActivity extends PavoGlassActivity {
 
     private static final int[] MODE_VALUES = {
             PerfTuner.FAN_OFF, PerfTuner.FAN_SMART, PerfTuner.FAN_HIGH,
-            MODE_CURVE, MODE_SMALL, MODE_MEDIUM, MODE_LARGE, MODE_HOLD
+            MODE_SMALL, MODE_MEDIUM, MODE_LARGE, MODE_HOLD
     };
     private static final String[] MODE_LABELS = {
-            "OFF", "SMART", "HIGH", "CURVE", "SMALL", "MEDIUM", "LARGE", "HOLD"
+            "OFF", "STOCK", "HIGH", "SMALL", "MEDIUM", "LARGE", "HOLD"
     };
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -540,12 +540,8 @@ public final class FanActivity extends PavoGlassActivity {
                     updateLiveHint();
                     return;
                 }
-                curve = value;
-                curveController.reset();
-                saveCurrentProfile();
-                if (mode != MODE_CURVE) selectMode(MODE_CURVE);
-                main.removeCallbacks(curveServiceUpdate);
-                main.postDelayed(curveServiceUpdate, 140L);
+                // CURVE preset was removed; only HOLD and the three low-noise
+                // presets accept edits. Ignore graph edits in Stock/High.
                 updateLiveHint();
             }
         });
@@ -986,20 +982,29 @@ public final class FanActivity extends PavoGlassActivity {
         syncBackgroundServices();
     }
 
-    /** Curve, the three underclock presets, Smart and High use the controller. */
+    /** The three low-noise presets, HOLD and High use Pavo's controller. */
     private boolean managedFanMode() {
-        return mode == MODE_CURVE || FanCurve.isPresetMode(mode) || mode == MODE_HOLD
-                || mode == PerfTuner.FAN_SMART || mode == PerfTuner.FAN_HIGH;
+        return FanCurve.isPresetMode(mode) || mode == MODE_HOLD
+                || mode == PerfTuner.FAN_HIGH;
     }
 
     private void applyProfileFanMode() {
         stopLocalCurve();
+        if (mode == PerfTuner.FAN_SMART) {
+            // STOCK = system controls the fan (odin3-fand on this device).
+            if (profileStore.hasOverrides()) {
+                FanControl.stop(this);
+                PerAppFanService.refresh(this);
+            } else {
+                FanControl.handBack(this);
+            }
+            return;
+        }
         if (!prefs.fanControlEnabled()) return;
         if (managedFanMode()) {
             if (profileStore.hasOverrides()) {
-                if (resumed && mode == MODE_CURVE) startLocalCurve();
                 // The per-app watcher owns the fan while overrides exist; start
-                // it here so a new HOLD/curve mode is applied immediately.
+                // it here so a new HOLD/preset mode is applied immediately.
                 PerAppFanService.refresh(this);
             } else {
                 FanControl.start(this);
@@ -1054,12 +1059,12 @@ public final class FanActivity extends PavoGlassActivity {
         if (profileStore.hasOverrides()) {
             FanControl.stop(this);
             PerAppFanService.start(this);
-            if (resumed && mode == MODE_CURVE) startLocalCurve();
-            else stopLocalCurve();
+            stopLocalCurve();
         } else {
             if (PerAppFanService.isRunning()) PerAppFanService.stop(this);
             stopLocalCurve();
             if (managedFanMode()) FanControl.start(this);
+            else if (mode == PerfTuner.FAN_SMART) FanControl.handBack(this);
             else FanControl.stop(this);
         }
     }
@@ -1771,7 +1776,7 @@ public final class FanActivity extends PavoGlassActivity {
     }
 
     private int normalizeMode(int value) {
-        if (value == MODE_CURVE || value == MODE_SMALL || value == MODE_MEDIUM
+        if (value == MODE_SMALL || value == MODE_MEDIUM
                 || value == MODE_LARGE || value == MODE_HOLD || value == PerfTuner.FAN_MANUAL
                 || value == PerfTuner.FAN_OFF || value == PerfTuner.FAN_LOW
                 || value == PerfTuner.FAN_SMART || value == PerfTuner.FAN_HIGH) {

@@ -271,14 +271,30 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             public void run() {
                 final boolean root = PerfTuner.prepare();
                 PerfTuner.State snapshot = PerfTuner.readState(PerformanceTunerActivity.this);
-                final TuneConfig global = tuneStore.globalOrInit(snapshot, prefs);
+                TuneConfig global = tuneStore.globalOrInit(snapshot, prefs);
+                TuneConfig initialCfg = global;
                 if (root && global != null) {
-                    syncHoldTargets(global);
-                    global.apply(PerformanceTunerActivity.this, snapshot);
-                    snapshot = PerfTuner.readState(PerformanceTunerActivity.this);
+                    if (PerfProfiles.STOCK.equals(global.profile)) {
+                        // STOCK hands clocks/governors back to the system.
+                        PerfTuner.releaseClocksToSystem(PerformanceTunerActivity.this);
+                        prefs.setPerfHoldEnabled(false);
+                        prefs.clearTuneTargets();
+                        PerfTuneService.stop(PerformanceTunerActivity.this);
+                        snapshot = PerfTuner.readState(PerformanceTunerActivity.this);
+                        initialCfg = TuneConfig.systemDefaults(snapshot,
+                                global.fanMode, global.fanPct, global.performanceMode,
+                                PerfProfiles.STOCK);
+                        initialCfg.fanSpeed = global.fanSpeed;
+                        tuneStore.setGlobal(initialCfg);
+                    } else {
+                        syncHoldTargets(global);
+                        global.apply(PerformanceTunerActivity.this, snapshot);
+                        snapshot = PerfTuner.readState(PerformanceTunerActivity.this);
+                        initialCfg = global;
+                    }
                 }
-                final TuneConfig initial = global == null
-                        ? TuneConfig.fromState(snapshot) : global;
+                final TuneConfig initial = initialCfg == null
+                        ? TuneConfig.fromState(snapshot) : initialCfg;
                 final PerfTuner.State shown = snapshot;
                 runOnUiThread(new Runnable() {
                     @Override
@@ -289,6 +305,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
                         state = shown;
                         updateAppSelector();
                         applyState(shown, true);
+                        updateHoldChip();
                         if (root) {
                             maybeResumeHold();
                         }
@@ -670,6 +687,14 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             public void onClick(View v) {
                 Haptics.click(v);
                 boolean next = !prefs.perfHoldEnabled();
+                if (next && (PerfProfiles.STOCK.equals(selectedProfile)
+                        || (contextConfig != null
+                        && PerfProfiles.STOCK.equals(contextConfig.profile)))) {
+                    LToast.makeText(PerformanceTunerActivity.this,
+                            "STOCK hands clocks to the system", Toast.LENGTH_SHORT).show();
+                    updateHoldChip();
+                    return;
+                }
                 prefs.setPerfHoldEnabled(next);
                 if (next) startHold();
                 else {
@@ -782,7 +807,11 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
                 final boolean root = PerfTuner.prepare();
                 PerfTuner.State snapshot = PerfTuner.readState(PerformanceTunerActivity.this);
                 if (root) {
-                    cfg.apply(PerformanceTunerActivity.this, snapshot);
+                    if (PerfProfiles.STOCK.equals(cfg.profile)) {
+                        PerfTuner.releaseClocksToSystem(PerformanceTunerActivity.this);
+                    } else {
+                        cfg.apply(PerformanceTunerActivity.this, snapshot);
+                    }
                     snapshot = PerfTuner.readState(PerformanceTunerActivity.this);
                 }
                 final PerfTuner.State shown = snapshot;
@@ -791,6 +820,12 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
                     public void run() {
                         if (destroyed) return;
                         state = shown;
+                        if (PerfProfiles.STOCK.equals(cfg.profile) && shown != null) {
+                            contextConfig = TuneConfig.systemDefaults(shown,
+                                    cfg.fanMode, cfg.fanPct, cfg.performanceMode,
+                                    PerfProfiles.STOCK);
+                            contextConfig.fanSpeed = cfg.fanSpeed;
+                        }
                         applyState(shown);
                         setRootState(root);
                         updateHoldChip();
@@ -869,6 +904,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
 
     private void syncHoldTargets(TuneConfig c) {
         if (c == null || prefs == null) return;
+        if (PerfProfiles.STOCK.equals(c.profile)) return;
         if (prefs.perfHoldEnabled()) {
             prefs.setTuneTargets(c.p0Max, c.p0Min, c.p0Gov,
                     c.p6Max, c.p6Min, c.p6Gov, c.gpuMax, c.gpuMin);
@@ -1826,6 +1862,13 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             updateHoldChip();
             return;
         }
+        if (PerfProfiles.STOCK.equals(selectedProfile)
+                || (contextConfig != null
+                && PerfProfiles.STOCK.equals(contextConfig.profile))) {
+            // STOCK is system-owned; never restart a clock hold for it.
+            updateHoldChip();
+            return;
+        }
         // Editing one app must not switch HOLD on globally. The per-app watcher
         // already re-asserts the app's clocks while that app is in front.
         if (!selectedAppPkg.isEmpty() && !prefs.perfHoldEnabled()) {
@@ -1856,6 +1899,9 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
 
     private void maybeResumeHold() {
         if (prefs == null || state == null) return;
+        if (PerfProfiles.STOCK.equals(selectedProfile)
+                || (contextConfig != null
+                && PerfProfiles.STOCK.equals(contextConfig.profile))) return;
         if (!prefs.tunerServicesEnabled()) return;
         if (!prefs.perfHoldEnabled()) return;
         if (prefs.tuneP0Max() <= 0 || prefs.tuneP6Max() <= 0
@@ -2045,33 +2091,34 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         profileStatus.setText("STOCK");
         styleProfileStatus("STOCK");
         stopHold();
-        final PerfProfiles.Spec spec = PerfProfiles.get(PerfProfiles.STOCK, state);
-        if (state != null) {
-            applySliderTargets(state.efficiency, spec.p0Max);
-            applySliderTargets(state.performance, spec.p6Max);
-            applySliderTargets(state.gpu, spec.gpuMax);
-            state.efficiency.min = spec.p0Min;
-            state.performance.min = spec.p6Min;
-            state.efficiency.governor = spec.governor;
-            state.performance.governor = spec.governor;
-            state.performanceMode = spec.performanceMode;
-            if (contextConfig != null) {
-                contextConfig.performanceMode = spec.performanceMode;
-            }
-            saveCurrentConfig();
-        }
+        if (contextConfig != null) contextConfig.profile = PerfProfiles.STOCK;
+        saveCurrentConfig();
+        updateHoldChip();
+        updateProfileLabels();
         io.execute(new Runnable() {
             @Override
             public void run() {
-                PerfTuner.State s = state != null ? state : PerfTuner.readState(
-                        PerformanceTunerActivity.this);
-                PerfProfiles.Spec stock = PerfProfiles.get(PerfProfiles.STOCK, s);
-                PerfTuner.setCpu(s.efficiency, stock.p0Max, stock.p0Min, stock.governor);
-                PerfTuner.setCpu(s.performance, stock.p6Max, stock.p6Min, stock.governor);
-                PerfTuner.setGpu(s.gpu, stock.gpuMax, stock.gpuMin);
+                // Stock = system owns CPU/GPU/governors. Never write Pavo's
+                // stored stock limits here; release back to system defaults.
+                PerfTuner.releaseClocksToSystem(PerformanceTunerActivity.this);
+                final PerfTuner.State s = PerfTuner.readState(PerformanceTunerActivity.this);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (destroyed) return;
+                        if (s != null) {
+                            state = s;
+                            TuneConfig old = contextConfig;
+                            TuneConfig cfg = TuneConfig.systemDefaults(s,
+                                    old != null ? old.fanMode : PerfTuner.FAN_SMART,
+                                    old != null ? old.fanPct : 50,
+                                    old != null ? old.performanceMode : 0,
+                                    PerfProfiles.STOCK);
+                            if (old != null) cfg.fanSpeed = old.fanSpeed;
+                            contextConfig = cfg;
+                            saveCurrentConfig();
+                            applyState(s, true);
+                        }
                         scheduleRefresh(450L);
                     }
                 });

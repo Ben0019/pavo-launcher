@@ -145,6 +145,7 @@ final class DeviceHealthReader {
         boolean pdSupported;
         String pdRevision = "--";
         int limitPct = -1;
+        int chargeControlEn = -1;
         int endThreshold = -1;
         int startThreshold = -1;
         int restrictChg = -1;
@@ -186,7 +187,7 @@ final class DeviceHealthReader {
         s.charging = "Charging".equalsIgnoreCase(s.status);
         s.full = "Full".equalsIgnoreCase(s.status) || s.level >= 100;
         int usbChargeNow = directNum(QCOM + "usb_charge_now", -1);
-        s.separated = s.plugged && usbChargeNow == 0;
+        s.separated = s.plugged && usbChargeNow == 0 && separationSwitchOn(c);
         s.fullUah = readChargeUah(directNum(p.battery + "charge_full", -1));
         s.designUah = readChargeUah(directNum(p.battery + "charge_full_design", -1));
         if (s.designUah > 0 && s.fullUah > 0) {
@@ -194,6 +195,27 @@ final class DeviceHealthReader {
                     Math.round(s.fullUah * 100f / s.designUah)));
         }
         return s;
+    }
+
+    /** Vendor separation switch; ignore full-battery / idle USB current. */
+    private static boolean separationSwitchOn(Context c) {
+        if (c == null) return false;
+        try {
+            return android.provider.Settings.System.getInt(
+                    c.getContentResolver(), "is_charging_separation", 0) == 1;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** True when a charger is attached, including while separation hides usb/online. */
+    static boolean isPlugged(Context c) {
+        if (c == null) return false;
+        Paths p = paths(c);
+        int usbOnline = num(c, p.usb + "online", 0);
+        int wirelessOnline = num(c, "/sys/class/power_supply/wireless/online", 0);
+        long vbusUv = num(c, p.usb + "voltage_now", 0);
+        return usbOnline == 1 || wirelessOnline == 1 || vbusUv > 4_000_000L;
     }
 
     private static int directNum(String path, int fallback) {
@@ -252,6 +274,7 @@ final class DeviceHealthReader {
         if (pdRev != null && !pdRev.isEmpty()) s.pdRevision = clean(pdRev);
 
         s.limitPct = num(c, QCOM + "limit_capacity_charge", -1);
+        s.chargeControlEn = num(c, QCOM + "charge_control_en", -1);
         s.endThreshold = num(c, p.battery + "charge_control_end_threshold", -1);
         s.startThreshold = num(c, p.battery + "charge_control_start_threshold", -1);
         s.restrictChg = num(c, QCOM + "restrict_chg", -1);
@@ -265,7 +288,7 @@ final class DeviceHealthReader {
         s.plugged = usbOnline == 1 || wirelessOnline == 1 || vbusUv > 4_000_000L;
         s.charging = "Charging".equalsIgnoreCase(s.status);
         s.full = "Full".equalsIgnoreCase(s.status) || s.level >= 100;
-        s.separated = s.plugged && s.usbChargeNow == 0;
+        s.separated = s.plugged && s.usbChargeNow == 0 && separationSwitchOn(c);
 
         if (s.designUah > 0 && s.fullUah > 0) {
             s.healthPct = Math.max(0, Math.min(100,
@@ -311,22 +334,12 @@ final class DeviceHealthReader {
         if (direct != null) return direct;
         if (c == null || !PServer.available()) return null;
         synchronized (READ_LOCK) {
-            File cache = new File(c.getCacheDir(), "device_health_read.tmp");
-            try {
-                cache.delete();
-                String q = path.replace("'", "'\\''");
-                PServer.run("cat '" + q + "' > '" + cache.getAbsolutePath()
-                        + "'; chmod 666 '" + cache.getAbsolutePath() + "'");
-                for (int i = 0; i < 5; i++) {
-                    String value = directText(cache.getAbsolutePath());
-                    if (value != null && !value.isEmpty()) return value;
-                    SystemClock.sleep(15L);
-                }
-            } finally {
-                cache.delete();
-            }
+            String q = path.replace("'", "'\\''");
+            String out = PServer.exec("cat '" + q + "' 2>/dev/null", 700L);
+            if (out == null) return null;
+            out = out.trim();
+            return out.isEmpty() ? null : out;
         }
-        return null;
     }
 
     private static int findCycleCount(Context c, Paths p, Snapshot s) {

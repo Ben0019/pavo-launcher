@@ -49,7 +49,14 @@ final class FeatureToggles {
 
     /** Persists the switch, then starts or stops whatever it controls. */
     static void set(Context c, int feature, boolean on) {
-        if (c == null) return;
+        set(c, feature, on, null);
+    }
+
+    static void set(Context c, int feature, boolean on, final Runnable onComplete) {
+        if (c == null) {
+            if (onComplete != null) onComplete.run();
+            return;
+        }
         final Context app = c.getApplicationContext();
         Prefs prefs = new Prefs(app);
         DeviceHealthStore store = new DeviceHealthStore(app);
@@ -63,16 +70,19 @@ final class FeatureToggles {
                     PerfTuneService.disable(app);
                     PerAppTuneService.disable(app);
                 }
+                if (onComplete != null) onComplete.run();
                 break;
             }
             case FAN: {
                 prefs.setFanControlEnabled(on);
                 if (on) {
+                    // Stock (FAN_SMART) is system-controlled; do not start a loop.
                     prefs.setFanAppMode(PerfTuner.FAN_SMART);
-                    FanControl.start(app);
+                    FanControl.handBack(app);
                 } else {
                     FanControl.release(app);
                 }
+                if (onComplete != null) onComplete.run();
                 break;
             }
             case RGB: {
@@ -83,38 +93,61 @@ final class FeatureToggles {
                     RgbService.stop(app);
                 }
                 // On leaves the rings dark until the RGB app applies an effect.
+                if (onComplete != null) onComplete.run();
                 break;
             }
             case CHARGE_LIMIT: {
                 store.setLimitEnabled(on);
                 if (on) {
                     if (store.limitPercent() >= 100) store.setLimitPercent(80);
-                    BatteryGuardService.start(app);
-                } else if (!store.autoSeparation()) {
+                    BatteryGuardService.armIfNeeded(app);
+                } else if (store.autoSeparation()) {
+                    BatteryGuardService.armIfNeeded(app);
+                } else {
                     BatteryGuardService.stop(app);
                 }
+                if (onComplete != null) onComplete.run();
                 break;
             }
             case SEPARATION: {
-                if (on && store.autoSeparation()) {
-                    // Manual separation takes over from the automatic rule.
-                    store.setAutoSeparation(false);
-                    if (!store.limitEnabled()) BatteryGuardService.stop(app);
+                if (on) {
+                    // Manual separation takes over from automatic rules. Let a
+                    // running guard observe no active rule and stop itself
+                    // without releasing this manual request.
+                    if (store.autoSeparation()) store.setAutoSeparation(false);
+                    if (store.limitEnabled()) store.setLimitEnabled(false);
                 }
                 store.setSeparated(on);
-                applySeparation(app, on);
+                DeviceHealthController.requestSeparation(app, on,
+                        new DeviceHealthController.Callback() {
+                            @Override public void onResult(DeviceHealthController.Result r) {
+                                if (!r.ok) {
+                                    store.setSeparated(!on);
+                                    LToast.makeText(app, r.message,
+                                            android.widget.Toast.LENGTH_LONG).show();
+                                }
+                                if (onComplete != null) onComplete.run();
+                            }
+                        });
                 break;
             }
             case AUTO_SEPARATION: {
                 store.setAutoSeparation(on);
-                if (on) BatteryGuardService.start(app);
-                else if (!store.limitEnabled()) BatteryGuardService.stop(app);
+                if (on) {
+                    BatteryGuardService.armIfNeeded(app);
+                } else if (!store.limitEnabled() || store.limitPercent() >= 100) {
+                    BatteryGuardService.stop(app);
+                } else {
+                    BatteryGuardService.armIfNeeded(app);
+                }
+                if (onComplete != null) onComplete.run();
                 break;
             }
             case HUD: {
                 prefs.setPerfOverlay(on);
                 if (on) PerfOverlayService.start(app);
                 else PerfOverlayService.stop(app);
+                if (onComplete != null) onComplete.run();
                 break;
             }
             case DRAWER: {
@@ -122,9 +155,11 @@ final class FeatureToggles {
                 if (on && PavoInputService.shouldRun(app)) {
                     PavoInputService.ensureStarted(app);
                 }
+                if (onComplete != null) onComplete.run();
                 break;
             }
             default:
+                if (onComplete != null) onComplete.run();
                 break;
         }
     }
@@ -142,16 +177,4 @@ final class FeatureToggles {
         }, "pavo-feature-tuner").start();
     }
 
-    /**
-     * Writes the vendor separation switch in the background. The state is kept
-     * even when the cable is unplugged; Odin applies it on the next connection.
-     */
-    private static void applySeparation(final Context app, final boolean on) {
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                DeviceHealthController.setSeparation(app, on);
-            }
-        }, "pavo-feature-separation").start();
-    }
 }

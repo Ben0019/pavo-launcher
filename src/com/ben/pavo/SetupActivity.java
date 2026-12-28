@@ -304,8 +304,17 @@ public final class SetupActivity extends Activity {
         chip.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 boolean next = !FeatureToggles.isOn(SetupActivity.this, feature);
-                FeatureToggles.set(SetupActivity.this, feature, next);
                 refreshFeatureChip(chip, next);
+                FeatureToggles.set(SetupActivity.this, feature, next, new Runnable() {
+                    @Override public void run() {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                refreshFeatureChip(chip,
+                                        FeatureToggles.isOn(SetupActivity.this, feature));
+                            }
+                        });
+                    }
+                });
             }
         });
         row.addView(chip);

@@ -20,6 +20,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 /*
  * Aurora controller remapper.
@@ -182,6 +183,11 @@ static void write_pid(void) {
     fprintf(f, "%d\n", (int)getpid());
     fclose(f);
     chmod(pid_path, 0644);
+}
+
+static void touch_pid(void) {
+    if (pid_path[0] == 0) return;
+    utime(pid_path, NULL);
 }
 
 static void remove_pid(void) {
@@ -1292,9 +1298,17 @@ int main(int argc, char **argv) {
     next_scope_check = now_ms;
     next_source_check = now_ms + 1000;
     long long next_config_check = now_ms;
+    long long last_pid_beat = 0;
 
     while (!stop_requested) {
         now_ms = monotonic_ms();
+        // Keep the pid file mtime fresh so the app can distinguish a live
+        // daemon from a stale pid left behind by a killed process even when
+        // /proc is hidepid-protected and /proc/net/unix is SELinux-denied.
+        if (now_ms - last_pid_beat >= 1000) {
+            last_pid_beat = now_ms;
+            touch_pid();
+        }
         if (now_ms >= next_config_check) {
             trace_tick();
             if (config_changed()) {
@@ -1324,7 +1338,7 @@ int main(int argc, char **argv) {
             }
         }
         tick();
-        int timeout = 10;
+        int timeout = 200;
         for (int i = 0; i <= KEY_MAX; i++) {
             if (turbos[i].active) {
                 long long delta = turbos[i].next_ms - now_ms;

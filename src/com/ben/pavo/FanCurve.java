@@ -92,7 +92,12 @@ final class FanCurve {
         return ensureTerminal(b.toString());
     }
 
-    /** Lowest CPU/GPU passive trip exposed by the kernel, or the Odin default. */
+    /**
+     * Lowest CPU/GPU passive throttle trip exposed by the kernel, or the Odin
+     * default. Mainline thermal drivers also bind pwm-fan cooling steps at
+     * 50-85 C to these zones; those are fan speeds, not the throttle anchor,
+     * so they must not shift the preset curves.
+     */
     static float deviceTripC() {
         float cached = tripC;
         if (cached > 0f) return cached;
@@ -107,11 +112,27 @@ final class FanCurve {
                         || t.contains("gpu"))) {
                     continue;
                 }
+                java.util.Set<Integer> fanTrips = fanTripPoints(zone);
                 File[] files = zone.listFiles();
                 if (files == null) continue;
                 for (File f : files) {
                     String name = f.getName();
                     if (!name.startsWith("trip_point_") || !name.endsWith("_temp")) {
+                        continue;
+                    }
+                    int idx;
+                    try {
+                        idx = Integer.parseInt(name.substring(
+                                "trip_point_".length(),
+                                name.length() - "_temp".length()));
+                    } catch (Throwable ignored) {
+                        continue;
+                    }
+                    if (fanTrips.contains(idx)) continue;
+                    String tripType = readWord(new File(zone,
+                            "trip_point_" + idx + "_type"));
+                    if (tripType != null
+                            && !tripType.toLowerCase(Locale.US).contains("passive")) {
                         continue;
                     }
                     float value = readTempC(f);
@@ -125,6 +146,26 @@ final class FanCurve {
         if (best <= 0f) best = REFERENCE_TRIP_C;
         tripC = best;
         return best;
+    }
+
+    /** Trip indices bound to a pwm-fan cooling device in this thermal zone. */
+    private static java.util.Set<Integer> fanTripPoints(File zone) {
+        java.util.Set<Integer> out = new java.util.HashSet<>();
+        for (int i = 0; i < 32; i++) {
+            File trip = new File(zone, "cdev" + i + "_trip_point");
+            if (!trip.isFile()) continue;
+            String ctype = readWord(new File(zone, "cdev" + i + "/type"));
+            if (ctype == null || !ctype.toLowerCase(Locale.US).contains("fan")) {
+                continue;
+            }
+            String idx = readWord(trip);
+            if (idx == null) continue;
+            try {
+                out.add(Integer.parseInt(idx.trim()));
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
     }
 
     private static String readWord(File file) {

@@ -89,11 +89,7 @@ final class FanEngine {
         // MANUAL branch returns below and the watchdog re-enables the fan 20 s later.
         FanWatchdog.disarm(target);
         final int selected = new Prefs(target).fanAppMode();
-        if (selected != FanActivity.MODE_CURVE && !FanCurve.isPresetMode(selected)
-                && selected != FanActivity.MODE_HOLD
-                && selected != PerfTuner.FAN_SMART && selected != PerfTuner.FAN_HIGH) {
-            return;
-        }
+        if (!FanProfile.isLoopMode(selected)) return;
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -148,14 +144,13 @@ final class FanEngine {
                 controller.reset();
             }
             int appMode = prefs.fanAppMode();
-            boolean smart = appMode == PerfTuner.FAN_SMART;
-            boolean high = appMode == PerfTuner.FAN_HIGH;
-            boolean hold = appMode == FanActivity.MODE_HOLD;
-            String preset = FanCurve.presetCurve(prefs, appMode);
-            if (appMode != FanActivity.MODE_CURVE && preset == null && !hold && !smart && !high) {
+            if (!FanProfile.isLoopMode(appMode)) {
                 stop(app);
                 return;
             }
+            boolean high = appMode == PerfTuner.FAN_HIGH;
+            boolean hold = appMode == FanActivity.MODE_HOLD;
+            String preset = FanCurve.presetCurve(prefs, appMode);
             if (!modeNormalized) {
                 modeNormalized = true;
                 // Leave the firmware on a sane preset. Our duty writes below
@@ -169,9 +164,8 @@ final class FanEngine {
             boolean warmup = SystemClock.uptimeMillis() - startedAt < 3000L;
             temp = tempGuard.resolve(temp);
             String curve = high ? FanCurve.flat(100)
-                    : smart ? FanCurve.SMART
                     : hold ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())
-                    : preset != null ? preset : prefs.fanCurve();
+                    : preset;
             if (!curve.equals(lastCurve)) {
                 lastCurve = curve;
                 controller.reset();
@@ -182,7 +176,7 @@ final class FanEngine {
             // High is a hard maximum: do not ease into it.
             controller.setResponse(prefs.fanResponse());
             int duty = high ? 100
-                    : controller.next(curve, temp, SystemClock.uptimeMillis(), smart, hold);
+                    : controller.next(curve, temp, SystemClock.uptimeMillis(), false, hold);
             controlTemp = controller.filteredTemp();
             if (warmup) duty = -1;
             if (duty >= 0) {
@@ -202,7 +196,7 @@ final class FanEngine {
                 }
             }
             Handler h = handler;
-            if (h != null) h.postDelayed(this, smart || high ? 750L : hold ? 1000L : 500L);
+            if (h != null) h.postDelayed(this, high ? 750L : hold ? 1000L : 500L);
         }
     };
 }

@@ -46,7 +46,7 @@ final class FanWatchdog {
                     }
                     File cache = app.getCacheDir();
                     if (cache == null) return;
-                    File script = new File(cache, SCRIPT);
+                    File script = File.createTempFile("pavo-fan-watchdog-", ".sh", cache);
                     copyScript(app.getAssets(), script);
                     touch(new File(cache, BEAT));
                     touch(new File(cache, ARMED));
@@ -54,8 +54,15 @@ final class FanWatchdog {
                         if (generation != armGeneration) return;
                     }
                     if (!PServer.available()) return;
-                    PServer.run("cd " + cache.getAbsolutePath() + "; nohup sh " + SCRIPT
-                            + " " + cache.getAbsolutePath() + " " + STALE_SEC
+                    // Make sure the context-aware profile probe has run before
+                    // reading the fan directory; a null-context early call can
+                    // race ahead of the launcher and miss hwmon.
+                    DeviceProfile.get(app);
+                    String fanDir = PerfTuner.fanDirPath();
+                    PServer.run("cd " + shellQuote(cache.getAbsolutePath())
+                            + "; nohup sh " + shellQuote(script.getAbsolutePath())
+                            + " " + shellQuote(cache.getAbsolutePath()) + " " + STALE_SEC
+                            + (fanDir.isEmpty() ? "" : " " + shellQuote(fanDir))
                             + " </dev/null >/dev/null 2>&1 &");
                 } catch (Throwable ignored) {
                 }
@@ -92,6 +99,10 @@ final class FanWatchdog {
     private static void touch(File f) throws Exception {
         if (!f.exists()) f.createNewFile();
         f.setLastModified(System.currentTimeMillis());
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
     }
 
     private static void copyScript(AssetManager assets, File out) throws Exception {

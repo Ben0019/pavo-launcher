@@ -64,7 +64,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
 
     private DeviceHealthStore store;
-    private DeviceHealthReader.Snapshot snap;
+    private volatile DeviceHealthReader.Snapshot snap;
     private BatteryPackView batteryView;
     private TextView levelText;
     private TextView levelSub;
@@ -335,7 +335,9 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
 
     @Override
     protected void onDestroy() {
-        worker.shutdownNow();
+        // Charge transitions run on the app-scoped controller queue now; let
+        // any remaining read-only activity work finish instead of dropping it.
+        worker.shutdown();
         main.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
@@ -705,7 +707,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
                 store.setLimitPercent(pct);
                 limitValue.setText(pct + "%");
                 if (store.limitEnabled() && pct < 100) {
-                    BatteryGuardService.start(DeviceHealthActivity.this);
+                    BatteryGuardService.armIfNeeded(DeviceHealthActivity.this);
                 }
                 limitHint.setText(pct >= 100
                         ? Loc.s(DeviceHealthActivity.this, "No ceiling: the battery charges to full.")
@@ -725,10 +727,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
                 }
                 if (!store.limitEnabled()) {
                     store.setLimitEnabled(true);
-                    BatteryGuardService.start(DeviceHealthActivity.this);
-                    if (snap != null && snap.level >= store.limitPercent()) {
-                        DeviceHealthController.setSeparation(DeviceHealthActivity.this, true);
-                    }
+                    BatteryGuardService.armIfNeeded(DeviceHealthActivity.this);
                     syncChips();
                 }
             }
@@ -750,12 +749,7 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
         sepChip.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                boolean on = !(snap != null && snap.separated);
-                if (store.autoSeparation()) {
-                    store.setAutoSeparation(false);
-                    BatteryGuardService.stop(DeviceHealthActivity.this);
-                }
-                store.setSeparated(on);
+                boolean on = !store.separated();
                 applySeparation(on, true);
                 syncChips();
             }
@@ -785,8 +779,11 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
             public void onClick(View v) {
                 boolean on = !store.autoSeparation();
                 store.setAutoSeparation(on);
-                if (on) BatteryGuardService.start(DeviceHealthActivity.this);
-                else BatteryGuardService.stop(DeviceHealthActivity.this);
+                if (on) {
+                    BatteryGuardService.start(DeviceHealthActivity.this);
+                } else if (!store.limitEnabled() || store.limitPercent() >= 100) {
+                    BatteryGuardService.stop(DeviceHealthActivity.this);
+                }
                 syncChips();
                 if (on) {
                     toast(Loc.s(DeviceHealthActivity.this, "Automatic separation at ")
@@ -1186,8 +1183,10 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
 
         updateLimitTexts();
         serverState.setText(s.pserver
-                ? Loc.s(this, "PServer ready  ·  privileged battery controls")
-                : Loc.s(this, "PServer unavailable  ·  read-only battery data"));
+                ? (PServer.isRootFallback()
+                        ? Loc.s(this, "Root ready  ·  privileged battery controls")
+                        : Loc.s(this, "PServer ready  ·  privileged battery controls"))
+                : Loc.s(this, "PServer/root unavailable  ·  read-only battery data"));
 
         if (initialSync) {
             initialSync = false;
@@ -1219,10 +1218,11 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
                         : Loc.s(this, "Off \u00b7 slide to set a ceiling."))
                 : String.format(Loc.displayLocale(DeviceHealthActivity.this),
                         Loc.s(this, "Stops charging at %d%% and runs from the cable."), pct));
+        int shownLevel = snap != null && snap.level >= 0 ? snap.level : pct;
         limitNode.setText(!on ? Loc.s(this, "Charge limit off")
                 : snap != null && snap.separated
                         ? String.format(Loc.displayLocale(DeviceHealthActivity.this),
-                                Loc.s(this, "Charge separation active \u00b7 holding %d%%"), pct)
+                                Loc.s(this, "Charge separation active \u00b7 holding %d%%"), shownLevel)
                         : String.format(Loc.displayLocale(DeviceHealthActivity.this),
                                 Loc.s(this, "Guard armed \u00b7 stops at %d%%"), pct));
     }
@@ -1231,9 +1231,9 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
         if (limitChip == null) return;
         setChip(limitChip, store.limitEnabled() && store.limitPercent() < 100, accent());
         updateLimitTexts();
-        setChip(sepChip, snap != null && snap.separated, AMBER);
+        setChip(sepChip, store.separated(), AMBER);
         setChip(autoChip, store.autoSeparation(), accent());
-        sepChip.setEnabled(!store.autoSeparation() || (snap != null && snap.separated));
+        sepChip.setEnabled(true);
         autoHint.setText(store.autoSeparation()
                 ? Loc.s(this, "Active while charging · target ") + store.autoLevel() + "%"
                 : Loc.s(this, "Enables separation automatically when charging reaches this level."));
@@ -1249,80 +1249,58 @@ public final class DeviceHealthActivity extends PavoGlassActivity {
     private void applyLimit(boolean enabled, boolean feedback) {
         applying = true;
         final int pct = store.limitPercent();
-        worker.execute(new Runnable() {
-            @Override
-            public void run() {
-                // The Odin only offers a fixed 80% hardware threshold, so an
-                // arbitrary ceiling is held by the guard switching the charge
-                // path to separation at the requested level.
-                boolean ok = true;
-                if (enabled && pct < 100 && snap != null && snap.plugged
-                        && snap.level >= pct) {
-                    ok = DeviceHealthController.setSeparation(
-                            DeviceHealthActivity.this, true).ok;
-                }
-                if (!enabled) {
-                    if (!store.autoSeparation()) {
-                        if (!store.separated()) {
-                            DeviceHealthController.setSeparation(
-                                    DeviceHealthActivity.this, false);
-                        }
-                        BatteryGuardService.stop(DeviceHealthActivity.this);
-                    }
-                } else if (pct < 100) {
-                    BatteryGuardService.start(DeviceHealthActivity.this);
-                } else if (!store.autoSeparation()) {
-                    BatteryGuardService.stop(DeviceHealthActivity.this);
-                }
-                final boolean success = ok;
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        applying = false;
-                        if (!success && store.limitEnabled()) {
-                            store.setLimitEnabled(false);
-                            syncChips();
-                        }
-                        if (feedback) {
-                            toast(!enabled ? Loc.s(DeviceHealthActivity.this, "Charge limit off")
-                                    : pct >= 100
-                                            ? Loc.s(DeviceHealthActivity.this,
-                                                    "Charge limit at 100% · charges to full")
-                                            : String.format(Loc.displayLocale(DeviceHealthActivity.this),
-                                                    Loc.s(DeviceHealthActivity.this,
-                                                            "Charge limit at %d%% · running from the cable once reached"),
-                                                    pct));
-                        }
-                        main.removeCallbacks(poll);
-                        main.post(poll);
-                    }
-                });
+        if (!enabled) {
+            if (!store.autoSeparation()) {
+                BatteryGuardService.stop(this);
+            } else {
+                BatteryGuardService.armIfNeeded(this);
             }
-        });
+        } else if (pct < 100) {
+            BatteryGuardService.armIfNeeded(this);
+        } else if (!store.autoSeparation()) {
+            BatteryGuardService.stop(this);
+        }
+        applying = false;
+        if (feedback) {
+            toast(!enabled ? Loc.s(DeviceHealthActivity.this, "Charge limit off")
+                    : pct >= 100
+                            ? Loc.s(DeviceHealthActivity.this,
+                                    "Charge limit at 100% · charges to full")
+                            : String.format(Loc.displayLocale(DeviceHealthActivity.this),
+                                    Loc.s(DeviceHealthActivity.this,
+                                            "Charge limit at %d%% · running from the cable once reached"),
+                                    pct));
+        }
+        main.removeCallbacks(poll);
+        main.post(poll);
     }
 
-    private void applySeparation(boolean enabled, boolean feedback) {
+    private void applySeparation(final boolean enabled, final boolean feedback) {
+        if (enabled) {
+            // Manual separation takes over from the automatic rules. A running
+            // guard sees no active rule and stops without releasing this manual
+            // request.
+            if (store.autoSeparation()) store.setAutoSeparation(false);
+            if (store.limitEnabled()) store.setLimitEnabled(false);
+        }
+        store.setSeparated(enabled);
         applying = true;
-        worker.execute(new Runnable() {
-            @Override
-            public void run() {
-                final DeviceHealthController.Result r =
-                        DeviceHealthController.setSeparation(DeviceHealthActivity.this, enabled);
-                main.post(new Runnable() {
+        DeviceHealthController.requestSeparation(this, enabled,
+                new DeviceHealthController.Callback() {
                     @Override
-                    public void run() {
+                    public void onResult(DeviceHealthController.Result r) {
                         applying = false;
                         if (!r.ok) {
-                            store.setSeparated(snap != null && snap.separated);
-                            syncChips();
+                            // Roll the preference back to the opposite of the
+                            // failed request so it cannot stay armed on paper.
+                            store.setSeparated(!enabled);
                         }
                         if (feedback) toast(r.message);
+                        syncChips();
                         main.removeCallbacks(poll);
                         main.post(poll);
                     }
                 });
-            }
-        });
     }
 
     private String statusLabel(DeviceHealthReader.Snapshot s) {

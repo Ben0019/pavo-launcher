@@ -7,7 +7,6 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -17,9 +16,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Keeps automatic charge separation working while the Device Health app is closed.
- * The battery is allowed to charge normally until the configured level, then the
- * vendor charging path is restricted and the device runs from the charger.
+ * Keeps charge limiting / automatic separation working while Device Health is
+ * closed. All hardware reads and writes happen on the worker thread; the main
+ * looper only updates notifications and toasts.
  */
 public final class BatteryGuardService extends Service {
     private static final String CHANNEL = "aurora_device_health_guard_v3";
@@ -27,14 +26,29 @@ public final class BatteryGuardService extends Service {
     private static final long POLL_MS = 5000L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "PavoChargeGuard");
+        t.setDaemon(true);
+        return t;
+    });
     private PowerManager.WakeLock wakeLock;
     private boolean wakeLockHeld;
     private DeviceHealthStore store;
-    private boolean autoApplied;
     private boolean polling;
+    private boolean pollInFlight;
+    private volatile int generation;
     private int unpluggedPolls;
     private String lastStatus;
+    private String lastToast = "";
+
+    private static final class GuardOutcome {
+        boolean stop;
+        boolean wakeHold;
+        String statusTitle;
+        String statusText;
+        String toastKey;
+        String toastSuffix;
+    }
 
     static void start(Context c) {
         if (c == null) return;
@@ -45,15 +59,43 @@ public final class BatteryGuardService extends Service {
         }
     }
 
-    /** Start the guard whenever any charge rule is active, not only auto separation. */
+    /**
+     * Reconcile the guard with the persisted rules. Called from onResume,
+     * Setup/Feature toggles and boot receivers.
+     */
     static void armIfNeeded(Context c) {
         if (c == null) return;
         try {
-            DeviceHealthStore store = new DeviceHealthStore(c);
-            if (targetLevel(store) < 0) return;
-            start(c);
+            final Context app = c.getApplicationContext();
+            DeviceHealthStore store = new DeviceHealthStore(app);
+            boolean migrated = false;
+            try {
+                migrated = store.migrateSafeChargeRules();
+            } catch (Throwable ignored) {
+            }
+            if (migrated) {
+                store.clearSeparated();
+                store.setGuardSeparated(false);
+                DeviceHealthController.requestResetForSafety(app, true);
+                return;
+            }
+            if (targetLevel(store) >= 0) {
+                start(c);
+                return;
+            }
+            stop(c);
+            if (!store.separated()) {
+                if (store.guardSeparated()) store.setGuardSeparated(false);
+                DeviceHealthController.requestResetForSafety(app, true);
+            }
         } catch (Throwable ignored) {
         }
+    }
+
+    /** Idempotent safety cleanup/release through the serialized controller. */
+    static void releaseInBackground(final Context c, final boolean force) {
+        if (c == null) return;
+        DeviceHealthController.requestResetForSafety(c.getApplicationContext(), true);
     }
 
     static void stop(Context c) {
@@ -82,23 +124,23 @@ public final class BatteryGuardService extends Service {
         if (store == null) store = new DeviceHealthStore(this);
         int target = targetLevel(store);
         boolean idle = target < 0;
-        // startForegroundService() requires startForeground() even when the
-        // guard has nothing to do; stopping first makes Android kill the app
-        // five seconds later.
-        // startForegroundService() may have been used even if accessibility
-        // connected in the meantime; always satisfy the contract or Android
-        // kills the whole process (taking the RGB service with it).
         startForeground(NOTIFICATION_ID, notification(
                 idle ? "Charge guard" : store.limitEnabled()
                         && (target == store.limitPercent() || !store.autoSeparation())
                         ? "Charge limit" : "Automatic charge separation",
                 idle ? "Nothing to do" : target + "%"));
-        // Keep the foreground contract while starting, then drop the row once
-        // another Pavo service is foreground. The process (and the partial
-        // wake lock) stays alive, so the 5 s poll keeps working with the
-        // display off without a permanent charge-guard notification.
         if (idle) {
             setWakeLock(false);
+            boolean manual = store.separated();
+            boolean owned = store.guardSeparated();
+            if (!manual) {
+                if (owned) store.setGuardSeparated(false);
+                DeviceHealthController.requestResetForSafety(
+                        getApplicationContext(), true);
+            } else {
+                // Manual separation is not owned by this guard service.
+                if (owned) store.setGuardSeparated(false);
+            }
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -114,30 +156,36 @@ public final class BatteryGuardService extends Service {
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
-            if (!polling) return;
+            if (!polling || pollInFlight) return;
+            pollInFlight = true;
+            final int gen = generation;
             worker.execute(new Runnable() {
                 @Override
                 public void run() {
-                    // Heal a fan/performance pairing left by the charger or an
-                    // older build: the firmware's fan tile crashes SystemUI on
-                    // the next refresh when the two disagree.
-                    PerfTuner.repairFanMode(BatteryGuardService.this);
-                    final DeviceHealthReader.Snapshot snap = DeviceHealthReader.read(BatteryGuardService.this);
-                    final int threshold = targetLevel(store);
+                    final GuardOutcome out = new GuardOutcome();
+                    try {
+                        runGuardTick(out);
+                    } catch (Throwable t) {
+                        android.util.Log.w("BatteryGuard", "guard poll failed", t);
+                    }
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (threshold < 0) {
+                            pollInFlight = false;
+                            if (!polling || gen != generation) return;
+                            if (out.stop) {
                                 setWakeLock(false);
-                                if (!store.separated()) {
-                                    DeviceHealthController.setSeparation(
-                                            BatteryGuardService.this, false);
-                                }
                                 stopSelf();
                                 return;
                             }
-                            apply(snap, threshold);
-                            main.postDelayed(poll, POLL_MS);
+                            setWakeLock(out.wakeHold);
+                            if (out.statusTitle != null) {
+                                updateStatus(out.statusTitle, out.statusText);
+                            }
+                            if (out.toastKey != null) {
+                                toastState(out.toastKey, out.toastSuffix);
+                            }
+                            if (polling) main.postDelayed(poll, POLL_MS);
                         }
                     });
                 }
@@ -145,54 +193,99 @@ public final class BatteryGuardService extends Service {
         }
     };
 
+    /** Runs entirely on the guard worker thread. */
+    private void runGuardTick(GuardOutcome out) {
+        // Heal a fan/performance pairing left by the charger or an older build.
+        PerfTuner.repairFanMode(this);
+        DeviceHealthReader.Snapshot snap = DeviceHealthReader.read(this);
+        int threshold = targetLevel(store);
+        if (threshold < 0) {
+            boolean manual = store.separated();
+            boolean owned = store.guardSeparated();
+            if (!manual && (owned || snap.separated
+                    || DeviceHealthController.isSeparated(this))) {
+                DeviceHealthController.Result r =
+                        DeviceHealthController.setSeparation(this, false);
+                if (r.ok) store.setGuardSeparated(false);
+            } else if (manual) {
+                // Manual separation is owned by the user, not the guard.
+                if (owned) store.setGuardSeparated(false);
+            }
+            out.stop = true;
+            out.wakeHold = false;
+            return;
+        }
+        out.wakeHold = snap.plugged;
+        if (snap.level < 0) return;
+
+        if (snap.plugged) unpluggedPolls = 0;
+        else unpluggedPolls++;
+        boolean atLimit = snap.plugged && snap.level >= threshold;
+        boolean release = unpluggedPolls >= 3 || snap.level <= threshold - 3;
+        boolean manual = store.separated();
+        boolean owned = store.guardSeparated();
+
+        if (atLimit) {
+            if (snap.separated) {
+                if (!owned && !manual) {
+                    // Adopt a separation left by a previous process so the
+                    // limit can release it later.
+                    store.setGuardSeparated(true);
+                }
+                out.statusTitle = "Charge separation active";
+                out.statusText = snap.level + "%";
+            } else {
+                android.util.Log.i("BatteryGuard", "separating at "
+                        + snap.level + "% (target " + threshold + "%)");
+                DeviceHealthController.Result r =
+                        DeviceHealthController.setSeparation(this, true);
+                if (r.ok) {
+                    store.setGuardSeparated(true);
+                    out.statusTitle = "Charge separation active";
+                    out.statusText = snap.level + "%";
+                    out.toastKey = "Charge separation active";
+                    out.toastSuffix = " · " + snap.level + "%";
+                } else {
+                    out.statusTitle = "Charge separation unavailable";
+                    out.statusText = snap.level + "%";
+                    out.toastKey = "Charge separation unavailable";
+                    out.toastSuffix = "";
+                }
+            }
+            return;
+        }
+
+        if (release) {
+            boolean shouldRelease = owned
+                    || (!manual && (snap.separated || unpluggedPolls >= 3));
+            if (shouldRelease) {
+                if (unpluggedPolls >= 3) {
+                    android.util.Log.i("BatteryGuard", "cable removed; releasing separation");
+                }
+                DeviceHealthController.Result r =
+                        DeviceHealthController.setSeparation(this, false);
+                if (r.ok) {
+                    store.setGuardSeparated(false);
+                    out.statusTitle = "Charging normally";
+                    out.statusText = threshold + "%";
+                    out.toastKey = "Charging normally";
+                    out.toastSuffix = " · " + threshold + "%";
+                }
+            }
+        }
+    }
+
     /** Lowest active charge ceiling, or -1 when neither guard is on. */
     static int targetLevel(DeviceHealthStore store) {
         int target = Integer.MAX_VALUE;
         if (store.limitEnabled() && store.limitPercent() < 100) {
             target = store.limitPercent();
         }
-        if (store.autoSeparation()) target = Math.min(target, store.autoLevel());
+        if (store.autoSeparation() && store.autoLevel() < 100) {
+            target = Math.min(target, store.autoLevel());
+        }
         return target == Integer.MAX_VALUE ? -1 : target;
     }
-
-    private void apply(DeviceHealthReader.Snapshot snap, int threshold) {
-        if (snap.level < 0) return;
-        // The main looper cannot run while the CPU is suspended. Hold a
-        // partial wake lock only while charging, so the 5 s guard survives
-        // display-off and deep sleep without draining the battery outdoors.
-        setWakeLock(snap.plugged);
-        // Debounce cable loss: separation itself flips some charger nodes for a
-        // moment, and releasing on the first bad sample lets the battery creep up.
-        if (snap.plugged) unpluggedPolls = 0;
-        else unpluggedPolls++;
-        boolean atLimit = snap.plugged && snap.level >= threshold;
-        boolean release = unpluggedPolls >= 3 || snap.level <= threshold - 3;
-        if (atLimit && snap.separated) {
-            if (!autoApplied) android.util.Log.i("BatteryGuard", "separation holding at " + snap.level + "%");
-            autoApplied = true;
-            updateStatus("Charge separation active", snap.level + "%");
-        } else if (atLimit && !snap.separated) {
-            android.util.Log.i("BatteryGuard", "separating at " + snap.level + "% (target " + threshold + "%)");
-            DeviceHealthController.Result r = DeviceHealthController.setSeparation(this, true);
-            if (r.ok) {
-                autoApplied = true;
-                updateStatus("Charge separation active", snap.level + "%");
-                toastState("Charge separation active", " · " + snap.level + "%");
-            } else {
-                updateStatus("Charge separation unavailable", snap.level + "%");
-                toastState("Charge separation unavailable", "");
-            }
-        } else if (release && (autoApplied || (snap.separated && !snap.plugged))) {
-            if (unpluggedPolls >= 3) android.util.Log.i("BatteryGuard", "cable removed; releasing separation");
-            DeviceHealthController.Result r = DeviceHealthController.setSeparation(this, false);
-            if (r.ok) {
-                autoApplied = false;
-                updateStatus("Charging normally", threshold + "%");
-                toastState("Charging normally", " · " + threshold + "%");
-            }
-        }
-    }
-
 
     private void updateStatus(String title, String text) {
         String value = title + "|" + text;
@@ -216,22 +309,13 @@ public final class BatteryGuardService extends Service {
         }
     }
 
-    private String lastToast = "";
-
     private void toastState(String key, String suffix) {
-        // Translate the key first: whole sentences with a level appended would
-        // miss the catalogue and fall back to English.
         final String text = Loc.s(this, key) + (suffix == null ? "" : suffix);
         if (text.equals(lastToast)) return;
         lastToast = text;
-        main.post(new Runnable() {
-            @Override
-            public void run() {
-                android.util.Log.i("BatteryGuard", "toast: " + text);
-                android.widget.Toast.makeText(getApplicationContext(), text,
-                        android.widget.Toast.LENGTH_SHORT).show();
-            }
-        });
+        android.util.Log.i("BatteryGuard", "toast: " + text);
+        android.widget.Toast.makeText(getApplicationContext(), text,
+                android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private void createChannel() {
@@ -262,12 +346,18 @@ public final class BatteryGuardService extends Service {
 
     @Override
     public void onDestroy() {
+        generation++;
         polling = false;
+        pollInFlight = false;
         setWakeLock(false);
         main.removeCallbacksAndMessages(null);
-        if (autoApplied) {
-            DeviceHealthController.setSeparation(this, false);
-            autoApplied = false;
+        boolean manual = store != null && store.separated();
+        boolean owned = store != null && store.guardSeparated();
+        if (store != null && owned) store.setGuardSeparated(false);
+        // Never block the main thread; the serialized controller releases the
+        // hardware. A manual separation remains the user's request.
+        if (!manual) {
+            DeviceHealthController.requestSeparation(getApplicationContext(), false, null);
         }
         worker.shutdownNow();
         super.onDestroy();

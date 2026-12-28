@@ -32,6 +32,9 @@ final class RgbControl {
     private static final String ENABLE_RIGHT = "/sys/class/sn3112r/led/enable";
     private static final String COLOR_LEFT = "/sys/class/sn3112l/led/brightness";
     private static final String COLOR_RIGHT = "/sys/class/sn3112r/led/brightness";
+    private static final String HTR_LEFT = "/sys/class/leds/left:stick";
+    private static final String HTR_RIGHT = "/sys/class/leds/right:stick";
+    private static final int HTR_ZONES = 4;
 
     // AYN and Retroid share the vendor com.ro.* settings service.  These keys
     // are confirmed on the Odin 3 and Retroid Pocket 6 and let the firmware
@@ -43,7 +46,7 @@ final class RgbControl {
 
     private static volatile boolean writeFailed;
     private static volatile Boolean settingsPresent;
-    private static volatile Boolean sysfsPresent;
+    private static volatile int sysfsKind = -1; // 0 none, 1 SN3112, 2 HTR3212
     private static String lastEnabled;
     private static String lastColorPair;
     private static long lastSettingsAt;
@@ -54,12 +57,96 @@ final class RgbControl {
 
     private RgbControl() {}
 
-    private static boolean sysfsAvailable() {
-        Boolean cached = sysfsPresent;
-        if (cached != null) return cached;
-        boolean ok = new File(ENABLE_LEFT).exists() || new File(ENABLE_RIGHT).exists()
+    private static int sysfsKind() {
+        int kind = sysfsKind;
+        if (kind >= 0) return kind;
+        boolean sn = new File(ENABLE_LEFT).exists() || new File(ENABLE_RIGHT).exists()
                 || new File(COLOR_LEFT).exists() || new File(COLOR_RIGHT).exists();
-        sysfsPresent = ok;
+        boolean htr = new File(HTR_LEFT + ":0").exists()
+                || new File(HTR_RIGHT + ":0").exists();
+        if (!htr) {
+            File[] leds = new File("/sys/class/leds").listFiles();
+            if (leds != null) {
+                for (File f : leds) {
+                    String n = f.getName();
+                    if (n.startsWith("left:stick:") || n.startsWith("right:stick:")) {
+                        htr = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!sn && !htr && PServer.available()) {
+            String out = PServer.exec("test -d /sys/class/leds/left:stick:0"
+                    + " && echo htr3212 2>/dev/null", 700L);
+            if (out != null && out.contains("htr3212")) htr = true;
+        }
+        kind = sn ? 1 : htr ? 2 : 0;
+        sysfsKind = kind;
+        return kind;
+    }
+
+    private static boolean sysfsAvailable() {
+        return sysfsKind() != 0;
+    }
+
+    static boolean htr3212() {
+        return sysfsKind() == 2;
+    }
+
+    private static String htrSetCommand(String side, int color, int brightness, boolean on) {
+        int r = 0, g = 0, b = 0;
+        if (on) {
+            float scale = Math.max(0f, Math.min(1f, brightness / 100f));
+            r = Math.round(Color.red(color) * scale);
+            g = Math.round(Color.green(color) * scale);
+            b = Math.round(Color.blue(color) * scale);
+        }
+        return "L=" + side + "; for i in 0 1 2 3; do d=${L}:$i; "
+                + "echo '" + r + " " + g + " " + b + "' > $d/multi_intensity; "
+                + "echo " + (on ? 255 : 0) + " > $d/brightness; done";
+    }
+
+    private static String htrEnableCommand(String side, boolean on) {
+        return "L=" + side + "; for i in 0 1 2 3; do "
+                + "echo " + (on ? 255 : 0) + " > ${L}:$i/brightness; done";
+    }
+
+    private static boolean htrWrite(String side, String cmd) {
+        if (PServer.available() && PServer.run(cmd)) return true;
+        // Direct fallback for ROMs that allow the app to write these nodes.
+        boolean ok = true;
+        int brightness = cmd.contains("echo 255") ? 255 : 0;
+        for (int i = 0; i < HTR_ZONES; i++) {
+            String base = side + ":" + i;
+            if (cmd.contains("multi_intensity")) {
+                int a = cmd.indexOf("echo '") + 6;
+                int z = cmd.indexOf("'", a);
+                if (a >= 6 && z > a) {
+                    ok &= direct(base + "/multi_intensity", cmd.substring(a, z));
+                }
+            }
+            ok &= direct(base + "/brightness", String.valueOf(brightness));
+        }
+        return ok;
+    }
+
+    private static boolean htrSet(String side, int color, int brightness, boolean on) {
+        return htrWrite(side, htrSetCommand(side, color, brightness, on));
+    }
+
+    private static boolean htrEnable(String side, boolean on) {
+        return htrWrite(side, htrEnableCommand(side, on));
+    }
+
+    private static boolean htrApply(int leftColor, int rightColor, int brightness,
+                                    boolean left, boolean right) {
+        boolean ok = true;
+        if (left) ok &= htrSet(HTR_LEFT, leftColor, brightness, true);
+        else ok &= htrEnable(HTR_LEFT, false);
+        if (right) ok &= htrSet(HTR_RIGHT, rightColor, brightness, true);
+        else ok &= htrEnable(HTR_RIGHT, false);
+        writeFailed = !ok;
         return ok;
     }
 
@@ -140,7 +227,8 @@ final class RgbControl {
 
     static String transportLabel() {
         if (writeFailed) return "OFFLINE";
-        return PServer.available() ? "PSERVER" : "DIRECT";
+        if (PServer.available()) return PServer.isRootFallback() ? "ROOT" : "PSERVER";
+        return "DIRECT";
     }
 
     static boolean isWorking() {
@@ -148,6 +236,11 @@ final class RgbControl {
     }
 
     static boolean setEnabled(boolean left, boolean right) {
+        if (htr3212()) {
+            boolean ok = htrEnable(HTR_LEFT, left) && htrEnable(HTR_RIGHT, right);
+            writeFailed = !ok;
+            return ok;
+        }
         boolean ok = false;
         if (sysfsAvailable()) {
             ok = writeTwo(ENABLE_LEFT, left ? "1" : "0",
@@ -159,6 +252,7 @@ final class RgbControl {
     }
 
     static boolean applyColors(int color, int brightness, boolean left, boolean right) {
+        if (htr3212()) return htrApply(color, color, brightness, left, right);
         boolean ok = false;
         if (sysfsAvailable()) {
             float scale = Math.max(0f, Math.min(1f, brightness / 100f));
@@ -182,6 +276,7 @@ final class RgbControl {
      */
     static boolean applyColorsLR(int leftColor, int rightColor, int brightness,
                                  boolean left, boolean right) {
+        if (htr3212()) return htrApply(leftColor, rightColor, brightness, left, right);
         boolean ok = false;
         if (sysfsAvailable()) {
             float scale = Math.max(0f, Math.min(1f, brightness / 100f));
@@ -216,6 +311,7 @@ final class RgbControl {
      *  transport if the kernel rejects the write. */
     static boolean applyColorsFast(int color, int brightness,
                                    boolean left, boolean right) {
+        if (htr3212()) return htrApply(color, color, brightness, left, right);
         if (!sysfsAvailable()) {
             return applyColorsSettings(color, color, brightness, left, right);
         }
@@ -238,6 +334,7 @@ final class RgbControl {
 
     /** Direct-write enable for the animation loop. */
     static boolean setEnabledFast(boolean left, boolean right) {
+        if (htr3212()) return setEnabled(left, right);
         if (!sysfsAvailable()) return setEnabledSettings(left, right);
         boolean ok = true;
         if (left) ok &= directFast(ENABLE_LEFT, "1");
@@ -296,6 +393,10 @@ final class RgbControl {
      */
     static void wakeApply(int leftColor, int rightColor, int brightness,
                           boolean left, boolean right) {
+        if (htr3212()) {
+            htrApply(leftColor, rightColor, brightness, left, right);
+            return;
+        }
         if (!sysfsAvailable()) {
             applyColorsSettings(leftColor, rightColor, brightness, left, right);
             return;
@@ -343,6 +444,10 @@ final class RgbControl {
     /** Wake path for animated modes: restore the enable only, so the first
      *  animation frame paints the colour instead of flashing the saved base. */
     static void wakeEnable(boolean left, boolean right) {
+        if (htr3212()) {
+            setEnabled(left, right);
+            return;
+        }
         if (!sysfsAvailable()) {
             setEnabledSettings(left, right);
             return;

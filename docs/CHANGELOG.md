@@ -2,6 +2,34 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.58 — 28 Dec 2026
+
+### Charging safety
+
+- Charge limit and charge separation now verify every change, recover cleanly after reboots, unplugging, app restarts and rapid toggling, and can no longer leave the device connected without charging.
+- Charge rules are excluded from setup backups and reset safely after an update.
+
+### Performance and battery
+
+- Home screen and app drawer now settle to single-digit idle CPU usage, with animations and background polling pausing when idle.
+- Performance HUD CPU/GPU readings are much steadier, no longer flicker to dashes, and FPS is only sampled for games.
+
+### Shortcuts and overlays
+
+- Quick Controls handle now stays available when accessibility is off, the slide in/out animation is smooth, and Overlay & Drawer reports LIVE while the HUD is hidden for its own screen.
+- Z/C controller shortcuts no longer activate the app under the cursor.
+
+### Hardware support
+
+- RGB lighting now works with HTR3212 stick LEDs.
+- Fan Control's STOCK mode cleanly hands the fan to the system, fan presets are calibrated correctly, and mainline hwmon fan controllers are supported.
+- Performance Tuner STOCK returns CPU/GPU clocks to the system and pauses while another tuner owns the clocks.
+- Privileged controls now fall back to KernelSU/Magisk root when firmware PServer is unavailable.
+
+### Fixes
+
+- Fixed dock apps and the drawer button missing or tiny after a cold start.
+
 ## 1.0.55 — 16 Dec 2026
 
 ### First-time setup and defaults

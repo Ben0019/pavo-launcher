@@ -45,6 +45,7 @@ final class GlassPanel extends LinearLayout {
     private final int[] location = new int[2];
 
     private ValueAnimator liquidAnim;
+    private boolean liquidPaused;
     private float liquidT;
     private float surfaceAlpha = 1f;
     private boolean clearGlass;
@@ -116,8 +117,24 @@ final class GlassPanel extends LinearLayout {
         else stopLiquid();
     }
 
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility == View.VISIBLE) startLiquid();
+        else stopLiquid();
+    }
+
+    void setLiquidPaused(boolean paused) {
+        liquidPaused = paused;
+        if (paused) stopLiquid();
+        else if (isAttachedToWindow() && getWindowVisibility() == View.VISIBLE
+                && getVisibility() == View.VISIBLE) startLiquid();
+    }
+
     private void startLiquid() {
-        if (frosted || liquidAnim != null) return;
+        if (frosted || liquidPaused || liquidAnim != null) return;
+        if (!isAttachedToWindow() || getWindowVisibility() != View.VISIBLE
+                || getVisibility() != View.VISIBLE) return;
         liquidAnim = ValueAnimator.ofFloat(0f, 1f);
         liquidAnim.setDuration(16000);
         liquidAnim.setRepeatCount(ValueAnimator.INFINITE);

@@ -36,6 +36,7 @@ public final class PerAppTuneService extends Service {
     private boolean tickInFlight;
     private boolean nodesPrepared;
     private boolean lastApplyOk;
+    private boolean stockReleased;
     private String lastAppliedKey = "";
     private String lastNotificationText = "";
     private TuneStore store;
@@ -253,6 +254,15 @@ public final class PerAppTuneService extends Service {
 
     private boolean applyConfig(TuneConfig config, boolean full) {
         if (config == null) return false;
+        if (PerfProfiles.STOCK.equals(config.profile)) {
+            if (!stockReleased) {
+                stockReleased = true;
+                if (!nodesPrepared && PerfTuner.prepare()) nodesPrepared = true;
+                PerfTuner.releaseClocksToSystem(this);
+            }
+            return true;
+        }
+        stockReleased = false;
         if (!nodesPrepared) {
             if (!PerfTuner.prepare()) {
                 return false;

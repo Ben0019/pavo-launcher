@@ -14,6 +14,7 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 
@@ -29,8 +30,18 @@ final class PServer {
     private static final int WP_MAGIC = 0x57505331;
     private static final int WP_CMD_RUN = 1;
     private static final int WP_CMD_SELINUX_GET = 2;
+    private static final String[] SU_PATHS = {
+            "/system/bin/su", "/system/xbin/su", "/su/bin/su",
+            "/sbin/su", "/debug_ramdisk/su"
+    };
     private static IBinder binder;
     private static boolean wpserver;
+    private static boolean root;
+    private static String rootSu;
+    private static Process rootShell;
+    private static java.io.OutputStream rootShellIn;
+    private static long rootShellRetryAt;
+    private static final Object ROOT_LOCK = new Object();
     private static boolean checked;
     private static long checkedAt;
     /** A failed lookup must not disable every later write for the whole process. */
@@ -42,6 +53,7 @@ final class PServer {
         synchronized (PServer.class) {
             if (binder != null && binder.isBinderAlive()) return true;
             if (wpserver) return true;
+            if (root) return true;
             binder = null;
             long now = SystemClock.uptimeMillis();
             if (checked && now - checkedAt < RETRY_MS) return false;
@@ -59,7 +71,95 @@ final class PServer {
             binder = null;
             // Winplay OS uses the wpserver Unix-socket daemon instead of PServerBinder.
             wpserver = wpRequest(WP_CMD_SELINUX_GET, "", 1500L) != null;
-            return wpserver;
+            if (wpserver) return true;
+            // Rooted LineageOS/KernelSU/Magisk: keep PServer when present and
+            // use a root shell only when neither PServer transport is available.
+            root = rootExecutable();
+            return root;
+        }
+    }
+
+    /** Root fallback for devices without PServerBinder or wpserver (KernelSU/Magisk). */
+    private static boolean rootExecutable() {
+        if (rootSu == null) {
+            for (String path : SU_PATHS) {
+                try {
+                    File f = new File(path);
+                    if (f.isFile() && f.canExecute()) {
+                        rootSu = path;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (rootSu == null) return false;
+        // A su binary can exist on a device where root is denied. Only treat
+        // root as available when a bounded probe actually returns uid 0.
+        return probeRootSu(rootSu);
+    }
+
+    private static boolean probeRootSu(String su) {
+        Process process = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(su, "-c", "id -u");
+            pb.redirectErrorStream(true);
+            process = pb.start();
+            final InputStream in = process.getInputStream();
+            final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            Thread reader = new Thread(new Runnable() {
+                @Override public void run() {
+                    byte[] buf = new byte[256];
+                    try {
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            if (out.size() < 4096) out.write(buf, 0, n);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, "PavoSuProbe");
+            reader.setDaemon(true);
+            reader.start();
+            boolean finished;
+            try {
+                finished = process.waitFor(2500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                finished = false;
+            }
+            if (!finished) {
+                try {
+                    process.destroy();
+                    if (!process.waitFor(300L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        process.destroyForcibly();
+                    }
+                } catch (Throwable ignored) {
+                }
+                return false;
+            }
+            try {
+                reader.join(300L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            if (process.exitValue() != 0) return false;
+            String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            for (String line : text.split("\n")) {
+                if ("0".equals(line.trim())) return true;
+            }
+            return false;
+        } catch (Throwable ignored) {
+            if (process != null) {
+                try { process.destroyForcibly(); } catch (Throwable ignored2) {}
+            }
+            return false;
+        }
+    }
+
+    static boolean isRootFallback() {
+        synchronized (PServer.class) {
+            return root && (binder == null || !binder.isBinderAlive()) && !wpserver;
         }
     }
 
@@ -87,6 +187,9 @@ final class PServer {
                     }
                 }
                 if (binder != null) return false;
+                // The binder died mid-call: probe the remaining transports
+                // (wpserver, then root) instead of dropping the command.
+                if (available()) return run(command);
             }
         }
         if (wpserver) {
@@ -97,7 +200,137 @@ final class PServer {
                 checked = false;
             }
         }
+        if (root) return rootRun(command);
         return false;
+    }
+
+    private static boolean rootRun(String command) {
+        // Subshell: each command starts clean (no leaked cwd/vars) and a stray
+        // `exit` cannot kill the persistent root shell.
+        return rootWrite("( " + command + "\n)");
+    }
+
+    /** Sends one command line to the persistent root shell. Caller holds no lock. */
+    private static boolean rootWrite(String line) {
+        synchronized (ROOT_LOCK) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (!ensureRootShellLocked()) return false;
+                try {
+                    rootShellIn.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                    rootShellIn.flush();
+                    return true;
+                } catch (Throwable t) {
+                    closeRootShellLocked();
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean ensureRootShellLocked() {
+        if (rootShell != null && rootShell.isAlive() && rootShellIn != null) return true;
+        closeRootShellLocked();
+        long now = SystemClock.uptimeMillis();
+        if (now < rootShellRetryAt) return false;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(rootSu);
+            pb.redirectErrorStream(true);
+            final Process process = pb.start();
+            final java.io.InputStream drain = process.getInputStream();
+            Thread reader = new Thread(new Runnable() {
+                @Override public void run() {
+                    byte[] buf = new byte[4096];
+                    try {
+                        while (drain.read(buf) >= 0) {
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, "PavoRootShellDrain");
+            reader.setDaemon(true);
+            reader.start();
+            rootShell = process;
+            rootShellIn = new BufferedOutputStream(process.getOutputStream());
+            // Explicit PATH: KernelSU/Magisk su can start with a minimal env.
+            rootShellIn.write(("export PATH=/system/bin:/system/xbin:/system_ext/bin:"
+                    + "/vendor/bin:/product/bin:/sbin:/su/bin:/debug_ramdisk:$PATH\n")
+                    .getBytes(StandardCharsets.UTF_8));
+            rootShellIn.flush();
+            return true;
+        } catch (Throwable t) {
+            closeRootShellLocked();
+            rootShellRetryAt = now + 5000L;
+            return false;
+        }
+    }
+
+    private static void closeRootShellLocked() {
+        try {
+            if (rootShellIn != null) rootShellIn.close();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (rootShell != null) rootShell.destroy();
+        } catch (Throwable ignored) {
+        }
+        rootShellIn = null;
+        rootShell = null;
+    }
+
+    private static String rootExec(String command, long timeoutMs) {
+        Context context = appContext();
+        if (context == null) return "";
+        File cache = context.getCacheDir();
+        if (cache == null) return "";
+        File script = null;
+        File out = null;
+        File rc = null;
+        try {
+            // Fresh private temp files per call: no predictable root-executed
+            // cache path and concurrent exec calls cannot collide.
+            script = File.createTempFile("pavo-root-", ".sh", cache);
+            out = File.createTempFile("pavo-root-", ".out", cache);
+            rc = File.createTempFile("pavo-root-", ".rc", cache);
+            hardenPrivate(script);
+            hardenPrivate(out);
+            hardenPrivate(rc);
+            write(script, "#!/system/bin/sh\n" + command + "\n");
+            String line = "sh " + shellQuote(script.getAbsolutePath())
+                    + " > " + shellQuote(out.getAbsolutePath())
+                    + " 2>&1; echo $? > " + shellQuote(rc.getAbsolutePath());
+            if (!rootWrite(line)) return "";
+            long wait = Math.max(1500L,
+                    Math.min(300000L, timeoutMs <= 0 ? 900L : timeoutMs + 1000L));
+            long deadline = SystemClock.uptimeMillis() + wait;
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (rc.length() > 0) break;
+                try {
+                    Thread.sleep(15L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            return read(out);
+        } catch (Throwable t) {
+            return "";
+        } finally {
+            if (script != null) script.delete();
+            if (out != null) out.delete();
+            if (rc != null) rc.delete();
+        }
+    }
+
+    private static void hardenPrivate(File file) {
+        file.setReadable(false, false);
+        file.setWritable(false, false);
+        file.setExecutable(false, false);
+        file.setReadable(true, true);
+        file.setWritable(true, true);
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
     }
 
     /** Sends one framed request to the Winplay OS wpserver daemon. Null on transport failure. */
@@ -152,6 +385,8 @@ final class PServer {
                     checked = false;
                 }
             }
+            if (root) return rootExec(command, timeoutMs);
+            if (available()) return exec(command, timeoutMs);
             return "";
         }
         Context context = appContext();
@@ -248,7 +483,13 @@ final class PServer {
         synchronized (PServer.class) {
             binder = null;
             wpserver = false;
+            root = false;
+            rootSu = null;
             checked = false;
+        }
+        synchronized (ROOT_LOCK) {
+            closeRootShellLocked();
+            rootShellRetryAt = 0L;
         }
     }
 }

@@ -725,7 +725,9 @@ public final class TouchMapperActivity extends PavoGlassActivity {
     private void updateStatus() {
         if (pserverChip == null) return;
         boolean ready = PServer.available();
-        pserverChip.setText(ready ? "PSERVER READY" : "PSERVER OFFLINE");
+        boolean rootFallback = PServer.isRootFallback();
+        pserverChip.setText(ready ? (rootFallback ? "ROOT READY" : "PSERVER READY")
+                : "PSERVER OFFLINE");
         pserverChip.setTextColor(ready ? GREEN : 0xFFFF8A80);
         pserverChip.setBackground(Ui.rounded(ready ? 0x2669D98B : 0x26FF8A80,
                 dp(10), ready ? 0x5569D98B : 0x55FF8A80, dp(1)));

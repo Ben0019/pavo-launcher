@@ -373,7 +373,7 @@ public final class BenchmarkResultActivity extends PavoGlassActivity {
                 result.threads + " " + tr("THREADS"));
         addRow(content, "DURATION", String.format(Locale.US, tr("%.1f s"),
                 result.durationMs / 1000f), formatLength(result.lengthSec) + " " + tr("SET"));
-        addRow(content, "TUNING", result.tuneLabel(this), "PSERVER ONLY");
+        addRow(content, "TUNING", result.tuneLabel(this), "PRIVILEGED");
         addRow(content, "STATUS", result.completed ? "COMPLETE" : "STOPPED",
                 formatDate(result.timestamp));
 

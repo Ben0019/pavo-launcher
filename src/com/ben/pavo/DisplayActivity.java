@@ -1080,7 +1080,9 @@ public final class DisplayActivity extends PavoGlassActivity {
                         s.width, s.height, s.densityDpi, refreshInfo, hdrInfo)
                 : String.format(Loc.s(this, "%d × %d  ·  %s  ·  %d dpi  ·  %s  ·  %s"),
                         s.width, s.height, aspectInfo, s.densityDpi, refreshInfo, hdrInfo));
-        status.setText(root ? "PSERVER CONNECTED" : "PSERVER REQUIRED");
+        String connected = PServer.isRootFallback() ? "ROOT CONNECTED" : "PSERVER CONNECTED";
+        String required = PServer.isRootFallback() ? "ROOT REQUIRED" : "PSERVER REQUIRED";
+        status.setText(root ? connected : required);
         status.setTextColor(root ? GREEN : RED);
         status.setBackground(Ui.rounded(root ? 0x1816C784 : 0x22FF5C6C,
                 dp(10), root ? 0x4469D98B : 0x66FF8A80, dp(1)));
@@ -1152,7 +1154,7 @@ public final class DisplayActivity extends PavoGlassActivity {
         updating = false;
         setSystemEnabled(root);
         if (footerStatus != null) {
-            footerStatus.setText(root ? "PSERVER CONNECTED" : "PSERVER REQUIRED");
+            footerStatus.setText(root ? connected : required);
             footerStatus.setTextColor(root ? GREEN : RED);
         }
         if (!initialFocus) {

@@ -126,6 +126,19 @@ public final class PerfTuneService extends Service {
             new Prefs(this).setHoldMode(PerfTuner.currentMode(this));
         }
         Prefs prefs = new Prefs(this);
+        TuneConfig globalCfg = new TuneStore(this).global();
+        if (globalCfg == null || PerfProfiles.STOCK.equals(globalCfg.profile)) {
+            // Stock profile is system-owned; never hold Pavo stock caps.
+            io.execute(new Runnable() {
+                @Override
+                public void run() {
+                    PerfTuner.releaseClocksToSystem(PerfTuneService.this);
+                }
+            });
+            stopForeground(true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (!prefs.perfHoldEnabled() || !prefs.tunerServicesEnabled()) {
             stopForeground(true);
             stopSelf();
@@ -217,6 +230,10 @@ public final class PerfTuneService extends Service {
     /** @return {thermalHold} */
     private boolean[] applyOnce() {
         Prefs prefs = new Prefs(this);
+        TuneConfig gcfg = new TuneStore(this).global();
+        if (gcfg == null || PerfProfiles.STOCK.equals(gcfg.profile)) {
+            return new boolean[]{false, false};
+        }
         if (!prefs.perfHoldEnabled() || !prefs.tunerServicesEnabled()) {
             handler.post(new Runnable() {
                 @Override

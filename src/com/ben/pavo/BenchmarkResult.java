@@ -302,7 +302,7 @@ final class BenchmarkResult {
 
     String tuneLabel(android.content.Context c) {
         String fan = fanTune == -1 ? Loc.s(c, "QUIET")
-                : fanTune == -2 ? Loc.s(c, "SMART")
+                : fanTune == -2 ? Loc.s(c, "STOCK")
                 : fanTune == -3 ? Loc.s(c, "SPORT")
                 : fanTune == 0 ? Loc.s(c, "AUTO") : fanTune + "%";
         return "E " + cpuEffTune + "%  ·  P " + cpuTune + "%"

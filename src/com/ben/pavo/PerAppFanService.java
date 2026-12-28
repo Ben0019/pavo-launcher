@@ -211,18 +211,14 @@ public final class PerAppFanService extends Service {
         }
 
         String preset = FanCurve.presetCurve(prefs, profile.mode);
-        boolean smart = profile.mode == PerfTuner.FAN_SMART;
         boolean high = profile.mode == PerfTuner.FAN_HIGH;
         boolean hold = profile.mode == FanProfile.MODE_HOLD;
-        // SMART and HIGH must go through the duty controller too. Merely
-        // writing fan_mode=4 is a no-op when it is already 4, so a stale manual
-        // duty left by an earlier curve/profile or an external tuner kept the
-        // fan at full speed indefinitely.
-        if (profile.mode == FanProfile.MODE_CURVE || hold || smart || high || preset != null) {
+        // HIGH, HOLD and the low-noise presets go through the duty controller.
+        // STOCK (FAN_SMART) is system-owned, and CURVE is retired/migrated.
+        if (hold || high || preset != null) {
             String activeCurve = high ? FanCurve.flat(100)
-                    : smart ? FanCurve.SMART
                     : hold ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())
-                    : preset != null ? preset : profile.curve;
+                    : preset;
             if (!key.equals(lastKey)) {
                 lastKey = key;
                 lastCurveDuty = -1;
@@ -235,7 +231,7 @@ public final class PerAppFanService extends Service {
             temp = tempGuard.resolve(temp);
             curveController.setResponse(prefs.fanResponse());
             int duty = high ? 100 : curveController.next(activeCurve, temp,
-                    SystemClock.uptimeMillis(), smart, hold);
+                    SystemClock.uptimeMillis(), false, hold);
             // Same write path as the global loops: the vendor provider holds a
             // steady duty without the audible mode-switch ramp.
             if (duty >= 0) {
@@ -252,7 +248,10 @@ public final class PerAppFanService extends Service {
 
         if (!key.equals(lastKey) || !lastApplyOk
                 || PerfTuner.fanMode(this) != profile.mode) {
-            if (profile.mode == PerfTuner.FAN_MANUAL) {
+            if (profile.mode == PerfTuner.FAN_SMART) {
+                // STOCK: hand the fan back to the system.
+                PerfTuner.releaseFanToFirmware(this);
+            } else if (profile.mode == PerfTuner.FAN_MANUAL) {
                 PerfTuner.setFanManual(profile.manualPct);
             } else {
                 PerfTuner.setFanMode(this, profile.mode);

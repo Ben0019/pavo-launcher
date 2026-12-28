@@ -141,6 +141,10 @@ public final class OverlayActivity extends PavoGlassActivity {
     protected void onResume() {
         super.onResume();
         hideBars();
+        QuickPanelEdgeHandle.attach(this);
+        // Keep the HUD off this configuration screen, but the status stays LIVE
+        // because hiddenForBuiltinApp distinguishes this from a user-off overlay.
+        hidePerformanceOverlay();
         // The overlay and drawer can also be toggled from the controller
         // shortcuts while this screen is open; follow the stored state.
         prefListener = new SharedPreferences.OnSharedPreferenceChangeListener() {

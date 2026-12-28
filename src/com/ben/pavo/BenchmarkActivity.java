@@ -546,7 +546,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
                     }
                 }, null, false);
         fanSpeedValue = text("", 9.5f, TEXT, true);
-        fanModeButton = text("SMART", 7.3f, 0xE6FFFFFF, false);
+        fanModeButton = text("STOCK", 7.3f, 0xE6FFFFFF, false);
         fanModeButton.setGravity(Gravity.CENTER);
         fanModeButton.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
         fanModeButton.setIncludeFontPadding(false);
@@ -650,6 +650,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         header.addView(titles, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         boolean ps = PServer.available();
+        boolean rootFallback = ps && PServer.isRootFallback();
         resultsButton = text("RESULTS", 8f, 0xFF071015, true);
         resultsButton.setGravity(Gravity.CENTER);
         resultsButton.setPadding(dp(9), dp(4), dp(9), dp(4));
@@ -668,7 +669,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         resultLp.rightMargin = dp(6);
         header.addView(resultsButton, resultLp);
-        rootStatus = text(ps ? "PSERVER READY" : "READY", 8.5f,
+        rootStatus = text(ps ? (rootFallback ? "ROOT READY" : "PSERVER READY") : "READY", 8.5f,
                 ps ? 0xFF69D98B : 0xFFFFC857, true);
         rootStatus.setPadding(dp(8), dp(4), dp(8), dp(4));
         rootStatus.setBackground(Ui.rounded(0x18FFC857, dp(10), 0x44FFC857, dp(1)));
@@ -883,7 +884,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         stopFanHold();
         if (fanManual && fanPct <= 0) return;
         if (!fanManual) {
-            // SMART means "use the active fan curve". QUIET and SPORT map to
+            // STOCK means "leave the fan to the system/active fan policy". QUIET and SPORT map to
             // the firmware's own low/high curves instead of the old hardcoded
             // step table that fought the user's Fan Control setup.
             if (fanModeIndex == 1) return;
@@ -939,7 +940,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
             if (temp >= 50f) return 50;
             return 40;
         }
-        // Smart: responsive balanced curve. 80 C means 90%, not a quarter speed.
+        // Stock: responsive balanced reference curve. 80 C means 90%, not a quarter speed.
         if (temp >= 85f) return 100;
         if (temp >= 80f) return 90;
         if (temp >= 75f) return 80;
@@ -953,7 +954,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
     private String fanModeLabel() {
         if (fanModeIndex == 0) return "QUIET";
         if (fanModeIndex == 2) return "SPORT";
-        return "SMART";
+        return "STOCK";
     }
 
     private void applyLiveTuning() {
@@ -974,7 +975,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         } else if (fanModeIndex == 2) {
             PerfTuner.setFanMode(this, PerfTuner.FAN_HIGH);
         }
-        // SMART: leave the active Fan Control curve alone.
+        // STOCK: leave the active/system fan policy alone.
     }
 
     private void stopFanHold() {
@@ -1278,7 +1279,9 @@ public final class BenchmarkActivity extends PavoGlassActivity {
                     @Override
                     public void run() {
                         if (!running) return;
-                        rootStatus.setText(pserver ? "PSERVER ONLY" : "PSERVER OFFLINE");
+                        rootStatus.setText(pserver
+                                ? (PServer.isRootFallback() ? "ROOT ACTIVE" : "PSERVER ONLY")
+                                : "PSERVER OFFLINE");
                         rootStatus.setTextColor(pserver ? 0xFF69D98B : 0xFFFFC857);
                         if (gpuWorkload != null) gpuWorkload.setRunning(gpuActive());
                         startCpuWorkers();
@@ -1351,7 +1354,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         } else if (fanModeIndex == 2) {
             PerfTuner.setFanMode(this, PerfTuner.FAN_HIGH);
         }
-        // SMART: leave the active Fan Control curve alone.
+        // STOCK: leave the active/system fan policy alone.
         }
     }
 
@@ -1587,7 +1590,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
                 String.format(Locale.US, "%.0f ", result.avgFps) + tr("AVG"),
                 String.format(Locale.US, tr("%.0f–%.0f FPS"), result.minFps, result.maxFps));
         addPopupRow(panel, "LOAD", result.cpuUseAvg + "% CPU", result.gpuUseAvg + "% GPU");
-        addPopupRow(panel, "TUNING", result.tuneLabel(this), "PSERVER ONLY");
+        addPopupRow(panel, "TUNING", result.tuneLabel(this), "PRIVILEGED");
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);

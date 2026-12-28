@@ -42,14 +42,13 @@ final class QuickPanelView extends FrameLayout {
     private static final int FAN_OFF = PerfTuner.FAN_OFF;
     private static final int FAN_SMART = PerfTuner.FAN_SMART;
     private static final int FAN_HIGH = PerfTuner.FAN_HIGH;
-    private static final int FAN_CURVE = FanProfile.MODE_CURVE;
     private static final int FAN_SMALL = FanProfile.MODE_SMALL;
     private static final int FAN_MEDIUM = FanProfile.MODE_MEDIUM;
     private static final int FAN_LARGE = FanProfile.MODE_LARGE;
     private static final int FAN_HOLD = FanProfile.MODE_HOLD;
 
     private static final int[] FAN_MODES = {
-            FAN_OFF, FAN_SMART, FAN_HIGH, FAN_CURVE
+            FAN_OFF, FAN_SMART, FAN_HIGH
     };
 
     private static final int[] FAN_PRESETS = {
@@ -76,6 +75,8 @@ final class QuickPanelView extends FrameLayout {
     private int refreshSelection = -1;
 
     private FrameLayout card;
+    private GlassPanel glass;
+    private boolean entered;
     private ScrollView scroll;
     private int cardW;
     private int topInset;
@@ -163,7 +164,7 @@ final class QuickPanelView extends FrameLayout {
         buildPerfRow(content);
         buildFanRow(content);
         buildScreenshot(content);
-        GlassPanel glass = new GlassPanel(c, backdrop, accent(), 0x4D0B0E14, 26, true);
+        glass = new GlassPanel(c, backdrop, accent(), 0x4D0B0E14, 26, true);
         glass.setBackdropScreenAnchored(true);
         glass.setClearGlass(true);
         glass.setClearBodyAlpha(0);
@@ -183,9 +184,37 @@ final class QuickPanelView extends FrameLayout {
         cardLp.gravity = Gravity.END;
         addView(card, cardLp);
         card.setTranslationX(cardW + Ui.dp(c, 30));
-        card.animate().translationX(0f).setDuration(170)
-                .setInterpolator(new android.view.animation.DecelerateInterpolator(2f))
-                .start();
+        // Wait for layout and freeze the glass backdrop crop at the resting
+        // position before sliding. Without this the live glass rebuilds its
+        // RenderEffect + backdrop crop on every translation frame, which makes
+        // the slide visibly laggy.
+        card.addOnLayoutChangeListener(new OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                                       int ol, int ot, int or, int ob) {
+                if (entered || r - l <= 0 || b - t <= 0) return;
+                entered = true;
+                card.removeOnLayoutChangeListener(this);
+                card.setTranslationX(0f);
+                if (glass != null) {
+                    glass.freezeForScale();
+                    glass.setLiquidPaused(true);
+                }
+                card.setTranslationX(cardW + Ui.dp(context, 30));
+                card.animate().translationX(0f).setDuration(180)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator(2f))
+                        .withEndAction(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (glass != null && !closing) {
+                                    glass.unfreezeFromScale();
+                                    glass.setLiquidPaused(false);
+                                }
+                            }
+                        })
+                        .start();
+            }
+        });
 
         syncChips();
     }
@@ -347,7 +376,7 @@ final class QuickPanelView extends FrameLayout {
         content.addView(sectionHeader(Loc.s(context, "Fan")));
         int[] fanAll = new int[]{
                 FAN_SMALL, FAN_MEDIUM, FAN_LARGE, FAN_HOLD,
-                FAN_OFF, FAN_SMART, FAN_HIGH, FAN_CURVE
+                FAN_OFF, FAN_SMART, FAN_HIGH
         };
         int fanSelected = prefs.fanAppMode();
         for (int r = 0; r < 2; r++) {
@@ -358,7 +387,9 @@ final class QuickPanelView extends FrameLayout {
             if (r == 0) gridRowLp.bottomMargin = Ui.dp(context, 6);
             content.addView(gridRow, gridRowLp);
             for (int c = 0; c < 4; c++) {
-                final int fanMode = fanAll[r * 4 + c];
+                int idx = r * 4 + c;
+                if (idx >= fanAll.length) break;
+                final int fanMode = fanAll[idx];
                 TextView chip = chip(Loc.s(context, fanName(fanMode)), true);
                 chip.setMinHeight(0);
                 chip.setPadding(Ui.dp(context, 1), 0, Ui.dp(context, 1), 0);
@@ -916,6 +947,26 @@ final class QuickPanelView extends FrameLayout {
                     PerfTuner.State state = PerfTuner.readState(context);
                     boolean custom = PerfProfiles.CUSTOM.equals(name);
                     TuneStore store = new TuneStore(context);
+                    if (PerfProfiles.STOCK.equals(name)) {
+                        // STOCK hands CPU/GPU/clocks/governors back to the system.
+                        PerfTuner.releaseClocksToSystem(context);
+                        TuneConfig old = store.global();
+                        TuneConfig cfg = state != null
+                                ? TuneConfig.systemDefaults(state,
+                                        old != null ? old.fanMode : prefs.fanAppMode(),
+                                        old != null ? old.fanPct : prefs.fanManualPercent(),
+                                        old != null ? old.performanceMode : 0,
+                                        PerfProfiles.STOCK)
+                                : (old != null ? old : new TuneConfig());
+                        cfg.profile = PerfProfiles.STOCK;
+                        if (old != null) cfg.fanSpeed = old.fanSpeed;
+                        store.setGlobal(cfg);
+                        prefs.setPerfHoldEnabled(false);
+                        prefs.clearTuneTargets();
+                        PerfTuneService.stop(context);
+                        toast(name + " " + Loc.s(context, "APPLIED"));
+                        return;
+                    }
                     TuneConfig stored;
                     if (custom) {
                         stored = store.custom();
@@ -987,20 +1038,25 @@ final class QuickPanelView extends FrameLayout {
                 try {
                     new FanProfile(mode, prefs.fanManualPercent(), prefs.fanCurve())
                             .saveToPrefs(prefs);
-                    boolean managed = mode == FAN_CURVE || FanCurve.isPresetMode(mode)
-                            || mode == FAN_HOLD || mode == FAN_SMART || mode == FAN_HIGH;
-                    if (managed) {
-                        // Picking a managed fan mode is an explicit opt-in.
-                        prefs.setFanControlEnabled(true);
-                        FanControl.start(context);
+                    if (mode == FAN_SMART) {
+                        // STOCK = system controls the fan.
+                        FanControl.handBack(context);
                     } else {
-                        FanControl.stop(context);
-                        if (mode == FAN_OFF && prefs.fanControlEnabled()) PerfTuner.setFanOff(context);
-                    }
-                    if (mode == FAN_HOLD) {
-                        prefs.setPerfHoldEnabled(true);
-                        prefs.setTunerServicesEnabled(true);
-                        PerfTuneService.start(context);
+                        boolean managed = FanCurve.isPresetMode(mode)
+                                || mode == FAN_HOLD || mode == FAN_HIGH;
+                        if (managed) {
+                            // Picking a Pavo fan mode is an explicit opt-in.
+                            prefs.setFanControlEnabled(true);
+                            FanControl.start(context);
+                        } else {
+                            FanControl.stop(context);
+                            if (mode == FAN_OFF && prefs.fanControlEnabled()) PerfTuner.setFanOff(context);
+                        }
+                        if (mode == FAN_HOLD) {
+                            prefs.setPerfHoldEnabled(true);
+                            prefs.setTunerServicesEnabled(true);
+                            PerfTuneService.start(context);
+                        }
                     }
                     toast(Loc.s(context, fanName(mode)));
                 } catch (Throwable t) {
@@ -1102,11 +1158,9 @@ final class QuickPanelView extends FrameLayout {
             case FAN_OFF:
                 return "OFF";
             case FAN_SMART:
-                return "SMART";
+                return "STOCK";
             case FAN_HIGH:
                 return "HIGH";
-            case FAN_CURVE:
-                return "CURVE";
             case FAN_SMALL:
                 return "SMALL";
             case FAN_MEDIUM:
@@ -1116,7 +1170,7 @@ final class QuickPanelView extends FrameLayout {
             case FAN_HOLD:
                 return "HOLD";
             default:
-                return "SMART";
+                return "STOCK";
         }
     }
 
@@ -1369,14 +1423,24 @@ final class QuickPanelView extends FrameLayout {
             listener.onDismiss();
             return;
         }
+        // Freeze the live-glass crop once for the exit slide as well; otherwise
+        // every frame re-records the RenderNode and rebuilds its blur effect.
+        if (glass != null) {
+            if (!glass.isFrozenForScale()) glass.freezeForScale();
+            glass.setLiquidPaused(true);
+        }
         card.animate()
                 .translationX(cardW + Ui.dp(context, 30))
                 .alpha(0.4f)
-                .setDuration(150)
+                .setDuration(160)
                 .setInterpolator(new android.view.animation.DecelerateInterpolator(2f))
                 .withEndAction(new Runnable() {
                     @Override
                     public void run() {
+                        if (glass != null) {
+                            glass.unfreezeFromScale();
+                            glass.setLiquidPaused(false);
+                        }
                         listener.onDismiss();
                     }
                 })

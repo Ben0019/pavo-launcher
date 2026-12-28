@@ -545,7 +545,9 @@ public final class HapticsActivity extends PavoGlassActivity {
                         ringRow.setLevel(ring);
                         hapticSwitch.setOn(hapticOn);
                         ringSwitch.setOn(ringOn);
-                        status.setText(ok ? "PSERVER CONNECTED" : "PSERVER UNAVAILABLE");
+                        boolean rootFallback = PServer.isRootFallback();
+                        status.setText(ok ? (rootFallback ? "ROOT CONNECTED" : "PSERVER CONNECTED")
+                                : (rootFallback ? "ROOT UNAVAILABLE" : "PSERVER UNAVAILABLE"));
                         status.setTextColor(ok ? GREEN : AMBER);
                         if (!initialFocus && !focusables.isEmpty()) {
                             initialFocus = true;

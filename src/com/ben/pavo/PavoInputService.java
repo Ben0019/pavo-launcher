@@ -262,6 +262,20 @@ public final class PavoInputService extends Service {
         return instance != null;
     }
 
+    /**
+     * Android's Generic.kcm maps BUTTON_C/BUTTON_Z to a DPAD_CENTER fallback
+     * when an app does not consume them, which clicks the highlighted item.
+     * Pavo's raw evdev shortcuts still see these keys, so consume the system
+     * KeyEvent whenever the button is assigned to a Pavo shortcut.
+     */
+    static boolean isSystemFallbackButton(Context c, KeyEvent event) {
+        if (c == null || event == null) return false;
+        int raw = ControllerMapConfig.rawFor(event);
+        if (raw != 306 && raw != 309) return false;
+        String key = RootlessUinput.linuxLabel(raw);
+        return key != null && new Prefs(c).isControllerShortcut(key);
+    }
+
     static boolean isFloatingDrawerVisible() {
         PavoInputService s = instance;
         return s != null && s.drawerOverlayVisible;
@@ -386,6 +400,7 @@ public final class PavoInputService extends Service {
         uiContext = Ui.adaptiveContext(this);
         running = true;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        QuickPanelEdgeHandle.attach(getApplicationContext());
         createChannel();
         if (!ServiceNotifications.hosted()) {
             startForeground(NOTIFICATION_ID, buildNotification("Controller shortcuts starting"));
@@ -431,6 +446,7 @@ public final class PavoInputService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        QuickPanelEdgeHandle.attach(getApplicationContext());
         if (!TouchMapManager.isRunning(this)
                 && !TouchMapManager.isStarting()
                 && !TouchMapService.isMapperEnabledForForeground(this)) {

@@ -1349,7 +1349,7 @@ public final class RgbActivity extends PavoGlassActivity {
         if (status == null) return;
         String transport = RgbControl.transportLabel();
         status.setText(transport);
-        if ("PSERVER".equals(transport)) {
+        if ("PSERVER".equals(transport) || "ROOT".equals(transport)) {
             status.setTextColor(GREEN);
             status.setBackground(Ui.rounded(0x1816C784, dp(12), 0x4469D98B, dp(1)));
         } else if ("OFFLINE".equals(transport)) {

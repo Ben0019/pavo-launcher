@@ -63,6 +63,48 @@ final class TuneConfig {
         return c;
     }
 
+    /**
+     * Stock/system configuration: full CPU range (lowest available minimum,
+     * top maximum, WALT when available), 1.1 GHz GPU ceiling and the Odin 3
+     * 660 MHz GPU floor, without inheriting any capped minimum from Pavo's
+     * old stock snapshot.
+     */
+    static TuneConfig systemDefaults(PerfTuner.State s, int fanMode, int fanPct,
+                                     int performanceMode, String profile) {
+        TuneConfig c = fromState(s, fanMode, fanPct, performanceMode, profile);
+        if (s == null) return c;
+        if (s.efficiency != null && s.efficiency.freqs.length > 0) {
+            int[] f = s.efficiency.freqs;
+            c.p0Max = f[f.length - 1];
+            c.p0Min = f[0];
+            if (s.efficiency.governors != null) {
+                for (String g : s.efficiency.governors) {
+                    if ("walt".equals(g)) { c.p0Gov = g; break; }
+                }
+            }
+        }
+        if (s.performance != null && s.performance.freqs.length > 0) {
+            int[] f = s.performance.freqs;
+            c.p6Max = f[f.length - 1];
+            c.p6Min = f[0];
+            if (s.performance.governors != null) {
+                for (String g : s.performance.governors) {
+                    if ("walt".equals(g)) { c.p6Gov = g; break; }
+                }
+            }
+        }
+        if (s.gpu != null && s.gpu.freqs.length > 0) {
+            int[] f = s.gpu.freqs;
+            int min = f[0];
+            for (int freq : f) {
+                if (freq == 660000000) { min = freq; break; }
+            }
+            c.gpuMax = f[f.length - 1];
+            c.gpuMin = min;
+        }
+        return c;
+    }
+
     static TuneConfig fromState(PerfTuner.State s) {
         int mode = s != null && s.fan != null ? s.fan.mode : PerfTuner.FAN_SMART;
         int pct = fanPercent(s);

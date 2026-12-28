@@ -113,20 +113,32 @@ final class DeviceProfile {
         return c.getSharedPreferences("aurora_device", Context.MODE_PRIVATE);
     }
 
+    private static long lastPserverRefreshAt;
+
     /** Writes a probe script for PServer and refreshes the cached profile. */
     static void refreshWithPServer(Context context) {
         if (context == null) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (lastPserverRefreshAt != 0 && now - lastPserverRefreshAt < 10L * 60L * 1000L) {
+            return;
+        }
+        lastPserverRefreshAt = now;
         Context app = context.getApplicationContext();
+        File script = null;
         try {
-            File script = new File(app.getCacheDir(), "aurora-probe.sh");
-            File out = new File(app.getCacheDir(), "aurora-probe.txt");
+            File cache = app.getCacheDir();
+            if (cache == null) return;
+            script = File.createTempFile("aurora-probe-", ".sh", cache);
+            File out = new File(cache, "aurora-probe.txt");
             java.io.FileOutputStream fos = new java.io.FileOutputStream(script);
             fos.write(PROBE.getBytes("UTF-8"));
             fos.close();
+            script.setReadable(false, false);
+            script.setReadable(true, true);
             out.delete();
             if (!PServer.available()) return;
-            if (!PServer.run("sh " + script.getAbsolutePath()
-                    + " > " + out.getAbsolutePath() + " 2>&1")) return;
+            if (!PServer.run("sh " + quote(script.getAbsolutePath())
+                    + " > " + quote(out.getAbsolutePath()) + " 2>&1")) return;
             // The binder call returns before the script finishes.
             for (int i = 0; i < 20 && !out.exists(); i++) Thread.sleep(60);
             Thread.sleep(120);
@@ -137,6 +149,8 @@ final class DeviceProfile {
                 prefs(app).edit().putString("profile", encode(p)).apply();
             }
         } catch (Throwable ignored) {
+        } finally {
+            if (script != null) script.delete();
         }
     }
 
@@ -160,7 +174,9 @@ final class DeviceProfile {
             + "for d in /sys/class/gpio*pwm* /sys/class/hwmon/hwmon*; do\n"
             + "  [ -d \"$d\" ] && echo NODE=$d\n"
             + "done\n"
-            + "[ -d /sys/class/sn3112l ] && echo RGB=1\n"
+            + "if [ -d /sys/class/sn3112l ] || [ -d /sys/class/sn3112r ]"
+            + " || [ -d /sys/class/leds/left:stick:0 ] || [ -d /sys/class/leds/right:stick:0 ];"
+            + " then echo RGB=1; fi\n"
             + "echo PERFMODE=$(settings get system performance_mode)\n"
             + "FANDIR=$(ls -d /sys/class/gpio*pwm* 2>/dev/null | head -1)\n"
             + "[ -z \"$FANDIR\" ] && for d in /sys/class/hwmon/hwmon*; do\n"
@@ -289,7 +305,8 @@ final class DeviceProfile {
         fanMaxRpm = readFanMaxRpm(fanDir);
 
         boolean rgb = new File("/sys/class/sn3112l").isDirectory()
-                || new File("/sys/class/sn3112r").isDirectory();
+                || new File("/sys/class/sn3112r").isDirectory()
+                || hasHtr3212Leds();
         boolean perfModes = app != null && readPerformanceMode(app) >= 0;
 
         return build(manuf, soc, board, "", dt, clusters, gpu, fanDir, fanPeriod,
@@ -298,6 +315,27 @@ final class DeviceProfile {
 
     private static String n(File f) {
         return f.getName();
+    }
+
+    /** LineageOS exposes the Odin 3 joystick LEDs as HTR3212 multi-led nodes. */
+    private static boolean hasHtr3212Leds() {
+        if (new File("/sys/class/leds/left:stick:0").exists()
+                || new File("/sys/class/leds/right:stick:0").exists()) return true;
+        File[] leds = new File("/sys/class/leds").listFiles();
+        if (leds != null) {
+            for (File f : leds) {
+                String name = f.getName();
+                if (name.startsWith("left:stick:") || name.startsWith("right:stick:")) {
+                    return true;
+                }
+            }
+        }
+        if (PServer.available()) {
+            String out = PServer.exec("test -d /sys/class/leds/left:stick:0"
+                    + " && echo htr3212 2>/dev/null", 700L);
+            if (out != null && out.contains("htr3212")) return true;
+        }
+        return false;
     }
 
     private static DeviceProfile build(String manuf, String soc, String board, String sku,
@@ -316,10 +354,15 @@ final class DeviceProfile {
         boolean kgsl = "kgsl".equals(gpu);
         String gpuPath = kgsl ? "/sys/class/kgsl/kgsl-3d0"
                 : (gpu == null || gpu.isEmpty() ? "" : gpu);
+        if (!rgb && hasHtr3212Leds()) rgb = true;
+        String dir = fanDir == null ? "" : fanDir;
+        // hwmon pwm1 is a 0..255 duty node, not the Odin gpio PWM period node.
+        // Cached profiles probed before this check may carry the 50000 default.
+        if (!dir.isEmpty() && new File(dir, "pwm1").exists()) fanPeriod = 255;
         return new DeviceProfile(name, manuf, soc, board, clusters, gpuPath, kgsl,
-                fanDir == null ? "" : fanDir, fanPeriod,
-                fanMaxRpm > 0 ? fanMaxRpm : readFanMaxRpm(fanDir), rgb, perfModes,
-                !(fanDir == null || fanDir.isEmpty()));
+                dir, fanPeriod,
+                fanMaxRpm > 0 ? fanMaxRpm : readFanMaxRpm(dir), rgb, perfModes,
+                !dir.isEmpty());
     }
 
     /**
@@ -352,6 +395,10 @@ final class DeviceProfile {
 
     private static String lower(String s) {
         return s == null ? "" : s.toLowerCase(Locale.US).trim();
+    }
+
+    private static String quote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
     }
 
     private static String prop(String key) {

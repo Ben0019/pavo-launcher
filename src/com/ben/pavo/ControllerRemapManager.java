@@ -30,7 +30,7 @@ final class ControllerRemapManager {
     private static final String LOG = "controller-remap.log";
     private static final String VERSION = "controller-daemon.version";
     private static final String CAPTURE = "controller-capture";
-    private static final int DAEMON_VERSION = 27;
+    private static final int DAEMON_VERSION = 28;
     static final String SOCKET = "aurora-input";
 
     private static Process process;
@@ -78,8 +78,19 @@ final class ControllerRemapManager {
         if (!versionMatches(c)) return false;
         if (running && process != null && process.isAlive()) return true;
         int pid = readPid(c);
-        if (pid > 0 && processMatches(pid)) return true;
-        return socketListening();
+        if (pid > 0) {
+            // The daemon refreshes the pid file every second. On LineageOS
+            // /proc is hidepid=invisible and /proc/net/unix is SELinux-denied
+            // for the app, so freshness is the reliable readiness signal.
+            File file = pidFile(c);
+            if (System.currentTimeMillis() - file.lastModified() <= 6000L) return true;
+            if (processMatches(pid)) return true;
+        }
+        return false;
+    }
+
+    private static File pidFile(Context c) {
+        return new File(c.getFilesDir(), PID);
     }
 
     /**
@@ -172,9 +183,12 @@ final class ControllerRemapManager {
         if (!launched) return false;
 
         long end = System.currentTimeMillis() + 6000L;
+        File pidFile = pidFile(c);
         while (System.currentTimeMillis() < end) {
             int pid = readPid(c);
-            if ((pid > 0 && processMatches(pid)) || socketListening()) {
+            if (pid > 0 && (pidFile.isFile()
+                    ? System.currentTimeMillis() - pidFile.lastModified() <= 6000L
+                    : processMatches(pid))) {
                 running = true;
                 writeVersion(c);
                 Log.i(TAG, "remapper started on " + (device == null ? "auto" : device));
@@ -321,7 +335,9 @@ final class ControllerRemapManager {
         if (pid > 0) {
             PServer.killVerified(pid, BINARY, false);
             sleep(60L);
-            if (processMatches(pid)) PServer.killVerified(pid, BINARY, true);
+            // killVerified checks /proc/$pid/cmdline as root before signalling,
+            // so this is safe even when /proc is hidden from the app.
+            PServer.killVerified(pid, BINARY, true);
         }
         // A stale daemon from an older install may not have written a pid file.
         privileged("killall pavo-remap 2>/dev/null");
@@ -369,18 +385,6 @@ final class ControllerRemapManager {
         } catch (Throwable ignored) {
             return -1;
         }
-    }
-
-    private static boolean socketListening() {
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(
-                new FileInputStream("/proc/net/unix"), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                if (line.contains("@" + SOCKET)) return true;
-            }
-        } catch (Throwable ignored) {
-        }
-        return false;
     }
 
     private static boolean processMatches(int pid) {

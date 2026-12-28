@@ -60,7 +60,13 @@ final class QuickPanelEdgeHandle {
     }
 
     static void attach(final Context host) {
-        if (attached || host == null) return;
+        if (host == null) return;
+        if (attached) {
+            // If accessibility connects later, upgrade the overlay-permission
+            // handle to the trusted accessibility layer without hiding it.
+            if (onAccessibility || !PavoA11yService.hasAccessibility()) return;
+            detach();
+        }
         final Context app = host.getApplicationContext() != null
                 ? host.getApplicationContext() : host;
         hostRef = app;

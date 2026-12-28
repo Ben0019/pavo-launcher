@@ -29,7 +29,7 @@ final class PerfTuner {
     static final int FAN_HIGH = 5;
     static final int FAN_MANUAL = 6;
 
-    static final String[] FAN_MODE_LABELS = {"OFF", "LOW", "SMART", "HIGH", "MANUAL"};
+    static final String[] FAN_MODE_LABELS = {"OFF", "LOW", "STOCK", "HIGH", "MANUAL"};
     static final int[] FAN_MODE_VALUES = {FAN_OFF, FAN_LOW, FAN_SMART, FAN_HIGH, FAN_MANUAL};
 
     static final class Cpu {
@@ -244,15 +244,28 @@ final class PerfTuner {
         return d == null ? "" : d;
     }
 
+    /** Fan sysfs directory, for the root watchdog's direct-hwmon fallback. */
+    static String fanDirPath() {
+        return fanDir();
+    }
+
+    /**
+     * True when the fan is exposed as a Linux hwmon pwm1 node instead of the
+     * Odin gpio PWM duty/period pair. LineageOS uses the mainline pwm-fan
+     * driver (0..255 + pwm1_enable) and has no vendor settings daemon.
+     */
+    static boolean fanIsHwmon() {
+        String dir = fanDir();
+        if (dir.isEmpty()) return false;
+        return new File(dir, "pwm1").exists() && !new File(dir, "duty").exists();
+    }
+
     private static Fan readFan(Context context) {
         Fan f = new Fan();
         ContentResolver cr = context.getContentResolver();
         f.mode = Settings.System.getInt(cr, "fan_mode", FAN_SMART);
         f.speedPref = Settings.System.getInt(cr, "fan_speed", 25000);
-        f.state = readFanInt("state");
-        f.duty = readFanInt("duty");
-        f.period = readFanInt("period");
-        f.rpm = readFanInt("speed");
+        readFanNodes(f, true);
         return f;
     }
 
@@ -261,21 +274,53 @@ final class PerfTuner {
         ContentResolver cr = context.getContentResolver();
         f.mode = Settings.System.getInt(cr, "fan_mode", FAN_SMART);
         f.speedPref = Settings.System.getInt(cr, "fan_speed", 25000);
-        String dir = fanDir();
-        f.state = readInt(dir + "/state");
-        f.duty = readInt(dir + "/duty");
-        f.period = readInt(dir + "/period");
-        f.rpm = readInt(dir + "/speed");
+        readFanNodes(f, false);
         return f;
     }
 
-    private static int readFanInt(String name) {
+    private static void readFanNodes(Fan f, boolean allowRoot) {
         String dir = fanDir();
-        if (dir.isEmpty()) return 0;
-        int direct = readInt(dir + "/" + name);
-        if (direct > 0) return direct;
-        String out = Root.run("cat " + dir + "/" + name).trim();
-        return parseInt(out);
+        if (dir.isEmpty()) return;
+        if (fanIsHwmon()) {
+            int pwm = readFanNode(dir + "/pwm1", allowRoot);
+            int enable = readFanNode(dir + "/pwm1_enable", allowRoot);
+            f.period = 255;
+            f.duty = Math.max(0, pwm);
+            f.state = enable >= 0 ? (enable != 0 ? 1 : 0)
+                    : (f.duty > 0 ? 1 : 0);
+            f.rpm = Math.max(0, readFanNode(dir + "/fan1_input", allowRoot));
+            return;
+        }
+        f.state = Math.max(0, readFanNode(dir + "/state", allowRoot));
+        f.duty = Math.max(0, readFanNode(dir + "/duty", allowRoot));
+        f.period = Math.max(0, readFanNode(dir + "/period", allowRoot));
+        f.rpm = Math.max(0, readFanNode(dir + "/speed", allowRoot));
+    }
+
+    private static final java.util.Set<String> ROOT_READ_PATHS =
+            java.util.Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+
+    private static int readFanNode(String path, boolean allowRoot) {
+        if (!ROOT_READ_PATHS.contains(path)) {
+            int direct = readIntQuietOr(path, Integer.MIN_VALUE);
+            if (direct != Integer.MIN_VALUE) return direct;
+            ROOT_READ_PATHS.add(path);
+        }
+        if (allowRoot && new File(path).exists() && Root.ensure()) {
+            return parseInt(Root.run("cat " + path));
+        }
+        return -1;
+    }
+
+    private static int readIntQuietOr(String path, int def) {
+        try (BufferedReader r = new BufferedReader(new FileReader(path))) {
+            String line = r.readLine();
+            if (line == null) return def;
+            return Integer.parseInt(line.trim());
+        } catch (Throwable ignored) {
+            return def;
+        }
     }
 
     private static void readTemps(State s) {
@@ -392,6 +437,14 @@ final class PerfTuner {
         if (!PServer.available()) return;
         PServer.run("settings put system fan_mode " + mode
                 + "; settings put global fan_mode " + mode);
+        if (fanIsHwmon()) {
+            // STOCK (FAN_SMART) hands the blower to the system; only explicit
+            // Pavo-controlled modes write a duty here.
+            int duty = mode == FAN_OFF ? 0
+                    : mode == FAN_LOW ? 10
+                    : mode == FAN_HIGH ? 100 : -1;
+            if (duty >= 0) runHwmonSetPServer(duty);
+        }
     }
 
     /** Bench mode fan: manual 100% so the blower ramps immediately. */
@@ -402,12 +455,24 @@ final class PerfTuner {
                 + "; settings put global fan_mode " + FAN_MANUAL
                 + "; settings put system fan_speed " + value
                 + "; settings put global fan_speed " + value);
+        if (fanIsHwmon()) runHwmonSetPServer(percent);
     }
 
     static void setFanSpeedPServer(int raw) {
         if (!PServer.available()) return;
         PServer.run("settings put system fan_speed " + raw
                 + "; settings put global fan_speed " + raw);
+        if (fanIsHwmon()) {
+            int period = fanPeriodValue();
+            int percent = period > 0
+                    ? Math.round(raw * 100f / period) : 0;
+            runHwmonSetPServer(percent);
+        }
+    }
+
+    private static void runHwmonSetPServer(int percent) {
+        String cmd = hwmonSet(percent);
+        if (!cmd.isEmpty()) PServer.run(cmd.startsWith("; ") ? cmd.substring(2) : cmd);
     }
 
     static void setCpu(Cpu c, int max, int min, String governor) {
@@ -446,11 +511,11 @@ final class PerfTuner {
                 + "echo " + lowest + " >$f/scaling_min_freq; "
                 + "echo " + max + " >$f/scaling_max_freq; "
                 + "echo " + min + " >$f/scaling_min_freq; done";
-        if (perCore.length() <= 250) {
+        if (perCore.length() <= 250 || PServer.isRootFallback()) {
             PServer.run(perCore);
         } else {
-            // Too long for one transaction: run it as a single script so the
-            // shell loop is never split on its internal semicolons.
+            // Too long for one PServer transaction: run it as a single script
+            // so the shell loop is never split on its internal semicolons.
             PServer.exec(perCore);
         }
     }
@@ -486,6 +551,67 @@ final class PerfTuner {
     }
 
     /**
+     * Stock preset = hand CPU/GPU clocks and governors back to the system.
+     * Restore the device's full CPU range (lowest available minimum, top
+     * maximum, WALT when available), the 1.1 GHz GPU ceiling, the Odin 3
+     * 660 MHz GPU floor, and release a latched kgsl cooling cap when cool.
+     */
+    static void releaseClocksToSystem(Context context) {
+        if (!Root.ensure()) return;
+        State s = readStateForHold(context);
+        if (s == null) return;
+        if (s.efficiency != null && s.efficiency.freqs.length > 0) {
+            int[] f = s.efficiency.freqs;
+            setCpu(s.efficiency, f[f.length - 1], f[0], systemGovernor(s.efficiency));
+        }
+        if (s.performance != null && s.performance.freqs.length > 0) {
+            int[] f = s.performance.freqs;
+            setCpu(s.performance, f[f.length - 1], f[0], systemGovernor(s.performance));
+        }
+        if (s.gpu != null && s.gpu.freqs.length > 0) {
+            int[] f = s.gpu.freqs;
+            int max = f[f.length - 1];
+            int min = f[0];
+            for (int freq : f) {
+                if (freq == 660000000) {
+                    min = freq;
+                    break;
+                }
+            }
+            setGpu(s.gpu, max, min);
+            DeviceProfile p = profile();
+            String dir = p.gpuPath;
+            if (p.kgsl && dir != null && !dir.isEmpty()) {
+                if (new java.io.File(dir + "/min_clock_mhz").exists()) {
+                    Root.write("echo " + (min / 1_000_000) + " > " + dir + "/min_clock_mhz");
+                }
+                if (new java.io.File(dir + "/max_gpuclk").exists()) {
+                    Root.write("echo " + max + " > " + dir + "/max_gpuclk");
+                }
+                if (s.gpuTemp > 0f && s.gpuTemp < 85f) {
+                    java.io.File thermal = new java.io.File("/sys/class/thermal");
+                    java.io.File[] devs = thermal.listFiles();
+                    if (devs != null) {
+                        for (java.io.File cd : devs) {
+                            if (!cd.getName().startsWith("cooling_device")) continue;
+                            String type = readText(cd.getAbsolutePath() + "/type");
+                            if (type != null && "kgsl".equals(type.trim())) {
+                                Root.write("echo 0 > " + cd.getAbsolutePath() + "/cur_state");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static String systemGovernor(Cpu c) {
+        if (c == null || c.governors == null) return null;
+        for (String g : c.governors) if ("walt".equals(g)) return g;
+        return null;
+    }
+
+    /**
      * WALT parks the big cluster for apps the vendor does not treat as games.
      * A short boost migrates runnable work onto cores 6-7 and it stays there
      * while the load lasts; the firmware keeps the parked state otherwise.
@@ -498,18 +624,28 @@ final class PerfTuner {
     /** Current fan duty as a percentage, or -1 when it cannot be read. */
     static int fanPercent(android.content.Context context) {
         DeviceProfile p = profile();
-        int period = p.fanPeriod > 0 ? p.fanPeriod : 50000;
+        String dir = p.fanDir == null ? "" : p.fanDir;
+        int period = fanPeriodValue();
         // The duty node is the real blower drive. The fan_speed setting is only
         // the last value written through the settings path and goes stale while
         // the vendor provider drives the fan directly, which made the curve
         // seed from a stale 100% and the live graph disagree with the fan.
-        if (p.fanDir != null && !p.fanDir.isEmpty()) {
-            int duty = readInt(p.fanDir + "/duty");
-            int nodePeriod = readInt(p.fanDir + "/period");
-            if (nodePeriod <= 0) nodePeriod = period;
-            if (duty >= 0 && nodePeriod > 0) {
-                return Math.max(0, Math.min(100,
-                        Math.round(duty * 100f / nodePeriod)));
+        if (!dir.isEmpty()) {
+            if (fanIsHwmon()) {
+                int pwm = readFanNode(dir + "/pwm1", true);
+                if (pwm >= 0) {
+                    return Math.max(0, Math.min(100,
+                            Math.round(pwm * 100f / 255f)));
+                }
+            } else {
+                int duty = readFanNode(dir + "/duty", true);
+                int nodePeriod = readFanNode(dir + "/period", true);
+                if (nodePeriod <= 0) nodePeriod = p.fanPeriod;
+                if (nodePeriod <= 0) nodePeriod = 50000;
+                if (duty >= 0 && nodePeriod > 0) {
+                    return Math.max(0, Math.min(100,
+                            Math.round(duty * 100f / nodePeriod)));
+                }
             }
         }
         int raw = fanSpeed(context);
@@ -519,11 +655,37 @@ final class PerfTuner {
         return -1;
     }
 
+    private static int fanPeriodValue() {
+        if (fanIsHwmon()) return 255;
+        int period = profile().fanPeriod;
+        return period > 0 ? period : 50000;
+    }
+
     /** Duty value for a percentage on this device's fan controller. */
     private static int fanValue(int percent) {
-        int period = profile().fanPeriod;
-        if (period <= 0) period = 50000;
+        int period = fanPeriodValue();
         return Math.max(1, Math.min(100, percent)) * period / 100;
+    }
+
+    private static int hwmonPwm(int percent) {
+        int p = Math.max(0, Math.min(100, percent));
+        if (p <= 0) return 0;
+        return Math.max(1, Math.min(255, Math.round(p * 255f / 100f)));
+    }
+
+    /** Shell fragment that drives a hwmon pwm1 fan; empty on stock gpio fans. */
+    private static String hwmonSet(int percent) {
+        if (!fanIsHwmon()) return "";
+        String dir = fanDir();
+        return "; echo 1 > " + dir + "/pwm1_enable; echo " + hwmonPwm(percent)
+                + " > " + dir + "/pwm1";
+    }
+
+    private static int smartDuty() {
+        float[] temps = readTemperaturesRaw();
+        float temp = Math.max(temps[0], temps[1]);
+        if (temp <= 0f) temp = 40f;
+        return Math.max(10, Math.min(100, FanCurve.dutyAt(FanCurve.SMART, temp)));
     }
 
     static int currentMode(Context context) {
@@ -616,8 +778,15 @@ final class PerfTuner {
             setFanOff(context);
             return;
         }
-        Root.write("settings put system fan_mode " + mode
-                + "; settings put global fan_mode " + mode);
+        StringBuilder cmd = new StringBuilder();
+        cmd.append("settings put system fan_mode ").append(mode)
+                .append("; settings put global fan_mode ").append(mode);
+        if (fanIsHwmon()) {
+            int duty = mode == FAN_LOW ? 10
+                    : mode == FAN_HIGH ? 100 : -1;
+            if (duty >= 0) cmd.append(hwmonSet(duty));
+        }
+        Root.write(cmd.toString());
     }
 
     /**
@@ -628,11 +797,15 @@ final class PerfTuner {
      * worker thread.
      */
     static void releaseFanToFirmware(Context context) {
-        Root.write("settings put system fan_mode " + FAN_LOW
+        String cmd = "settings put system fan_mode " + FAN_LOW
                 + "; settings put global fan_mode " + FAN_LOW
                 + "; sleep 1"
                 + "; settings put system fan_mode " + FAN_SMART
-                + "; settings put global fan_mode " + FAN_SMART);
+                + "; settings put global fan_mode " + FAN_SMART;
+        // LineageOS has no vendor smart-curve daemon; stop the duty Pavo wrote
+        // and let the system/odin3 fan daemon take over (0 is safe if no daemon).
+        if (fanIsHwmon()) cmd += hwmonSet(0);
+        Root.write(cmd);
     }
 
     /**
@@ -643,19 +816,32 @@ final class PerfTuner {
      */
     static void setFanOff(Context context) {
         VendorFan.setEnabled(false);
-        Root.write("settings put system fan_mode " + FAN_OFF
-                + "; settings put global fan_mode " + FAN_OFF
-                + "; settings put system fan_speed 0"
-                + "; settings put global fan_speed 0");
-        DeviceProfile p = profile();
-        if (p.fanDir != null && !p.fanDir.isEmpty()) {
-            Root.write("echo 0 > " + p.fanDir + "/duty"
-                    + "; echo 0 > " + p.fanDir + "/state");
+        StringBuilder cmd = new StringBuilder();
+        cmd.append("settings put system fan_mode ").append(FAN_OFF)
+                .append("; settings put global fan_mode ").append(FAN_OFF)
+                .append("; settings put system fan_speed 0")
+                .append("; settings put global fan_speed 0");
+        if (fanIsHwmon()) {
+            cmd.append(hwmonSet(0));
+        } else {
+            DeviceProfile p = profile();
+            if (p.fanDir != null && !p.fanDir.isEmpty()) {
+                cmd.append("; echo 0 > ").append(p.fanDir).append("/duty")
+                        .append("; echo 0 > ").append(p.fanDir).append("/state");
+            }
         }
+        Root.write(cmd.toString());
     }
 
     static void setFanSpeed(int raw) {
-        Root.write("settings put system fan_speed " + raw);
+        StringBuilder cmd = new StringBuilder("settings put system fan_speed ")
+                .append(raw);
+        if (fanIsHwmon()) {
+            int period = fanPeriodValue();
+            int percent = period > 0 ? Math.round(raw * 100f / period) : 0;
+            cmd.append(hwmonSet(percent));
+        }
+        Root.write(cmd.toString());
     }
 
     /** Live fan mode from system settings, or -1 when it cannot be read. */
@@ -684,6 +870,10 @@ final class PerfTuner {
      */
     static boolean fanManualDrifted(Context context, int dutyPercent) {
         if (dutyPercent < 0) return true;
+        if (fanIsHwmon()) {
+            int live = fanPercent(context);
+            return live < 0 || Math.abs(live - dutyPercent) > 2;
+        }
         if (fanMode(context) != FAN_MANUAL) return true;
         int speed = fanSpeed(context);
         return speed >= 0 && speed != dutyPercent * 500;
@@ -694,7 +884,8 @@ final class PerfTuner {
         Root.write("settings put system fan_mode " + FAN_MANUAL
                 + "; settings put global fan_mode " + FAN_MANUAL
                 + "; settings put system fan_speed " + value
-                + "; settings put global fan_speed " + value);
+                + "; settings put global fan_speed " + value
+                + hwmonSet(percent));
     }
 
     /** Duty only: leaves the fan mode alone, so the firmware's fan daemon and
@@ -702,7 +893,8 @@ final class PerfTuner {
     static void setFanDuty(int percent) {
         int value = fanValue(percent);
         Root.write("settings put system fan_speed " + value
-                + "; settings put global fan_speed " + value);
+                + "; settings put global fan_speed " + value
+                + hwmonSet(percent));
     }
 
     static int snap(int[] values, int value) {
@@ -828,16 +1020,21 @@ final class PerfTuner {
     }
 
     private static String readText(String path) {
-        try (BufferedReader r = new BufferedReader(new FileReader(path))) {
-            String line = r.readLine();
-            return line == null ? "" : line;
-        } catch (Throwable ignored) {
-            // Locked-down firmwares hide cpufreq/kgsl nodes from apps but let the
-            // privileged channel read them; without this the tuner sees empty
-            // clock tables and its sliders go dead.
-            String out = Root.run("cat " + path);
-            return out == null || out.isEmpty() ? null : out.trim();
+        if (!ROOT_READ_PATHS.contains(path)) {
+            try (BufferedReader r = new BufferedReader(new FileReader(path))) {
+                String line = r.readLine();
+                return line == null ? "" : line;
+            } catch (Throwable ignored) {
+                // Remember SELinux-hidden nodes so polling does not keep
+                // emitting denied sysfs opens; root still reads them below.
+                ROOT_READ_PATHS.add(path);
+            }
         }
+        // Locked-down firmwares hide cpufreq/kgsl nodes from apps but let the
+        // privileged channel read them; without this the tuner sees empty
+        // clock tables and its sliders go dead.
+        String out = Root.run("cat " + path);
+        return out == null || out.isEmpty() ? null : out.trim();
     }
 
     private static int readInt(String path) {
@@ -867,11 +1064,12 @@ final class PerfTuner {
         }
 
         static boolean isPServer() {
-            return mode == 1;
+            return mode == 1 && !PServer.isRootFallback();
         }
 
         static String executionName() {
             if (!ready) return null;
+            if (PServer.isRootFallback()) return "ROOT";
             return mode == 1 ? "PSERVER" : "ROOT";
         }
 
@@ -884,7 +1082,7 @@ final class PerfTuner {
             }
         }
 
-        /** PServer is the only privileged channel; there is no su fallback. */
+        /** PServer is preferred; PServer falls back to a verified root shell. */
         static boolean ensure() {
             synchronized (LOCK) {
                 if (checked) return ready;
@@ -908,7 +1106,7 @@ final class PerfTuner {
             synchronized (LOCK) {
                 if (mode == 0 && PServer.available()) mode = 1;
                 if (mode != 1) return false;
-                if (command.length() <= 250) {
+                if (command.length() <= 250 || PServer.isRootFallback()) {
                     return PServer.run(command);
                 }
                 // Long shell expressions (loops, quoted strings) cannot be split

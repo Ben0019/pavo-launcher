@@ -266,6 +266,7 @@ final class ControllerNav {
     }
 
     boolean dispatchKeyEvent(KeyEvent event) {
+        if (PavoInputService.isSystemFallbackButton(activity, event)) return true;
         // The left stick can arrive as synthetic D-pad keys as well as axes.
         // Let the analog path own it so one deflection produces one move.
         if (isSyntheticStickDpad(event)) return true;

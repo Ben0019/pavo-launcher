@@ -40,7 +40,7 @@ public final class TouchMapService extends Service {
 
     private static final String CHANNEL = "aurora_touch_mapper";
     private static final int NOTIFICATION_ID = 0x544D4150; // "TMAP"
-    private static final long POLL_MS = 300L;
+    private static final long POLL_MS = 1000L;
     private static final String SHORTCUT_SOCKET = "pavo-touchmap-shortcuts";
 
     private final Handler main = new Handler(Looper.getMainLooper());

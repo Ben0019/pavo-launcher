@@ -54,7 +54,8 @@ final class ThermalSensors {
     static float cpuTempRaw() {
         ensureScanned();
         float best = 0f;
-        for (File f : cpuFiles) best = Math.max(best, readTemp(f));
+        // fallbackCpuFiles is a superset of cpuFiles (sensor-0 zones plus cpuss)
+        // so one pass covers both without opening every core-0 sensor twice.
         for (File f : fallbackCpuFiles) best = Math.max(best, readTemp(f));
         return best;
     }

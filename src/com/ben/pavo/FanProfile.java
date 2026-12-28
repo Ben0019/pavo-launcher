@@ -54,13 +54,21 @@ final class FanProfile {
     }
 
     static int normalizeMode(int value) {
-        if (value == MODE_CURVE || value == MODE_SMALL || value == MODE_MEDIUM
+        // The old editable CURVE preset is retired; legacy saved value 7
+        // migrates to STOCK (FAN_SMART), which is system-controlled.
+        if (value == MODE_SMALL || value == MODE_MEDIUM
                 || value == MODE_LARGE || value == MODE_HOLD || value == PerfTuner.FAN_MANUAL
                 || value == PerfTuner.FAN_OFF || value == PerfTuner.FAN_LOW
                 || value == PerfTuner.FAN_SMART || value == PerfTuner.FAN_HIGH) {
             return value;
         }
         return PerfTuner.FAN_SMART;
+    }
+
+    /** True for modes that run Pavo's continuous fan loop (not Stock/system). */
+    static boolean isLoopMode(int mode) {
+        return FanCurve.isPresetMode(mode) || mode == MODE_HOLD
+                || mode == PerfTuner.FAN_HIGH;
     }
 
     static int clampPct(int pct) {
@@ -83,10 +91,9 @@ final class FanProfile {
         switch (mode) {
             case PerfTuner.FAN_OFF: return Loc.s(c, "OFF");
             case PerfTuner.FAN_LOW: return Loc.s(c, "LOW");
-            case PerfTuner.FAN_SMART: return Loc.s(c, "SMART");
+            case PerfTuner.FAN_SMART: return Loc.s(c, "STOCK");
             case PerfTuner.FAN_HIGH: return Loc.s(c, "HIGH");
             case PerfTuner.FAN_MANUAL: return Loc.s(c, "MANUAL");
-            case MODE_CURVE: return Loc.s(c, "CURVE");
             case MODE_SMALL: return Loc.s(c, "SMALL");
             case MODE_MEDIUM: return Loc.s(c, "MEDIUM");
             case MODE_LARGE: return Loc.s(c, "LARGE");

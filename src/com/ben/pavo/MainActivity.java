@@ -604,6 +604,13 @@ public final class MainActivity extends Activity {
     }
 
     private boolean activityResumed;
+    private static volatile boolean homeResumedVisible;
+
+    /** True while the launcher activity is resumed and visible. */
+    static boolean isResumedVisible() {
+        return homeResumedVisible;
+    }
+
     /** When Home brought the launcher back to the front. */
     private long homeBringAt;
     private long lastUserActivityAt;
@@ -621,6 +628,7 @@ public final class MainActivity extends Activity {
     /** Any real input resets the pixel-shift offset immediately. */
     private void noteUserActivity() {
         lastUserActivityAt = SystemClock.uptimeMillis();
+        if (isDrawerVisible()) noteDrawerActivity();
         resetHomeOffset();
         hideBurnInDim();
         scheduleBurnInDim();
@@ -631,10 +639,10 @@ public final class MainActivity extends Activity {
             setHomeIconsPaused(false);
         }
         handler.removeCallbacks(homeIdleTick);
-        handler.postDelayed(homeIdleTick, HOME_IDLE_MS);
+        handler.postDelayed(homeIdleTick, HOME_IDLE_MS + 80L);
     }
 
-    private static final long HOME_IDLE_MS = 20000L;
+    private static final long HOME_IDLE_MS = 5000L;
 
     /**
      * The live icons, dock sheen and label marquees redraw every frame. That is
@@ -680,6 +688,48 @@ public final class MainActivity extends Activity {
 
     private void setHomeLiquidPaused(boolean paused) {
         if (dock != null) dock.setLiquidPaused(paused);
+        // The battery pill is a GlassPanel with its own infinite liquid sheen;
+        // leaving it running kept the home compositing at 120 fps while idle.
+        if (batteryPill != null) batteryPill.setLiquidPaused(paused);
+    }
+
+    private static final long DRAWER_IDLE_MS = 2500L;
+    private boolean drawerVisualsIdle;
+
+    private final Runnable drawerIdleTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!activityResumed || !isDrawerVisible()) return;
+            setDrawerIdlePaused(true);
+        }
+    };
+
+    /** Pause the live backdrop, glass sheen and background icon animators after the drawer settles. */
+    private void setDrawerIdlePaused(boolean paused) {
+        if (drawerVisualsIdle == paused) return;
+        drawerVisualsIdle = paused;
+        if (drawerBackdrop != null) drawerBackdrop.setLivePaused(paused);
+        if (drawerGlass != null) drawerGlass.setLiquidPaused(paused);
+        boolean pauseHome = paused || (homeVisualsIdle && homeIdleEligible());
+        setHomeMarqueePaused(pauseHome);
+        setHomeLiquidPaused(pauseHome);
+        setHomeIconsPaused(pauseHome);
+        if (drawerGrid != null) {
+            for (int i = 0; i < drawerGrid.getChildCount(); i++) {
+                View c = drawerGrid.getChildAt(i);
+                if (c instanceof ItemView) {
+                    ((ItemView) c).setIconAnimationPaused(paused);
+                    ((ItemView) c).setMarqueePaused(paused);
+                }
+            }
+        }
+    }
+
+    private void noteDrawerActivity() {
+        if (!isDrawerVisible()) return;
+        if (drawerVisualsIdle) setDrawerIdlePaused(false);
+        handler.removeCallbacks(drawerIdleTick);
+        handler.postDelayed(drawerIdleTick, DRAWER_IDLE_MS);
     }
 
     /** Freeze the animated built-in icons so the OLED can go truly static. */
@@ -960,11 +1010,19 @@ public final class MainActivity extends Activity {
         }
     };
 
+    private int headerStatusTicks;
+
     private final Runnable statsTick = new Runnable() {
         @Override
         public void run() {
-            updateStats();
-            updateHeaderStatus();
+            if (statsText != null && statsText.getVisibility() == View.VISIBLE
+                    && prefs.statsVisible()) {
+                updateStats();
+            }
+            // Bluetooth/sound glyphs are slow-changing; querying six BT profiles
+            // and notification binder state every 2 s is pure idle binder churn.
+            updateRecordingStatus();
+            if ((headerStatusTicks++ % 5) == 0) updateHeaderStatus();
             handler.postDelayed(this, 2000);
         }
     };
@@ -1518,6 +1576,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        homeResumedVisible = false;
         if (videoWallpaper != null) videoWallpaper.release();
         handler.removeCallbacks(burnInShift);
         handler.removeCallbacks(burnInDimCheck);
@@ -1542,6 +1601,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        homeResumedVisible = true;
         // The window regains focus during this resume and Android briefly
         // focuses the first icon before restoreLaunchFocus moves the ring back.
         // Mute the icon focus effects until that settles, so only one icon
@@ -1605,6 +1665,7 @@ public final class MainActivity extends Activity {
         ControllerRemapManager.ensureInputDaemon(this);
         if (PavoInputService.shouldRun(this)) PavoInputService.ensureStarted(this);
         else PavoInputService.stop(this);
+        QuickPanelEdgeHandle.attach(this);
         DeviceProfile.get(this);
         new Thread(new Runnable() {
             @Override
@@ -1618,19 +1679,22 @@ public final class MainActivity extends Activity {
         if (tunerOn && new TuneStore(this).hasOverrides()) PerAppTuneService.start(this);
         // Keep the saved clock caps applied while HOLD is on: the vendor daemon
         // restores stock clocks under load otherwise.
-        if (tunerOn && prefs.perfHoldEnabled()) PerfTuneService.start(this);
+        boolean stockProfile = false;
+        try {
+            TuneConfig globalCfg = new TuneStore(this).global();
+            stockProfile = globalCfg != null && PerfProfiles.STOCK.equals(globalCfg.profile);
+        } catch (Throwable ignored) {
+        }
+        if (tunerOn && prefs.perfHoldEnabled() && !stockProfile) PerfTuneService.start(this);
         // Re-arm the background fan control after an update, a reboot or a
         // process kill; otherwise the curve only comes back when Fan Control
         // is opened by hand. With fan control off the blower stays with Odin.
         if (prefs.fanControlEnabled()) {
             if (new FanProfileStore(this).hasOverrides()) {
                 PerAppFanService.start(this);
-            } else if (prefs.fanAppMode() == FanActivity.MODE_CURVE
-                    || prefs.fanAppMode() == FanActivity.MODE_HOLD
-                    || FanCurve.isPresetMode(prefs.fanAppMode())
-                    || prefs.fanAppMode() == PerfTuner.FAN_SMART) {
-                // Smart is driven by our own controller too, so it needs the service
-                // running from the first launch, not only after Fan Control is opened.
+            } else if (FanProfile.isLoopMode(prefs.fanAppMode())) {
+                // Only Pavo-controlled modes (presets, HOLD, HIGH) run a loop;
+                // STOCK hands the fan to the system.
                 FanControl.start(this);
             }
         }
@@ -1678,6 +1742,7 @@ public final class MainActivity extends Activity {
         clockHandler.removeCallbacks(clockTick);
         clockHandler.post(clockTick);
         handler.removeCallbacks(statsTick);
+        headerStatusTicks = 0;
         handler.post(statsTick);
         updateStatsVisibility();
         updateHeaderStatusVisibility();
@@ -1691,7 +1756,7 @@ public final class MainActivity extends Activity {
         if (pager != null) updateWidgetPages(pager.currentPage());
         homeVisualsIdle = false;
         handler.removeCallbacks(homeIdleTick);
-        handler.postDelayed(homeIdleTick, HOME_IDLE_MS);
+        handler.postDelayed(homeIdleTick, HOME_IDLE_MS + 80L);
         hideBurnInDim();
         startBurnInProtection();
         scheduleBurnInDim();
@@ -1789,6 +1854,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        homeResumedVisible = false;
         captureDrawerFocus();
         activityResumed = false;
         recycleHomeVelocity();
@@ -1798,6 +1864,8 @@ public final class MainActivity extends Activity {
         setHomeLiquidPaused(true);
         setHomeIconsPaused(true);
         handler.removeCallbacks(homeIdleTick);
+        handler.removeCallbacks(drawerIdleTick);
+        if (drawerVisualsIdle) setDrawerIdlePaused(false);
         resetHomeOffset();
         hideBurnInDim();
         handler.removeCallbacks(burnInDimCheck);
@@ -1990,11 +2058,21 @@ public final class MainActivity extends Activity {
                 // derived accent actually changed, not on every resume/reload.
                 if (accent != lastWallpaperAccent) {
                     lastWallpaperAccent = accent;
-                    if (dots != null && pager != null) {
-                        lastDotsCount = -1;
-                        updateDots(pager.currentPage(), pager.pageCount());
-                    }
-                    refreshBuiltinIcons();
+                    // WallpaperView notifies from onSizeChanged, which runs during
+                    // the layout pass. Rebuilding the dock/dots synchronously would
+                    // replace views mid-layout, leaving the new dock children
+                    // unmeasured at 0x0. Defer until after layout.
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (dots != null && pager != null) {
+                                lastDotsCount = -1;
+                                updateDots(pager.currentPage(), pager.pageCount());
+                            }
+                            refreshBuiltinIcons();
+                        }
+                    });
                 }
                 handler.post(dockBackdropUpdate);
             }
@@ -4285,7 +4363,7 @@ public final class MainActivity extends Activity {
                 setHomeLiquidPaused(false);
                 setHomeIconsPaused(false);
                 handler.removeCallbacks(homeIdleTick);
-                handler.postDelayed(homeIdleTick, HOME_IDLE_MS);
+                handler.postDelayed(homeIdleTick, HOME_IDLE_MS + 80L);
             }
             @Override public void onViewDetachedFromWindow(View v) {
                 cardBackdrops.remove(live);
@@ -10996,6 +11074,8 @@ public final class MainActivity extends Activity {
         if (!prepareDrawer(popup)) return;
         cancelDrawerSlide();
         drawerSwipeActive = false;
+        drawerVisualsIdle = false;
+        noteDrawerActivity();
 
         if (drawerPopup) {
             final int openToken = drawerAnimationToken;
@@ -11236,6 +11316,8 @@ public final class MainActivity extends Activity {
                 } else {
                     drawerSwipeProgress = 0f;
                     drawer.setVisibility(View.GONE);
+                    handler.removeCallbacks(drawerIdleTick);
+                    setDrawerIdlePaused(false);
                     dropDrawerCardLayerNow();
                     setHomeLiveBlur(false);
                     drawer.setTranslationY(0f);
@@ -11788,6 +11870,10 @@ public final class MainActivity extends Activity {
                     if (pos >= 0) drawerFocusIndex = pos;
                 }
             });
+            if (drawerVisualsIdle) {
+                v.setIconAnimationPaused(true);
+                v.setMarqueePaused(true);
+            }
             v.setLayoutParams(new android.widget.AbsListView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             return v;
@@ -13064,34 +13150,54 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void updateHeaderStatus() {
-        if (recordingStatusGlyph != null) {
-            boolean recording = ScreenRecorderService.isRecording();
-            recordingStatusGlyph.setActive(recording);
-            recordingStatusGlyph.setContentDescription(recording
-                    ? "Screen recording active, open recorder"
-                    : "Start entire-screen recording");
-            recordingStatusGlyph.invalidate();
+    private String lastRecordingDesc;
+    private int lastBluetoothMode = -1;
+    private int lastSoundMode = -1;
+    private String lastBluetoothDesc;
+    private String lastSoundDesc;
+
+    private void updateRecordingStatus() {
+        if (recordingStatusGlyph == null) return;
+        boolean recording = ScreenRecorderService.isRecording();
+        recordingStatusGlyph.setActive(recording);
+        String desc = recording
+                ? "Screen recording active, open recorder"
+                : "Start entire-screen recording";
+        if (!desc.equals(lastRecordingDesc)) {
+            lastRecordingDesc = desc;
+            recordingStatusGlyph.setContentDescription(desc);
         }
+    }
+
+    private void updateHeaderStatus() {
+        updateRecordingStatus();
         if (bluetoothStatusGlyph != null && prefs.bluetoothStatusVisible()) {
             int mode = bluetoothMode();
             bluetoothStatusGlyph.setBluetoothMode(mode);
-            bluetoothStatusGlyph.setContentDescription(
-                    mode == HeaderStatusGlyph.BLUETOOTH_CONNECTED
-                            ? "Bluetooth connected"
-                            : mode == HeaderStatusGlyph.BLUETOOTH_ON
-                            ? "Bluetooth on, not connected"
-                            : "Bluetooth off");
+            String desc = mode == HeaderStatusGlyph.BLUETOOTH_CONNECTED
+                    ? "Bluetooth connected"
+                    : mode == HeaderStatusGlyph.BLUETOOTH_ON
+                    ? "Bluetooth on, not connected"
+                    : "Bluetooth off";
+            if (mode != lastBluetoothMode || !desc.equals(lastBluetoothDesc)) {
+                lastBluetoothMode = mode;
+                lastBluetoothDesc = desc;
+                bluetoothStatusGlyph.setContentDescription(desc);
+            }
         }
         if (soundStatusGlyph != null && prefs.soundStatusVisible()) {
             int mode = notificationSoundMode();
             soundStatusGlyph.setSoundMode(mode);
-            soundStatusGlyph.setContentDescription(
-                    mode == HeaderStatusGlyph.SOUND_NORMAL
-                            ? "Notification sounds on"
-                            : mode == HeaderStatusGlyph.SOUND_VIBRATE
-                            ? "Notification sounds on vibrate"
-                            : "Notification sounds silent");
+            String desc = mode == HeaderStatusGlyph.SOUND_NORMAL
+                    ? "Notification sounds on"
+                    : mode == HeaderStatusGlyph.SOUND_VIBRATE
+                    ? "Notification sounds on vibrate"
+                    : "Notification sounds silent";
+            if (mode != lastSoundMode || !desc.equals(lastSoundDesc)) {
+                lastSoundMode = mode;
+                lastSoundDesc = desc;
+                soundStatusGlyph.setContentDescription(desc);
+            }
         }
     }
 
@@ -18525,6 +18631,7 @@ public final class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (PavoInputService.isSystemFallbackButton(this, event)) return true;
         if (event.getAction() == KeyEvent.ACTION_UP
                 && (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A
                     || event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_Y

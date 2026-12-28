@@ -19,12 +19,18 @@ final class ForegroundApp {
     private static final String FILE = "top_app.txt";
     private static final Pattern PACKAGE = Pattern.compile(
             "([A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+)/");
+    private static long lastRequestAtMs;
 
     private ForegroundApp() {
     }
 
     static void request(Context context) {
         if (context == null) return;
+        File existing = new File(context.getFilesDir(), FILE);
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastRequestAtMs < 2500L) return;
+        if (existing.isFile() && nowMs - existing.lastModified() < 2500L) return;
+        lastRequestAtMs = nowMs;
         String dir = context.getFilesDir().getAbsolutePath();
         // Prefer the focused window. On some Android 15 builds topResumedActivity
         // can still name the previously mapped game while its task is in Recents,
@@ -34,7 +40,7 @@ final class ForegroundApp {
         // The snapshot is written to a temporary file and renamed, so readers
         // never observe a half-written or empty file while dumpsys is running.
         String tmp = FILE + ".new";
-        String body = "#!/system/bin/sh\ncd " + quote(dir)
+        String body = "#!/system/bin/sh\n[ -f \"$0\" ] && rm -f \"$0\" 2>/dev/null\ncd " + quote(dir)
                 + " || exit 1\n{ dumpsys window 2>/dev/null | grep -m1 'mCurrentFocus='; "
                 + "dumpsys window 2>/dev/null | grep -m1 'mFocusedApp='; "
                 + "dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity; }"
@@ -42,14 +48,18 @@ final class ForegroundApp {
                 + "[ -n \"$uid\" ] && chown $uid:$uid " + tmp + " 2>/dev/null\n"
                 + "chmod 644 " + tmp + " 2>/dev/null\n"
                 + "mv -f " + tmp + " " + FILE + " 2>/dev/null\n";
-        File script = new File(context.getFilesDir(), "top_app.sh");
-        try (FileOutputStream out = new FileOutputStream(script)) {
-            out.write(body.getBytes("UTF-8"));
+        File cache = context.getCacheDir();
+        if (cache == null) return;
+        File script;
+        try {
+            script = File.createTempFile("pavo-top-", ".sh", cache);
+            try (FileOutputStream out = new FileOutputStream(script)) {
+                out.write(body.getBytes("UTF-8"));
+            }
+            script.setReadable(true, false);
         } catch (Throwable ignored) {
             return;
         }
-        script.setReadable(true, false);
-        script.setExecutable(true, false);
         PServer.run("sh " + quote(script.getAbsolutePath()));
     }
 

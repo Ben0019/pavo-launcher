@@ -88,13 +88,13 @@ final class PerfSampler {
             + "fi\n"
             + "} > \"$tmp\" 2>/dev/null\n"
             + "chmod 644 \"$tmp\"\n"
-            + "mv \"$tmp\" \"$out\"\n"
-            + "cp \"$out\" /data/local/tmp/aurora-fps-last.txt 2>/dev/null\n";
+            + "mv \"$tmp\" \"$out\"\n";
 
     /** Privileged snapshot used when SELinux hides the counters from apps. */
     private static final String PROC_SCRIPT =
-            "out=\"$1\"; tmp=\"$out.tmp\"\n"
+            "out=\"$1\"; tok=\"$2\"; tmp=\"$out.tmp\"\n"
             + "{\n"
+            + "  echo \"TOKEN:$tok\"\n"
             + "  echo '##STAT'\n"
             + "  cat /proc/stat 2>/dev/null\n"
             + "  echo '##GPUCLK'\n"
@@ -102,6 +102,10 @@ final class PerfSampler {
             + " || cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null\n"
             + "  echo '##GPUMAX'\n"
             + "  cat /sys/class/kgsl/kgsl-3d0/max_gpuclk 2>/dev/null\n"
+            + "  echo '##GPUCAP'\n"
+            + "  cat /sys/class/kgsl/kgsl-3d0/devfreq/max_freq 2>/dev/null\n"
+            + "  echo '##GPUAVAIL'\n"
+            + "  cat /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null\n"
             + "  echo '##GPUPCT'\n"
             + "  cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null\n"
             + "  echo '##GPUBUSY'\n"
@@ -111,46 +115,102 @@ final class PerfSampler {
             + "chmod 644 \"$tmp\" 2>/dev/null\n"
             + "mv \"$tmp\" \"$out\" 2>/dev/null\n";
 
-    private static File procScript;
-    private static long procKickNs;
-    private static int procFailures;
+    private static final long PROC_TIMEOUT_NS = 3_000_000_000L;
+    private static final long SNAPSHOT_HOLD_NS = 3_500_000_000L;
+    private static final long[] PROC_BACKOFF_NS = {
+            0L, 2_000_000_000L, 5_000_000_000L, 15_000_000_000L, 60_000_000_000L
+    };
+    private File procScript;
+    private File procOut;
+    private String procToken;
+    private long procStartedNs;
+    private long procNextKickNs;
+    private int procFailures;
+    private long procSeq;
     private String rootText;
-    private final long[] prevIdleUs = new long[PerfStats.MAX_CORES];
-    private final long[] prevIdleAt = new long[PerfStats.MAX_CORES];
 
+    /**
+     * Continuous privileged snapshot pipeline. The script writes a tokenised
+     * file; as soon as one result is consumed the next run is started so the
+     * following sample has fresh GPU counters instead of showing — every other
+     * tick. A slow/failed run only backs off; it never permanently disables
+     * metrics for the process.
+     */
     private String rootSnapshot(Context context, long now) {
-        // Stock SELinux forbids pservice from writing into app data, so this is
-        // only useful on permissive/rooted units. Stop retrying after two misses.
-        if (procFailures >= 2) return null;
-        if (context == null || !PServer.available()) return null;
+        if (context == null) return null;
         File cache = context.getCacheDir();
         if (cache == null) return null;
+        String text = null;
         try {
-            if (procScript == null || !procScript.exists()) {
-                procScript = freshScript(cache, "aurora-proc-", PROC_SCRIPT);
-                if (procScript == null) return null;
+            if (procToken != null && procOut != null) {
+                String outText = procOut.isFile() ? readAllText(procOut) : null;
+                if (outText != null) {
+                    try { procOut.delete(); } catch (Throwable ignored) {}
+                    if (outText.contains("TOKEN:" + procToken)) {
+                        text = outText;
+                        procToken = null;
+                        procOut = null;
+                        procFailures = 0;
+                        procNextKickNs = 0L;
+                    } else {
+                        procToken = null;
+                        procOut = null;
+                        procFailures++;
+                        procNextKickNs = now + PROC_BACKOFF_NS[
+                                Math.min(procFailures, PROC_BACKOFF_NS.length - 1)];
+                    }
+                } else if (now - procStartedNs > PROC_TIMEOUT_NS) {
+                    try { procOut.delete(); } catch (Throwable ignored) {}
+                    procToken = null;
+                    procOut = null;
+                    procFailures++;
+                    procNextKickNs = now + PROC_BACKOFF_NS[
+                            Math.min(procFailures, PROC_BACKOFF_NS.length - 1)];
+                }
             }
-            File out = new File(cache, "aurora-proc.txt");
-            String text = readAllText(out);
-            if (text != null) {
-                procFailures = 0;
-                return text;
+            if (procToken == null && now >= procNextKickNs && PServer.available()) {
+                if (procScript == null || !procScript.isFile()) {
+                    procScript = freshScript(cache, "aurora-proc-", PROC_SCRIPT);
+                }
+                if (procScript != null && procScript.isFile()) {
+                    String token = Long.toString(now) + "-" + Long.toString(++procSeq);
+                    File out = new File(cache, "aurora-proc-" + token + ".txt");
+                    if (PServer.run("sh " + procScript.getAbsolutePath() + " "
+                            + out.getAbsolutePath() + " " + token)) {
+                        procToken = token;
+                        procOut = out;
+                        procStartedNs = now;
+                    } else {
+                        procFailures++;
+                        procNextKickNs = now + PROC_BACKOFF_NS[
+                                Math.min(procFailures, PROC_BACKOFF_NS.length - 1)];
+                    }
+                }
             }
-            if (procKickNs != 0 && now - procKickNs > 1_500_000_000L) {
-                // The helper ran but nothing landed in app data: give up.
-                procFailures++;
-                procKickNs = 0;
-                return null;
+        } catch (Throwable ignored) {
+        }
+        return text;
+    }
+
+    /** Drop stale sampler scripts/outputs left by earlier service runs. */
+    static void cleanupCache(Context context) {
+        if (context == null) return;
+        File cache = context.getCacheDir();
+        if (cache == null) return;
+        File[] files = cache.listFiles();
+        if (files == null) return;
+        long old = System.currentTimeMillis() - 60L * 60L * 1000L;
+        for (File f : files) {
+            if (f == null) continue;
+            String n = f.getName();
+            if (n.startsWith("aurora-proc-") || n.startsWith("aurora-proc.")
+                    || n.startsWith("aurora-fps-") || n.startsWith("aurora-fps.")) {
+                try { f.delete(); } catch (Throwable ignored) {}
+            } else if (n.startsWith("pavo-root-") && f.lastModified() < old) {
+                try { f.delete(); } catch (Throwable ignored) {}
+            } else if (n.startsWith("pavo-top-") && n.endsWith(".sh") && f.lastModified() < old) {
+                try { f.delete(); } catch (Throwable ignored) {}
             }
-            if (procKickNs == 0) {
-                procKickNs = now;
-                if (!writeScript(procScript, PROC_SCRIPT)) return null;
-                PServer.run("sh " + procScript.getAbsolutePath()
-                        + " " + out.getAbsolutePath());
-            }
-            return null;
-        } catch (Throwable t) {
-            return null;
         }
     }
 
@@ -170,7 +230,6 @@ final class PerfSampler {
             java.io.FileOutputStream fos = new java.io.FileOutputStream(script, false);
             try {
                 fos.write(body.getBytes("UTF-8"));
-                fos.getFD().sync();
             } finally {
                 fos.close();
             }
@@ -202,6 +261,8 @@ final class PerfSampler {
     private final int coreCount;
     private final long[] prevTotal = new long[PerfStats.MAX_CORES];
     private final long[] prevIdle = new long[PerfStats.MAX_CORES];
+    private final long[] prevIdleUs = new long[PerfStats.MAX_CORES];
+    private final long[] prevIdleAt = new long[PerfStats.MAX_CORES];
     private long prevCpuTotal;
     private long prevCpuIdle;
     private long prevGpuBusy;
@@ -228,6 +289,38 @@ final class PerfSampler {
     private String cachedTargetPkg;
     private String cachedTargetCls;
     private long cachedAppRamKb;
+    private String writtenLayerHint;
+
+    private final long[] cachedCoreCapHz = new long[PerfStats.MAX_CORES];
+    private final long[] lastCoreCurHz = new long[PerfStats.MAX_CORES];
+    private final long[] lastCoreCurAtNs = new long[PerfStats.MAX_CORES];
+    private final boolean[] coreOnlineSeen = new boolean[PerfStats.MAX_CORES];
+    private final float[] smoothedCore = new float[PerfStats.MAX_CORES];
+    private final boolean[] coreSmoothed = new boolean[PerfStats.MAX_CORES];
+    private boolean haveSmoothedCpu;
+    private float smoothedCpu;
+    private int shownCpu;
+    private long lastCpuSmoothNs;
+    private long lastCpuShownAtNs;
+    private boolean cpuShownValid;
+    private final float[] cpuRawWindow = new float[5];
+    private int cpuRawCount;
+    private int cpuRawIndex;
+    private final float[] gpuRawWindow = new float[5];
+    private int gpuRawCount;
+    private int gpuRawIndex;
+    private boolean haveSmoothedGpu;
+    private float smoothedGpu;
+    private int shownGpu;
+    private long lastGpuSmoothNs;
+    private long lastGpuShownAtNs;
+    private boolean gpuShownValid;
+    private long heldCpuHz, heldCpuMaxHz, heldClockAtNs;
+    private long heldGpuHz, heldGpuMaxHz, heldGpuCapHz, heldGpuHwMax, heldGpuClockAtNs;
+    private float heldCpuTempC, heldGpuTempC;
+    private long heldCpuTempAtNs, heldGpuTempAtNs;
+    private File[][] idleTimeFiles;
+    private boolean idleFilesScanned;
 
     PerfSampler() {
         int count = 0;
@@ -278,16 +371,112 @@ final class PerfSampler {
         prevNetAt = now;
     }
 
+    private static float alphaFor(long dtNs, double tauSec) {
+        double dt = Math.max(0.05, Math.min(3.0, dtNs / 1_000_000_000.0));
+        return (float) (1.0 - Math.exp(-dt / Math.max(0.1, tauSec)));
+    }
+
+    private static float clampPercent(float v) {
+        return Math.max(0f, Math.min(100f, v));
+    }
+
+    private static float windowMedian(float[] window, int count) {
+        float[] copy = java.util.Arrays.copyOf(window, count);
+        java.util.Arrays.sort(copy);
+        if ((count & 1) == 1) return copy[count / 2];
+        return (copy[count / 2 - 1] + copy[count / 2]) / 2f;
+    }
+
+    private void applyCpuUsage(PerfStats s, float raw, long nowNs) {
+        if (raw >= 0f) {
+            cpuRawWindow[cpuRawIndex] = clampPercent(raw);
+            cpuRawIndex = (cpuRawIndex + 1) % cpuRawWindow.length;
+            if (cpuRawCount < cpuRawWindow.length) cpuRawCount++;
+            raw = windowMedian(cpuRawWindow, cpuRawCount);
+            if (!haveSmoothedCpu) {
+                haveSmoothedCpu = true;
+                smoothedCpu = raw;
+                shownCpu = Math.round(raw);
+            } else {
+                float a = alphaFor(nowNs - lastCpuSmoothNs, 1.6);
+                smoothedCpu += a * (raw - smoothedCpu);
+                int rounded = Math.round(smoothedCpu);
+                if (rounded != shownCpu) shownCpu = rounded;
+            }
+            lastCpuSmoothNs = nowNs;
+            cpuShownValid = true;
+            lastCpuShownAtNs = nowNs;
+            s.cpuUsage = shownCpu;
+            s.cpuUsageKnown = true;
+        } else if (cpuShownValid && nowNs - lastCpuShownAtNs <= SNAPSHOT_HOLD_NS) {
+            s.cpuUsage = shownCpu;
+            s.cpuUsageKnown = true;
+        } else {
+            s.cpuUsage = 0;
+            s.cpuUsageKnown = false;
+        }
+    }
+
+    private void applyGpuUsage(PerfStats s, int raw, long nowNs) {
+        if (raw >= 0) {
+            gpuRawWindow[gpuRawIndex] = Math.max(0, Math.min(100, raw));
+            gpuRawIndex = (gpuRawIndex + 1) % gpuRawWindow.length;
+            if (gpuRawCount < gpuRawWindow.length) gpuRawCount++;
+            float filtered = windowMedian(gpuRawWindow, gpuRawCount);
+            if (!haveSmoothedGpu) {
+                haveSmoothedGpu = true;
+                smoothedGpu = filtered;
+                shownGpu = Math.round(filtered);
+            } else {
+                float a = alphaFor(nowNs - lastGpuSmoothNs, 1.5);
+                smoothedGpu += a * (filtered - smoothedGpu);
+                int rounded = Math.round(smoothedGpu);
+                if (rounded != shownGpu) shownGpu = rounded;
+            }
+            lastGpuSmoothNs = nowNs;
+            gpuShownValid = true;
+            lastGpuShownAtNs = nowNs;
+            s.gpuUsage = shownGpu;
+            s.gpuUsageKnown = true;
+        } else if (gpuShownValid && nowNs - lastGpuShownAtNs <= SNAPSHOT_HOLD_NS) {
+            s.gpuUsage = shownGpu;
+            s.gpuUsageKnown = true;
+        } else {
+            s.gpuUsage = 0;
+            s.gpuUsageKnown = false;
+        }
+    }
+
     private void readCpu(PerfStats s, Context context) {
+        long nowNs = System.nanoTime();
         long maxCur = 0;
         long maxCap = 0;
-        int online = 0;
         for (int i = 0; i < s.coreCount; i++) {
             File base = new File("/sys/devices/system/cpu/cpu" + i);
-            boolean isOnline = i == 0 || readInt(new File(base, "online"), 1) != 0;
+            boolean isOnline;
+            if (i == 0) {
+                isOnline = true;
+            } else {
+                File onlineFile = new File(base, "online");
+                String ot = onlineFile.exists() ? readText(onlineFile) : null;
+                if (ot != null) isOnline = !"0".equals(ot.trim());
+                else if (!onlineFile.exists()) isOnline = true;
+                else isOnline = coreOnlineSeen[i];
+            }
+            coreOnlineSeen[i] = isOnline;
             s.coreOnline[i] = isOnline;
-            long cap = readLong(new File(base, "cpufreq/cpuinfo_max_freq")) * 1000L;
+            long cap = cachedCoreCapHz[i];
+            if (cap <= 0) {
+                cap = readLong(new File(base, "cpufreq/cpuinfo_max_freq")) * 1000L;
+                if (cap > 0) cachedCoreCapHz[i] = cap;
+            }
             long cur = readLong(new File(base, "cpufreq/scaling_cur_freq")) * 1000L;
+            if (cur > 0) {
+                lastCoreCurHz[i] = cur;
+                lastCoreCurAtNs[i] = nowNs;
+            } else if (nowNs - lastCoreCurAtNs[i] <= SNAPSHOT_HOLD_NS) {
+                cur = lastCoreCurHz[i];
+            }
             long policyMax = readLong(new File(base, "cpufreq/scaling_max_freq")) * 1000L;
             if (isOnline && cap > 0 && policyMax > 0 && policyMax < cap * 0.92f) {
                 s.cpuCapped = true;
@@ -295,115 +484,151 @@ final class PerfSampler {
             s.coreMaxHz[i] = cap;
             s.coreHz[i] = cur;
             if (isOnline) {
-                online++;
                 if (cur > maxCur) maxCur = cur;
                 if (cap > maxCap) maxCap = cap;
             }
         }
+        if (maxCur > 0) {
+            heldCpuHz = maxCur;
+            heldCpuMaxHz = maxCap;
+            heldClockAtNs = nowNs;
+        } else {
+            if (nowNs - heldClockAtNs <= SNAPSHOT_HOLD_NS) {
+                maxCur = heldCpuHz;
+                maxCap = heldCpuMaxHz;
+            }
+        }
+        if (maxCap <= 0 && nowNs - heldClockAtNs <= SNAPSHOT_HOLD_NS) {
+            maxCap = heldCpuMaxHz;
+        }
         s.cpuHz = maxCur;
         s.cpuMaxHz = maxCap;
 
-        // Stock firmware denies untrusted apps /proc/stat (SELinux proc_stat),
-        // which used to leave CPU and core load stuck at 0%. Fall back to a
-        // privileged snapshot; it lags one refresh, which is invisible here.
+        float cpuTemp = ThermalSensors.cpuTemp();
+        if (cpuTemp > 0f) {
+            heldCpuTempC = cpuTemp;
+            heldCpuTempAtNs = nowNs;
+        } else if (nowNs - heldCpuTempAtNs <= SNAPSHOT_HOLD_NS) {
+            cpuTemp = heldCpuTempC;
+        }
+        s.cpuTempC = cpuTemp;
+
         rootText = null;
         String stat = readAllText(new File("/proc/stat"));
-        boolean haveStat = stat != null && stat.contains("cpu0");
+        if (stat != null && stat.contains("cpu0")) {
+            parseStatUsage(s, stat, nowNs);
+            return;
+        }
+        // /proc/stat is hidden from untrusted apps on this firmware. Prefer
+        // the privileged snapshot over cpuidle residency: cluster-power-collapse
+        // cores freeze their cpuidle timers, which makes residency read them as
+        // 100% busy and inflates CPU% from ~5% to ~40%. The same snapshot also
+        // serves the GPU counters below, so this is still one script per sample.
+        if (PServer.available()) {
+            rootText = rootSnapshot(context, nowNs);
+            if (rootText != null) {
+                String rootStat = section(rootText, "STAT");
+                if (rootStat != null && rootStat.contains("cpu0")) {
+                    parseStatUsage(s, rootStat, nowNs);
+                    return;
+                }
+            }
+            applyCpuUsage(s, -1f, nowNs);
+            s.coreStatsKnown = false;
+            return;
+        }
+        if (readUsageFromIdle(s, nowNs)) return;
+        applyCpuUsage(s, -1f, nowNs);
+        s.coreStatsKnown = false;
+    }
 
-        float sumUsage = 0f;
-        int usageCount = 0;
+    private void parseStatUsage(PerfStats s, String stat, long nowNs) {
+        float alpha = haveSmoothedCpu
+                ? alphaFor(nowNs - lastCpuSmoothNs, 1.3) : 1f;
         long aggregateTotal = 0;
         long aggregateIdle = 0;
         boolean haveAggregate = false;
-        if (haveStat) {
-            for (String line : stat.split("\n")) {
-                if (!line.startsWith("cpu")) break;
-                String[] p = line.trim().split("\\s+");
-                if (p.length < 5) continue;
-                if (line.startsWith("cpu ")) {
-                    long total = 0;
-                    int fields = Math.min(8, p.length - 1);
-                    for (int i = 1; i <= fields; i++) total += parseLong(p[i]);
-                    aggregateTotal = total;
-                    aggregateIdle = parseLong(p[4])
-                            + (p.length > 5 ? parseLong(p[5]) : 0);
-                    haveAggregate = true;
-                    continue;
-                }
-                int index;
-                try {
-                    index = Integer.parseInt(p[0].substring(3));
-                } catch (Throwable ignored) {
-                    continue;
-                }
-                if (index < 0 || index >= s.coreCount) continue;
+        long onlineDt = 0;
+        long onlineDi = 0;
+        for (String line : stat.split("\n")) {
+            if (!line.startsWith("cpu")) break;
+            String[] p = line.trim().split("\\s+");
+            if (p.length < 5) continue;
+            if (line.startsWith("cpu ")) {
                 long total = 0;
                 int fields = Math.min(8, p.length - 1);
                 for (int i = 1; i <= fields; i++) total += parseLong(p[i]);
-                long idle = parseLong(p[4]) + (p.length > 5 ? parseLong(p[5]) : 0);
-                if (prevTotal[index] == 0) {
-                    s.coreUsage[index] = 0f;
+                aggregateTotal = total;
+                aggregateIdle = parseLong(p[4])
+                        + (p.length > 5 ? parseLong(p[5]) : 0);
+                haveAggregate = true;
+                continue;
+            }
+            int index;
+            try {
+                index = Integer.parseInt(p[0].substring(3));
+            } catch (Throwable ignored) {
+                continue;
+            }
+            if (index < 0 || index >= s.coreCount) continue;
+            long total = 0;
+            int fields = Math.min(8, p.length - 1);
+            for (int i = 1; i <= fields; i++) total += parseLong(p[i]);
+            long idle = parseLong(p[4]) + (p.length > 5 ? parseLong(p[5]) : 0);
+            long dt = total - prevTotal[index];
+            long di = idle - prevIdle[index];
+            if (prevTotal[index] > 0 && dt > 0) {
+                float raw = clampPercent((dt - di) * 100f / dt);
+                if (!coreSmoothed[index]) {
+                    smoothedCore[index] = raw;
+                    coreSmoothed[index] = true;
                 } else {
-                    long dt = total - prevTotal[index];
-                    long di = idle - prevIdle[index];
-                    s.coreUsage[index] = dt > 0
-                            ? clamp((dt - di) * 100f / dt, 0f, 100f) : 0f;
+                    smoothedCore[index] += alpha * (raw - smoothedCore[index]);
                 }
-                prevTotal[index] = total;
-                prevIdle[index] = idle;
+                s.coreUsage[index] = smoothedCore[index];
                 if (s.coreOnline[index]) {
-                    sumUsage += s.coreUsage[index];
-                    usageCount++;
+                    onlineDt += dt;
+                    onlineDi += di;
                 }
+            } else {
+                s.coreUsage[index] = 0f;
             }
+            prevTotal[index] = total;
+            prevIdle[index] = idle;
         }
-
-        s.cpuTempC = ThermalSensors.cpuTemp();
-        if (!haveStat) {
-            // No /proc/stat: derive load from per-core idle residency, which
-            // stock firmware still exposes to apps.
-            if (readUsageFromIdle(s)) {
-                return;
-            }
-            rootText = rootSnapshot(context, System.nanoTime());
-            if (rootText != null) {
-                stat = section(rootText, "STAT");
-                haveStat = stat != null && stat.contains("cpu0");
-            }
-            if (!haveStat) {
-                s.cpuUsage = 0;
-                s.cpuUsageKnown = false;
-                s.coreStatsKnown = false;
-                return;
-            }
-        }
-        s.cpuUsageKnown = true;
         s.coreStatsKnown = true;
-        if (haveAggregate && prevCpuTotal > 0) {
-            long dt = aggregateTotal - prevCpuTotal;
-            long di = aggregateIdle - prevCpuIdle;
-            s.cpuUsage = dt > 0
-                    ? Math.round(clamp((dt - di) * 100f / dt, 0f, 100f)) : 0;
-        } else {
-            s.cpuUsage = usageCount > 0 ? Math.round(sumUsage / usageCount) : 0;
-        }
+        float rawCpu = -1f;
         if (haveAggregate) {
+            if (prevCpuTotal > 0 && aggregateTotal > prevCpuTotal) {
+                long dt = aggregateTotal - prevCpuTotal;
+                long di = aggregateIdle - prevCpuIdle;
+                rawCpu = clampPercent((dt - di) * 100f / dt);
+            }
             prevCpuTotal = aggregateTotal;
             prevCpuIdle = aggregateIdle;
+        } else if (onlineDt > 0) {
+            rawCpu = clampPercent((onlineDt - onlineDi) * 100f / onlineDt);
         }
+        applyCpuUsage(s, rawCpu, nowNs);
     }
 
     /**
      * CPU load from cpuidle residency: a core is busy whenever it is not in an
      * idle state. Works on firmwares that deny /proc/stat to untrusted apps.
      */
-    private boolean readUsageFromIdle(PerfStats s) {
+    private boolean readUsageFromIdle(PerfStats s, long nowNs) {
+        if (!scanIdleFiles(s.coreCount)) return false;
         long now = android.os.SystemClock.elapsedRealtime();
         int measured = 0;
         float sum = 0f;
         for (int i = 0; i < s.coreCount; i++) {
-            if (!s.coreOnline[i]) continue;
-            long idleUs = idleTimeUs(i);
+            if (!s.coreOnline[i]) {
+                prevIdleAt[i] = 0;
+                continue;
+            }
+            File[] files = idleTimeFiles[i];
+            if (files == null || files.length == 0) continue;
+            long idleUs = idleTimeUs(files);
             if (idleUs < 0) {
                 prevIdleAt[i] = 0;
                 continue;
@@ -416,24 +641,70 @@ final class PerfSampler {
             double elapsedUs = (now - at) * 1000.0;
             double idle = idleUs - before;
             if (elapsedUs <= 0 || idle < 0) continue;
-            s.coreUsage[i] = clamp((float) (100.0 * (1.0 - idle / elapsedUs)), 0f, 100f);
+            float raw = clampPercent((float) (100.0 - 100.0 * idle / elapsedUs));
+            if (!coreSmoothed[i]) {
+                smoothedCore[i] = raw;
+                coreSmoothed[i] = true;
+            } else {
+                float alpha = alphaFor(nowNs - lastCpuSmoothNs, 1.3);
+                smoothedCore[i] += alpha * (raw - smoothedCore[i]);
+            }
+            s.coreUsage[i] = smoothedCore[i];
             sum += s.coreUsage[i];
             measured++;
         }
-        if (measured == 0) return false;
-        s.cpuUsage = Math.round(sum / measured);
-        s.cpuUsageKnown = true;
         s.coreStatsKnown = true;
+        if (measured == 0) {
+            // Usable but still warming up: hold the previous display instead of
+            // falling through to the root snapshot or flashing a dash.
+            applyCpuUsage(s, -1f, nowNs);
+            return true;
+        }
+        applyCpuUsage(s, sum / measured, nowNs);
         return true;
     }
 
+    private boolean scanIdleFiles(int cores) {
+        if (idleFilesScanned) return idleTimeFiles != null;
+        idleFilesScanned = true;
+        idleTimeFiles = new File[cores][];
+        boolean any = false;
+        for (int i = 0; i < cores; i++) {
+            File base = new File("/sys/devices/system/cpu/cpu" + i + "/cpuidle");
+            List<File> list = new ArrayList<>();
+            File[] states = base.listFiles();
+            if (states != null) {
+                for (File st : states) {
+                    if (st == null || !st.isDirectory()) continue;
+                    String name = readText(new File(st, "name"));
+                    if (name != null && name.toUpperCase(Locale.US).contains("POLL")) {
+                        continue;
+                    }
+                    File time = new File(st, "time");
+                    if (time.exists()) list.add(time);
+                }
+            }
+            if (list.isEmpty()) {
+                for (int k = 0; k < 4; k++) {
+                    File f = new File(base, "state" + k + "/time");
+                    if (f.exists()) list.add(f);
+                }
+            }
+            if (!list.isEmpty()) {
+                idleTimeFiles[i] = list.toArray(new File[0]);
+                any = true;
+            }
+        }
+        return any;
+    }
+
     /** Total time (microseconds) each core has spent in idle states, or -1. */
-    private static long idleTimeUs(int core) {
-        String base = "/sys/devices/system/cpu/cpu" + core + "/cpuidle";
+    private static long idleTimeUs(File[] files) {
+        if (files == null || files.length == 0) return -1;
         long total = 0;
         boolean found = false;
-        for (int k = 0; k < 4; k++) {
-            String text = readText(new File(base, "state" + k + "/time"));
+        for (File f : files) {
+            String text = readText(f);
             if (text == null) continue;
             long v = parseLong(text.trim());
             if (v < 0) continue;
@@ -441,6 +712,28 @@ final class PerfSampler {
             found = true;
         }
         return found ? total : -1;
+    }
+
+    private static int parseRatio(String text) {
+        if (text == null || text.trim().isEmpty()) return -1;
+        String[] p = text.trim().split("\\s+");
+        if (p.length < 2) return -1;
+        long busyCount = parseLong(p[0]);
+        long totalCount = parseLong(p[1]);
+        if (totalCount <= 0 || busyCount < 0 || busyCount > totalCount) return -1;
+        return (int) Math.round(clampPercent(busyCount * 100f / totalCount));
+    }
+
+    private static long parseMaxFreq(String text) {
+        if (text == null) return 0;
+        long max = 0;
+        for (String token : text.trim().split("\\s+")) {
+            try {
+                max = Math.max(max, Long.parseLong(token));
+            } catch (Throwable ignored) {
+            }
+        }
+        return max;
     }
 
     private void readGpu(PerfStats s, Context context) {
@@ -451,50 +744,30 @@ final class PerfSampler {
         if (hz <= 0) hz = readLong(new File(kgsl, "gpuclk"));
         long max = readLong(new File(kgsl, "max_gpuclk"));
         long cap = readLong(new File(kgsl, "devfreq/max_freq"));
-        int busy = readPercentValue(new File(kgsl, "gpu_busy_percentage"));
-        // Some Odin kernels expose only the vendor interface; it reports a plain
-        // percentage.
-        int vendorBusy = readPercentValue(new File("/sys/kernel/gpu/gpu_busy"));
-        if (vendorBusy > busy) busy = vendorBusy;
-        // kgsl's gpubusy holds per-window busy/total cycles, not counters that
-        // grow forever. Some kernels report 0% in gpu_busy_percentage while the
-        // ratio is still meaningful, so keep the larger of the two.
-        int ratio = -1;
-        String counters = readText(new File(kgsl, "gpubusy"));
-        if (counters != null) {
-            String[] p = counters.trim().split("\\s+");
-            if (p.length >= 2) {
-                long busyCount = parseLong(p[0]);
-                long totalCount = parseLong(p[1]);
-                if (totalCount > 0 && busyCount >= 0 && busyCount <= totalCount) {
-                    ratio = (int) Math.round(clamp(busyCount * 100f / totalCount, 0f, 100f));
-                }
-            }
+        int busy = parseRatio(readText(new File(kgsl, "gpubusy")));
+        if (busy < 0) {
+            int pct = readPercentValue(new File(kgsl, "gpu_busy_percentage"));
+            if (pct >= 0) busy = pct;
         }
-        if (ratio > busy) busy = ratio;
+        if (busy < 0) {
+            int vendor = readPercentValue(new File("/sys/kernel/gpu/gpu_busy"));
+            if (vendor >= 0) busy = vendor;
+        }
+        long hwMax = parseMaxFreq(readText(new File(kgsl, "gpu_available_frequencies")));
+        if (hwMax > 0) heldGpuHwMax = hwMax;
 
-        if (busy < 0 || hz <= 0 || max <= 0) {
+        if (busy < 0 || hz <= 0 || max <= 0 || cap <= 0 || hwMax <= 0) {
             if (rootText == null) rootText = rootSnapshot(context, System.nanoTime());
             if (rootText != null) {
                 if (busy < 0) {
-                    String pct = section(rootText, "GPUPCT");
-                    if (pct != null && !pct.trim().isEmpty()) {
-                        long v = parseLong(pct.trim());
-                        if (v >= 0) busy = (int) Math.round(clamp(v, 0f, 100f));
-                    }
-                }
-                // Even when the percentage reads 0, the busy/total ratio can
-                // still show work, so take the larger of the two here as well.
-                String raw = section(rootText, "GPUBUSY");
-                if (raw != null) {
-                    String[] p = raw.trim().split("\\s+");
-                    if (p.length >= 2) {
-                        long busyCount = parseLong(p[0]);
-                        long totalCount = parseLong(p[1]);
-                        if (totalCount > 0 && busyCount >= 0 && busyCount <= totalCount) {
-                            int rootRatio = (int) Math.round(
-                                    clamp(busyCount * 100f / totalCount, 0f, 100f));
-                            if (rootRatio > busy) busy = rootRatio;
+                    int ratio = parseRatio(section(rootText, "GPUBUSY"));
+                    if (ratio >= 0) {
+                        busy = ratio;
+                    } else {
+                        String pct = section(rootText, "GPUPCT");
+                        if (pct != null && !pct.trim().isEmpty()) {
+                            long v = parseLong(pct.trim());
+                            if (v >= 0) busy = (int) Math.round(clampPercent(v));
                         }
                     }
                 }
@@ -503,11 +776,17 @@ final class PerfSampler {
                     if (clock != null) hz = parseLong(clock.trim());
                 }
                 if (max <= 0) {
-                    String rootCap = section(rootText, "GPUMAX");
-                    if (rootCap != null) {
-                        max = parseLong(rootCap.trim());
-                        if (cap <= 0) cap = max;
-                    }
+                    String rootMax = section(rootText, "GPUMAX");
+                    if (rootMax != null) max = parseLong(rootMax.trim());
+                }
+                if (cap <= 0) {
+                    String rootCap = section(rootText, "GPUCAP");
+                    if (rootCap != null) cap = parseLong(rootCap.trim());
+                }
+                long rootHw = parseMaxFreq(section(rootText, "GPUAVAIL"));
+                if (rootHw > 0) {
+                    hwMax = rootHw;
+                    heldGpuHwMax = rootHw;
                 }
             }
         }
@@ -521,7 +800,7 @@ final class PerfSampler {
                 if (cap <= 0) cap = devCap;
             }
         }
-        if (hz <= 0 || max <= 0) {
+        if (hz <= 0 || max <= 0 || cap <= 0 || hwMax <= 0) {
             File devfreq = new File("/sys/class/devfreq");
             File[] dirs = devfreq.listFiles();
             if (dirs != null) {
@@ -543,29 +822,36 @@ final class PerfSampler {
             }
         }
 
-        long hardwareMax = 0;
-        String freqs = readText(new File(kgsl, "gpu_available_frequencies"));
-        if (freqs != null) {
-            for (String token : freqs.split("\\s+")) {
-                try {
-                    hardwareMax = Math.max(hardwareMax, Long.parseLong(token));
-                } catch (Throwable ignored) {
-                }
-            }
+        long nowNs = System.nanoTime();
+        if (hz > 0) {
+            heldGpuHz = hz;
+            heldGpuClockAtNs = nowNs;
+        } else if (nowNs - heldGpuClockAtNs <= SNAPSHOT_HOLD_NS) {
+            hz = heldGpuHz;
         }
-        if (hardwareMax > 0 && max > 0 && max < hardwareMax * 0.92f) {
+        if (max > 0) heldGpuMaxHz = max;
+        else if (nowNs - heldGpuClockAtNs <= SNAPSHOT_HOLD_NS) max = heldGpuMaxHz;
+        if (cap > 0) heldGpuCapHz = cap;
+        else if (nowNs - heldGpuClockAtNs <= SNAPSHOT_HOLD_NS) cap = heldGpuCapHz;
+        if (hwMax > 0) heldGpuHwMax = hwMax;
+        else hwMax = heldGpuHwMax;
+
+        if (hwMax > 0 && cap > 0 && cap < hwMax * 0.92f) {
             s.gpuCapped = true;
         }
-
         s.gpuHz = Math.max(0, hz);
-        // The devfreq "max" is only the current cap and drops to the idle step,
-        // which made every ratio read as 100% (red). Grade against the hardware
-        // maximum instead so idle clocks show green and boosts go red.
-        s.gpuMaxHz = hardwareMax > 0 ? hardwareMax : Math.max(0, max);
+        // Grade against the hardware maximum, never the current devfreq cap.
+        s.gpuMaxHz = hwMax > 0 ? hwMax : Math.max(0, max);
         s.gpuCapHz = cap > 0 ? cap : Math.max(0, max);
-        s.gpuUsage = busy;
-        s.gpuUsageKnown = busy >= 0;
-        s.gpuTempC = ThermalSensors.gpuTemp();
+        applyGpuUsage(s, busy, nowNs);
+        float gpuTemp = ThermalSensors.gpuTemp();
+        if (gpuTemp > 0f) {
+            heldGpuTempC = gpuTemp;
+            heldGpuTempAtNs = nowNs;
+        } else if (nowNs - heldGpuTempAtNs <= SNAPSHOT_HOLD_NS) {
+            gpuTemp = heldGpuTempC;
+        }
+        s.gpuTempC = gpuTemp;
     }
 
     private void readMemory(PerfStats s) {
@@ -604,55 +890,70 @@ final class PerfSampler {
     private void readBattery(Context context, PerfStats s) {
         try {
             BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
+            Intent battery = context.registerReceiver(null,
+                    new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             int pct = bm == null ? -1 : bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+            if (pct < 0 && battery != null) {
+                int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                if (level >= 0 && scale > 0) pct = Math.round(level * 100f / scale);
+            }
             if (pct < 0) pct = readInt(new File("/sys/class/power_supply/battery/capacity"), -1);
             s.battery = Math.max(0, Math.min(100, pct));
 
-            long currentUa = bm == null ? 0
-                    : bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
-            if (currentUa == 0 || currentUa == Integer.MIN_VALUE) {
-                currentUa = readLong(new File("/sys/class/power_supply/battery/current_now"));
+            long currentUa = 0;
+            if (bm != null) {
+                currentUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
             }
-            Intent battery = context.registerReceiver(null,
-                    new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            String status = readText(new File("/sys/class/power_supply/battery/status"));
-            if (status != null) {
-                s.charging = "Charging".equalsIgnoreCase(status)
-                        || "Full".equalsIgnoreCase(status);
-            } else if (battery != null) {
+            if (currentUa == 0 || currentUa == Integer.MIN_VALUE) {
+                if (bm == null) {
+                    currentUa = readLong(new File("/sys/class/power_supply/battery/current_now"));
+                }
+            }
+            int plugged = battery == null ? 0
+                    : battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            if (battery != null) {
                 int st = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
                 s.charging = st == BatteryManager.BATTERY_STATUS_CHARGING
                         || st == BatteryManager.BATTERY_STATUS_FULL;
+            } else {
+                String status = readText(new File("/sys/class/power_supply/battery/status"));
+                if (status != null) {
+                    s.charging = "Charging".equalsIgnoreCase(status)
+                            || "Full".equalsIgnoreCase(status);
+                }
             }
-            long voltageUv = readLong(new File("/sys/class/power_supply/battery/voltage_now"));
+            long voltageUv = 0;
+            if (battery != null) {
+                voltageUv = battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) * 1000L;
+            }
             if (voltageUv <= 0) {
-                int mv = battery == null ? -1
-                        : battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1);
-                voltageUv = mv * 1000L;
+                voltageUv = readLong(new File("/sys/class/power_supply/battery/voltage_now"));
             }
-            // Battery temperature: sysfs reports tenths of a degree.
-            long tenths = readLong(new File("/sys/class/power_supply/battery/temp"));
-            if (tenths <= 0 && battery != null) {
+            long tenths = 0;
+            if (battery != null) {
                 tenths = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+            }
+            if (tenths <= 0) {
+                tenths = readLong(new File("/sys/class/power_supply/battery/temp"));
             }
             if (tenths > 0) s.batteryTempC = tenths / 10f;
             if (voltageUv > 0 && currentUa != 0 && currentUa != Integer.MIN_VALUE) {
                 float battW = currentUa / 1_000_000f * (voltageUv / 1_000_000f);
-                // Plugged in, current_now is the charge current, so battery
-                // power is not what the device is using. Subtract the charge
-                // power from the USB input to report the system's draw.
                 long inUv = 0;
                 long inUa = 0;
-                for (String dir : new String[]{"usb", "wireless"}) {
-                    if (readInt(new File("/sys/class/power_supply/" + dir + "/online"), 0) != 1) {
-                        continue;
-                    }
-                    long uv = readLong(new File("/sys/class/power_supply/" + dir + "/voltage_now"));
-                    long ua = readLong(new File("/sys/class/power_supply/" + dir + "/current_now"));
-                    if (uv > 0 && ua > 0) {
-                        inUv = uv;
-                        inUa = ua;
-                        break;
+                if (plugged != 0) {
+                    for (String dir : new String[]{"usb", "wireless"}) {
+                        if (readInt(new File("/sys/class/power_supply/" + dir + "/online"), 0) != 1) {
+                            continue;
+                        }
+                        long uv = readLong(new File("/sys/class/power_supply/" + dir + "/voltage_now"));
+                        long ua = readLong(new File("/sys/class/power_supply/" + dir + "/current_now"));
+                        if (uv > 0 && ua > 0) {
+                            inUv = uv;
+                            inUa = ua;
+                            break;
+                        }
                     }
                 }
                 if (inUv > 0 && inUa > 0) {
@@ -701,15 +1002,18 @@ final class PerfSampler {
     }
 
     /** Store the resolved layer for the next run; PServer commands must stay short. */
-    private static void writeLayerHint(File cache, String layer) {
+    private void writeLayerHint(File cache, String layer) {
+        String next = layer == null ? "" : layer;
+        if (next.equals(writtenLayerHint)) return;
+        writtenLayerHint = next;
         File hint = new File(cache, "aurora-fps.layer");
         try {
-            if (layer == null || layer.isEmpty()) {
+            if (next.isEmpty()) {
                 hint.delete();
                 return;
             }
             java.io.FileOutputStream fos = new java.io.FileOutputStream(hint);
-            fos.write(layer.getBytes("UTF-8"));
+            fos.write(next.getBytes("UTF-8"));
             fos.close();
         } catch (Throwable ignored) {
         }
@@ -764,37 +1068,13 @@ final class PerfSampler {
                 out.delete();
             } catch (Throwable ignored) {
             }
-            if (!writeScript(pserverScript, PSERVER_SCRIPT)
-                    || !PServer.run("sh " + pserverScript.getAbsolutePath() + " "
+            if (!PServer.run("sh " + pserverScript.getAbsolutePath() + " "
                     + out.getAbsolutePath() + " " + token)) {
                 pserverOffUntil = now + PSERVER_OFF_NS;
                 return;
             }
             pserverToken = token;
             pserverStartedNs = now;
-            if (cachedLayer != null) {
-                // Fast path: a cached layer only needs one short dumpsys, so
-                // wait briefly and update this sample instead of the next one.
-                long deadline = now + 260_000_000L;
-                while (System.nanoTime() < deadline) {
-                    String text = readAllText(out);
-                    if (text != null && text.contains("TOKEN:" + token)) {
-                        pserverToken = null;
-                        try {
-                            out.delete();
-                        } catch (Throwable ignored) {
-                        }
-                        parseFpsLatency(s, text, true, System.nanoTime(), FPS_STALE_NS);
-                        return;
-                    }
-                    try {
-                        Thread.sleep(15L);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                }
-            }
         }
         if (consumed) return;
     }

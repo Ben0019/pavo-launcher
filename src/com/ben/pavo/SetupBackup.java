@@ -62,8 +62,9 @@ final class SetupBackup {
             "aurora_tune",
             "aurora_fan_profiles",
             "aurora_touchmap",
-            "aurora_game_refresh",
-            "device_health"
+            "aurora_game_refresh"
+            // device_health is deliberately excluded: charge separation/limit
+            // rules are hardware safety state and must be re-opted-in locally.
     };
 
     private static final String[] FIXED_FILES = {

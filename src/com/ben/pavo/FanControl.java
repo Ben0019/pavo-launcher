@@ -1,17 +1,27 @@
 package com.ben.pavo;
 
 import android.content.Context;
+import android.content.Intent;
 
 /**
  * Picks the fan-loop host: the accessibility service when it is connected
  * (zero notifications), otherwise the foreground FanCurveService.
+ *
+ * <p>STOCK (FAN_SMART) means the system owns the fan, so Pavo
+ * starts no loop and hands any active loop back cleanly.</p>
  */
 final class FanControl {
     private FanControl() {}
 
+    private static boolean allowed(Context c) {
+        if (c == null) return false;
+        Prefs prefs = new Prefs(c);
+        return prefs.fanControlEnabled()
+                && FanProfile.isLoopMode(prefs.fanAppMode());
+    }
+
     static void start(Context c) {
-        if (c == null) return;
-        if (!new Prefs(c).fanControlEnabled()) return;
+        if (!allowed(c)) return;
         if (PavoA11yService.isConnected()) {
             FanEngine.start(c);
             if (FanCurveService.isActive()) FanCurveService.stop(c);
@@ -22,8 +32,7 @@ final class FanControl {
     }
 
     static void update(Context c) {
-        if (c == null) return;
-        if (!new Prefs(c).fanControlEnabled()) return;
+        if (!allowed(c)) return;
         if (PavoA11yService.isConnected()) FanEngine.update(c);
         else FanCurveService.update(c);
     }
@@ -34,35 +43,42 @@ final class FanControl {
         if (FanCurveService.isActive()) FanCurveService.stop(c);
     }
 
-    /**
-     * Pavo fan control was switched off: stop every loop without writing a
-     * profile, and hand the blower back to the firmware's own curve.
-     */
-    static void release(final Context c) {
+    /** Stop every Pavo fan loop/watchdog without writing a duty unless one was active. */
+    static void handBack(final Context c) {
         if (c == null) return;
         final Context app = c.getApplicationContext();
+        boolean active = FanEngine.isRunning() || FanCurveService.isActive()
+                || PerAppFanService.isRunning();
         FanEngine.stop(app);
-        app.stopService(new android.content.Intent(app, FanCurveService.class));
+        app.stopService(new Intent(app, FanCurveService.class));
         PerAppFanService.disable(app);
         FanWatchdog.disarm(app);
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                PerfTuner.releaseFanToFirmware(app);
-            }
-        }, "PavoFanRelease").start();
+        if (active) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    PerfTuner.releaseFanToFirmware(app);
+                }
+            }, "PavoFanHandBack").start();
+        }
     }
 
-    /** Called when the accessibility host goes away: keep the curve running. */
+    /**
+     * Pavo fan control was switched off: stop every loop without writing a
+     * profile, and hand the blower back to the system's own control.
+     */
+    static void release(final Context c) {
+        handBack(c);
+    }
+
+    /** Called when the accessibility host goes away: keep Pavo-controlled curves running. */
     static void fallback(Context c) {
         if (c == null) return;
         FanEngine.stop(c);
         Prefs prefs = new Prefs(c);
         if (!prefs.fanControlEnabled()) return;
         int mode = prefs.fanAppMode();
-        if (mode == FanActivity.MODE_CURVE || FanCurve.isPresetMode(mode)
-                || mode == FanActivity.MODE_HOLD
-                || mode == PerfTuner.FAN_SMART || mode == PerfTuner.FAN_HIGH) {
+        if (FanProfile.isLoopMode(mode)) {
             if (!FanCurveService.isActive()) FanCurveService.start(c);
         }
     }

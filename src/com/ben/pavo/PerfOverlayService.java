@@ -106,6 +106,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     private long lastLogCleanupMs;
 
     private boolean running;
+    private boolean hiddenForBuiltinApp;
     private boolean sampling;
     private PerfStats lastSample;
     private int touchSlop;
@@ -188,9 +189,20 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         public void run() {
             if (!running) return;
             syncMapperMode();
-            main.postDelayed(this, 500L);
+            main.postDelayed(this, 1500L);
         }
     };
+
+    /** True while one of Pavo's own activities is the resumed foreground UI. */
+    private boolean ownAppForeground() {
+        if (MainActivity.isResumedVisible()) return true;
+        if (PavoA11yService.isConnected()) {
+            String fg = PavoA11yService.foregroundPackage();
+            if (fg != null) return fg.equals(getPackageName());
+        }
+        String cached = ForegroundApp.read(this);
+        return cached != null && cached.equals(getPackageName());
+    }
 
     private final Runnable sampleTick = new Runnable() {
         @Override
@@ -211,14 +223,17 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 // The FPS path spawns a PServer dump of SurfaceFlinger every
                 // sample. On our own launcher there is no game to measure, so
                 // skip it: that dump was the main idle cost on the home screen.
-                String fg = PavoA11yService.foregroundPackage();
-                boolean ownApp = fg != null && fg.equals(getPackageName());
+                final boolean ownApp = ownAppForeground();
                 final boolean wantFps = !ownApp && (prefs.perfFps() || prefs.perfFpsGraph()
                         || detailOpen || detail != null || prefs.perfLogging());
                 worker.execute(new Runnable() {
                     @Override
                     public void run() {
                         final PerfStats stats = sampler.sample(PerfOverlayService.this, wantFps);
+                        if (ownApp) {
+                            stats.targetPkg = getPackageName();
+                            stats.targetCls = "";
+                        }
                         main.post(new Runnable() {
                             @Override
                             public void run() {
@@ -287,6 +302,14 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     static boolean isRunning() {
         return instance != null;
+    }
+
+    /** Latest smoothed CPU usage from the overlay sampler, or -1 when unavailable. */
+    static float latestCpuPercent() {
+        PerfOverlayService s = instance;
+        if (s == null) return -1f;
+        PerfStats st = s.lastSample;
+        return st != null && st.cpuUsageKnown ? st.cpuUsage : -1f;
     }
 
     /** Freeze overlay redraws while the launcher is giving the system pixel shifter a quiet window. */
@@ -375,7 +398,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     /** True when the service is not running yet, or its panel is visible. */
     static boolean showsPanel() {
         PerfOverlayService s = instance;
-        return s == null || (s.container != null
+        return s == null || s.hiddenForBuiltinApp || (s.container != null
                 && s.container.getVisibility() == View.VISIBLE);
     }
 
@@ -533,6 +556,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void showOverlayPanel() {
         if (container == null) return;
+        hiddenForBuiltinApp = false;
         Haptics.key(container);
         container.setVisibility(View.VISIBLE);
         applyCardTouchability();
@@ -540,6 +564,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void hideOverlayPanel() {
         if (container == null) return;
+        hiddenForBuiltinApp = false;
         if (editMode) exitEditMode();
         Haptics.key(container);
         setOverlayTouchable(false);
@@ -607,6 +632,33 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                         public void run() {
                             LToast.makeText(PerfOverlayService.this,
                                     "Presets need PServer", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                    return;
+                }
+
+                if (PerfProfiles.STOCK.equals(next)) {
+                    // STOCK hands CPU/GPU/governors back to the system.
+                    PerfTuner.releaseClocksToSystem(PerfOverlayService.this);
+                    Prefs p = new Prefs(PerfOverlayService.this);
+                    TuneConfig old = store.global();
+                    TuneConfig stock = TuneConfig.systemDefaults(state,
+                            old != null ? old.fanMode : p.fanAppMode(),
+                            old != null ? old.fanPct : p.fanManualPercent(),
+                            old != null ? old.performanceMode : 0,
+                            PerfProfiles.STOCK);
+                    if (old != null) stock.fanSpeed = old.fanSpeed;
+                    store.setGlobal(stock);
+                    p.setPerfHoldEnabled(false);
+                    p.clearTuneTargets();
+                    PerfTuneService.stop(PerfOverlayService.this);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (container != null) Haptics.key(container);
+                            if (panel != null) panel.invalidatePreset();
+                            LToast.makeText(PerfOverlayService.this, next + " applied",
+                                    Toast.LENGTH_SHORT).show();
                         }
                     });
                     return;
@@ -708,6 +760,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void ensureOverlayShown() {
         if (container == null) return;
+        hiddenForBuiltinApp = false;
         container.setVisibility(View.VISIBLE);
         applyCardTouchability();
     }
@@ -763,10 +816,9 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 boolean enabled = false;
                 String foreground = null;
                 try {
-                    // The accessibility service already knows the focused window,
-                    // so avoid three dumpsys calls every poll. Fall back to the
-                    // PServer snapshot only when accessibility is unavailable.
-                    foreground = PavoA11yService.focusedPackage();
+                    // Use the cached foreground package first; querying the
+                    // accessibility root window every poll is expensive binder work.
+                    foreground = PavoA11yService.foregroundPackage();
                     if (foreground == null) {
                         ForegroundApp.request(PerfOverlayService.this);
                         foreground = ForegroundApp.read(PerfOverlayService.this);
@@ -835,6 +887,9 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     static void hideForApp() {
         final PerfOverlayService s = instance;
         if (s == null) return;
+        // Remember that the overlay is only hidden for a built-in app's own
+        // screen, so Overlay & Drawer reads it as enabled rather than OFF.
+        s.hiddenForBuiltinApp = true;
         s.main.post(new Runnable() {
             @Override
             public void run() {
@@ -852,9 +907,11 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     static void setOverlayVisible(final boolean visible) {
         final PerfOverlayService s = instance;
         if (s == null) return;
+        s.hiddenForBuiltinApp = false;
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                s.hiddenForBuiltinApp = false;
                 if (s.container != null) {
                     if (!visible && s.editMode) s.exitEditMode();
                     s.container.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
@@ -1008,6 +1065,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         instance = this;
         prefs = new Prefs(this);
         uiContext = Ui.adaptiveContext(this);
+        PerfSampler.cleanupCache(this);
         sampler = new PerfSampler();
         logStore = new PerfLogStore(this);
         logStore.load();

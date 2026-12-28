@@ -430,6 +430,28 @@ final class Prefs {
         return getString("drawer_controller_raw", DEFAULT_DRAWER_RAW);
     }
 
+    /** True when this raw Linux key is assigned to any Pavo controller shortcut. */
+    boolean isControllerShortcut(String key) {
+        if (key == null || key.isEmpty()) return false;
+        return key.equals(perfControllerRaw())
+                || key.equals(drawerControllerRaw())
+                || key.equals(perfLogControllerRaw())
+                || key.equals(quickControllerRaw())
+                || (recentsOverlayEnabled()
+                        && (key.equals(recentsLongRaw()) || key.equals(recentsShortRaw())))
+                || comboContains(perfCombo(), key)
+                || comboContains(drawerCombo(), key)
+                || comboContains(quickCombo(), key);
+    }
+
+    private static boolean comboContains(String combo, String key) {
+        if (combo == null || combo.isEmpty()) return false;
+        for (String part : combo.split("\\+")) {
+            if (part.trim().equals(key)) return true;
+        }
+        return false;
+    }
+
     void setDrawerControllerRaw(String key) {
         sp.edit().putString("drawer_controller_raw", key == null ? "" : key).apply();
     }
@@ -588,8 +610,8 @@ final class Prefs {
         sp.edit().putInt("fan_temp_source", Math.max(0, Math.min(2, value))).apply();
     }
     int fanAppMode() {
-        return clamp(getInt("fan_app_mode", PerfTuner.FAN_SMART), 0,
-                FanProfile.MODE_HOLD);
+        return FanProfile.normalizeMode(clamp(getInt("fan_app_mode", PerfTuner.FAN_SMART), 0,
+                FanProfile.MODE_HOLD));
     }
     boolean hasFanAppMode() {
         return sp.contains("fan_app_mode");

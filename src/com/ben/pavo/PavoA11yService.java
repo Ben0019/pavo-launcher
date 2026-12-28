@@ -61,8 +61,11 @@ public final class PavoA11yService extends AccessibilityService {
     private static volatile String foregroundPackage;
     private static volatile String foregroundClass;
     private android.content.BroadcastReceiver screenOnReceiver;
-    private volatile boolean wakeWatcherRunning;
-    private Thread wakeWatcher;
+    private android.os.HandlerThread watchdogThread;
+    private android.os.Handler watchdogHandler;
+    private android.media.AudioManager audioManager;
+    private android.media.AudioManager.AudioPlaybackCallback audioPlaybackCallback;
+    private boolean lastMusicActive;
     private long lastRgbWake;
     private boolean rgbBootRestoreScheduled;
     private static volatile long foregroundAt;
@@ -848,9 +851,28 @@ public final class PavoA11yService extends AccessibilityService {
             remapWatchdog();
             // Keep ticking even if the service is briefly unbound, so a reconnect
             // never leaves per-app controller profiles stale.
-            main.postDelayed(this, 1200L);
+            if (watchdogHandler != null) watchdogHandler.postDelayed(this, 5000L);
         }
     };
+
+    private void startWatchdog() {
+        if (watchdogHandler == null) {
+            watchdogThread = new android.os.HandlerThread("PavoWatchdog");
+            watchdogThread.start();
+            watchdogHandler = new android.os.Handler(watchdogThread.getLooper());
+        }
+        watchdogHandler.removeCallbacks(profileSync);
+        watchdogHandler.postDelayed(profileSync, 2000L);
+    }
+
+    private void stopWatchdog(boolean quit) {
+        if (watchdogHandler != null) watchdogHandler.removeCallbacks(profileSync);
+        if (quit && watchdogThread != null) {
+            watchdogThread.quitSafely();
+            watchdogThread = null;
+            watchdogHandler = null;
+        }
+    }
 
     /**
      * The Odin firmware drops the joystick LED enable when the panel blanks.
@@ -876,7 +898,7 @@ public final class PavoA11yService extends AccessibilityService {
 
     /**
      * The LED enable is lost on reboot, but the screen is already on when this
-     * service connects, so the wake watcher never sees a false-to-true edge.
+     * service connects, so the screen-on receiver never sees a false-to-true edge.
      * Restore the saved RGB mode once the user is unlocked (the settings live
      * in credential-encrypted storage) and the panel has settled.
      */
@@ -903,47 +925,52 @@ public final class PavoA11yService extends AccessibilityService {
         }, 800L);
     }
 
-    private void startWakeWatcher() {
-        if (wakeWatcherRunning) return;
-        wakeWatcherRunning = true;
-        wakeWatcher = new Thread(new Runnable() {
+    private void registerAudioPlayback() {
+        if (audioPlaybackCallback != null) return;
+        android.media.AudioManager am = (android.media.AudioManager)
+                getSystemService(AUDIO_SERVICE);
+        if (am == null) return;
+        audioManager = am;
+        audioPlaybackCallback = new android.media.AudioManager.AudioPlaybackCallback() {
             @Override
-            public void run() {
-                android.os.PowerManager pm = (android.os.PowerManager)
-                        getSystemService(POWER_SERVICE);
-                boolean last = pm != null && pm.isInteractive();
-                android.media.AudioManager am = (android.media.AudioManager)
-                        getSystemService(AUDIO_SERVICE);
-                boolean lastMusic = false;
-                while (wakeWatcherRunning) {
-                    boolean now = pm != null && pm.isInteractive();
-                    if (now && !last) {
-                        triggerRgbWake();
-                    } else if (!now && last) {
-                        RgbService.onScreenOff();
-                    }
-                    last = now;
-                    boolean music = am != null && am.isMusicActive();
-                    if (music && !lastMusic) {
-                        AudioEq.apply(getApplicationContext());
-                    }
-                    lastMusic = music;
+            public void onPlaybackConfigChanged(
+                    List<android.media.AudioPlaybackConfiguration> configs) {
+                boolean playing = false;
+                if (configs != null && !configs.isEmpty() && audioManager != null) {
                     try {
-                        Thread.sleep(250L);
-                    } catch (InterruptedException ignored) {
-                        Thread.currentThread().interrupt();
-                        return;
+                        playing = audioManager.isMusicActive();
+                    } catch (Throwable ignored) {
                     }
                 }
+                if (playing && !lastMusicActive) {
+                    lastMusicActive = true;
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            AudioEq.apply(getApplicationContext());
+                        }
+                    }, "pavo-eq-playback").start();
+                } else if (!playing) {
+                    lastMusicActive = false;
+                }
             }
-        }, "PavoWakeWatch");
-        wakeWatcher.start();
+        };
+        try {
+            am.registerAudioPlaybackCallback(audioPlaybackCallback, main);
+        } catch (Throwable ignored) {
+            audioPlaybackCallback = null;
+            audioManager = null;
+        }
     }
 
-    private void stopWakeWatcher() {
-        wakeWatcherRunning = false;
-        if (wakeWatcher != null) wakeWatcher.interrupt();
-        wakeWatcher = null;
+    private void unregisterAudioPlayback() {
+        if (audioManager != null && audioPlaybackCallback != null) {
+            try {
+                audioManager.unregisterAudioPlaybackCallback(audioPlaybackCallback);
+            } catch (Throwable ignored) {
+            }
+        }
+        audioManager = null;
+        audioPlaybackCallback = null;
     }
 
     private void registerScreenOn() {
@@ -952,17 +979,20 @@ public final class PavoA11yService extends AccessibilityService {
             @Override
             public void onReceive(android.content.Context context,
                                   android.content.Intent intent) {
-                if (intent == null
-                        || !android.content.Intent.ACTION_SCREEN_ON
-                        .equals(intent.getAction())) {
-                    return;
+                if (intent == null || intent.getAction() == null) return;
+                String action = intent.getAction();
+                if (android.content.Intent.ACTION_SCREEN_ON.equals(action)) {
+                    triggerRgbWake();
+                } else if (android.content.Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    RgbService.onScreenOff();
                 }
-                triggerRgbWake();
             }
         };
         try {
-            registerReceiver(screenOnReceiver,
-                    new android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_ON));
+            android.content.IntentFilter screenFilter = new android.content.IntentFilter();
+            screenFilter.addAction(android.content.Intent.ACTION_SCREEN_ON);
+            screenFilter.addAction(android.content.Intent.ACTION_SCREEN_OFF);
+            registerReceiver(screenOnReceiver, screenFilter);
         } catch (Throwable ignored) {
             screenOnReceiver = null;
         }
@@ -992,23 +1022,20 @@ public final class PavoA11yService extends AccessibilityService {
         // alive without a foreground service or a persistent notification.
         Prefs fanPrefs = new Prefs(this);
         int fanMode = fanPrefs.fanAppMode();
-        if (fanMode == FanActivity.MODE_CURVE || FanCurve.isPresetMode(fanMode)
-                || fanMode == FanActivity.MODE_HOLD
-                || fanMode == PerfTuner.FAN_SMART || fanMode == PerfTuner.FAN_HIGH) {
+        if (FanProfile.isLoopMode(fanMode)) {
             FanControl.start(this);
         }
         ServiceNotifications.cancelPersistent(this);
         RgbService.dropForegroundRow();
         registerScreenOn();
-        startWakeWatcher();
+        registerAudioPlayback();
+        startWatchdog();
         scheduleRgbBootRestore();
         new Thread(new Runnable() {
             @Override public void run() {
                 OdinWhitelist.ensure(getApplicationContext());
             }
         }, "pavo-whitelist").start();
-        main.removeCallbacks(profileSync);
-        main.postDelayed(profileSync, 1200L);
         PavoInputService.ensureStarted(this);
         QuickPanelEdgeHandle.attach(this);
         registerRecentsReceiver();
@@ -1084,6 +1111,15 @@ public final class PavoA11yService extends AccessibilityService {
         // the editor so the outline can show them.
         if (visual != null && (raw == 102 || raw == 158)) return true;
 
+        if (raw == 306 || raw == 309) {
+            String key = RootlessUinput.linuxLabel(raw);
+            if (key != null && new Prefs(this).isControllerShortcut(key)) {
+                // Consume before Android's Generic.kcm fallback turns it into
+                // DPAD_CENTER and activates the focused view. PavoInputService
+                // still receives the raw event from pavo-remap.
+                return true;
+            }
+        }
         // PServer owns controller input; this service is only the trusted
         // overlay layer.
         return false;
@@ -1250,7 +1286,7 @@ public final class PavoA11yService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(android.content.Intent intent) {
-        main.removeCallbacks(profileSync);
+        stopWatchdog(false);
         stopControllerListener();
         hideDrawerOverlay();
         hideRecentsOverlay();
@@ -1269,14 +1305,18 @@ public final class PavoA11yService extends AccessibilityService {
         connected = false;
         FanControl.fallback(this);
         unregisterScreenOn();
-        stopWakeWatcher();
+        unregisterAudioPlayback();
         instance = null;
+        // Keep Quick Controls reachable through the overlay-permission handle
+        // when the accessibility service is unbound or disabled.
+        QuickPanelEdgeHandle.detach();
+        QuickPanelEdgeHandle.attach(getApplicationContext());
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
-        main.removeCallbacks(profileSync);
+        stopWatchdog(true);
         stopControllerListener();
         hideDrawerOverlay();
         QuickPanelHost.dismiss();
@@ -1290,7 +1330,7 @@ public final class PavoA11yService extends AccessibilityService {
         connected = false;
         FanControl.fallback(this);
         unregisterScreenOn();
-        stopWakeWatcher();
+        unregisterAudioPlayback();
         instance = null;
         super.onDestroy();
     }
