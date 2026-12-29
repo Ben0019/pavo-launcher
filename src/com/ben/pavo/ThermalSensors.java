@@ -23,6 +23,7 @@ final class ThermalSensors {
     private static final Pattern GPU_ZONE = Pattern.compile("^.*gpu.*$");
 
     private static final List<File> cpuFiles = new ArrayList<>();
+    private static final List<File> cpuPkgFiles = new ArrayList<>();
     private static final List<File> fallbackCpuFiles = new ArrayList<>();
     private static final List<File> gpuFiles = new ArrayList<>();
     private static File kgslTemp() {
@@ -44,6 +45,17 @@ final class ThermalSensors {
             for (File f : fallbackCpuFiles) best = Math.max(best, readTemp(f));
         }
         return best;
+    }
+
+    /**
+     * SoC CPU package/cluster temperature (cpuss-*), falling back to cpuTemp().
+     * Reflects true SoC thermal mass without per-core 3nm ALU hotspot spikes.
+     */
+    static float cpuPkgTemp() {
+        ensureScanned();
+        float best = 0f;
+        for (File f : cpuPkgFiles) best = Math.max(best, readTemp(f));
+        return best > 0f ? best : cpuTemp();
     }
 
     /**
@@ -83,6 +95,7 @@ final class ThermalSensors {
                 if ("0".equals(cpu.group(3))) cpuFiles.add(temp);
                 fallbackCpuFiles.add(temp);
             } else if (CPUSS_ZONE.matcher(t).matches()) {
+                cpuPkgFiles.add(temp);
                 fallbackCpuFiles.add(temp);
             } else if (GPU_ZONE.matcher(t).matches()) {
                 gpuFiles.add(temp);

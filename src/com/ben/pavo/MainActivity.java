@@ -6379,13 +6379,14 @@ public final class MainActivity extends Activity {
                 Bitmap drawerBmp = drawerButtonIcon();
                 if (drawerBmp != null) {
                     all.setImageBitmap(drawerBmp);
+                    all.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 } else {
-                    all.setImageResource(R.drawable.ic_apps);
+                    all.setImageBitmap(Apps.drawerMatrixIcon(iconPx, prefs.iconShape()));
+                    all.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 }
                 all.setBackground(Ui.pressHighlight(this, Ui.dpf(this, 21 * s)));
                 all.setContentDescription("Open app drawer; long-press and drag to reposition, "
                         + "long-press and release for options");
-                all.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
                 int padPx = Ui.dp(this, Math.max(3, Math.round(5 * s)));
                 all.setPadding(padPx, padPx, padPx, padPx);
                 all.setOnClickListener(new View.OnClickListener() {

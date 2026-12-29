@@ -146,13 +146,14 @@ final class AutoPerfDevice {
         }
 
         float cpu = ThermalSensors.cpuTemp();
+        float cpuPkg = ThermalSensors.cpuPkgTemp();
         float cpuRaw = ThermalSensors.cpuTempRaw();
         float gpu = ThermalSensors.gpuTemp();
         sample.cpuTemp = cpu;
-        sample.cpuPkgTemp = cpu;
+        sample.cpuPkgTemp = cpuPkg > 0f ? cpuPkg : cpu;
         sample.cpuMaxTemp = cpuRaw > 0f ? cpuRaw : cpu;
         sample.gpuTemp = gpu;
-        float hottest = Math.max(cpu > 0f ? cpu : cpuRaw, gpu);
+        float hottest = Math.max(sample.cpuPkgTemp > 0f ? sample.cpuPkgTemp : cpuRaw, gpu);
         if (hottest > 0f) {
             consecutiveTempFailures = 0;
         } else {

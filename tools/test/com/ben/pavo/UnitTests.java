@@ -166,7 +166,7 @@ public final class UnitTests {
         sample.effCur = 1_200_000;
         sample.perfCur = 1_500_000;
         sample.gpuCur = 443_000_000;
-        sample.fanDuty = 20;
+        sample.fanDuty = 0;
         sample.fanPeriod = 100;
         AutoPerfTuner.Input in = new AutoPerfTuner.Input();
         in.liveFps = 0;
@@ -178,27 +178,34 @@ public final class UnitTests {
         in.screenOn = true;
         in.fanBias = AutoPerfTuner.FAN_BIAS_AUTO;
 
-        // UI / non-game uses lean ceilings at idle and bursts to max on heavy CPU demand.
+        // UI ready starts at snappy v15 ceilings (~2.45/2.53 GHz / 550 MHz) and fan off at 55 C.
         AutoPerfTuner.Decision d = t.step(tables, sample, in, 10_000L);
         check(!d.gameMode, "UI app stays out of game mode");
-        check(d.effCapKhz <= 2_227_200 && d.perfCapKhz <= 2_438_400
-                        && d.gpuCapHz <= 525_000_000,
-                "UI idle uses lean ceilings (" + d.effCapKhz + "/" + d.perfCapKhz + "/" + d.gpuCapHz + ")");
-        check(d.fanDuty == -1, "First fan tick is seeded and silent (no jump)");
+        check(d.effCapKhz <= 2_457_600 && d.perfCapKhz <= 2_841_600
+                        && d.gpuCapHz <= 832_000_000,
+                "UI ready uses balanced ceilings (" + d.effCapKhz + "/" + d.perfCapKhz + "/" + d.gpuCapHz + ")");
+        check(d.fanTargetDuty == 0, "Fan stays at 0% at 55 C");
 
-        // Heavy UI burst (app launch / scroll) lifts CPU caps to stock max immediately.
-        in.effLoad = in.effMaxCoreLoad = 85;
-        d = t.step(tables, sample, in, 10_500L);
-        check(d.effCapKhz == 3_532_800 && d.perfCapKhz == 4_320_000,
-                "UI bursts to stock max on heavy CPU demand");
-        in.effLoad = in.effMaxCoreLoad = 5;
+        // After 2 s of static screen (fps < 5, low load), drops to ultra-lean static standby.
+        d = t.step(tables, sample, in, 12_500L);
+        check(d.effCapKhz <= 1_459_200 && d.perfCapKhz <= 1_536_000
+                        && d.gpuCapHz <= 350_000_000,
+                "Static screen drops to ultra-lean standby (" + d.effCapKhz + "/" + d.perfCapKhz + "/" + d.gpuCapHz + ")");
 
-        // Screen off drops to lean sleep ceilings.
+        // Single-core background spike (17% cluster avg, 100% 1-core) must NOT burst above UI ready.
+        in.liveFps = 60;
+        in.effLoad = 17;
+        in.effMaxCoreLoad = 100;
+        d = t.step(tables, sample, in, 13_000L);
+        check(d.effCapKhz <= 2_457_600,
+                "Single-core background spike does not burst above UI ready (" + d.effCapKhz + ")");
+
+        // Screen off drops to pocket sleep ceilings.
         in.screenOn = false;
-        d = t.step(tables, sample, in, 11_000L);
-        check(d.effCapKhz < 2_000_000 && d.perfCapKhz < 2_200_000
-                        && d.gpuCapHz <= 443_000_000,
-                "Screen off drops to lean sleep caps");
+        d = t.step(tables, sample, in, 14_000L);
+        check(d.effCapKhz <= 1_651_200 && d.perfCapKhz <= 1_766_400
+                        && d.gpuCapHz <= 350_000_000,
+                "Screen off drops to lean sleep caps (" + d.effCapKhz + "/" + d.perfCapKhz + "/" + d.gpuCapHz + ")");
     }
 
     private static void autoPerfTunerGame120HzAndThermal() {
@@ -209,16 +216,16 @@ public final class UnitTests {
         sample.gpuTemp = 62f;
         sample.effCur = 2_200_000;
         sample.perfCur = 2_600_000;
-        sample.gpuCur = 734_000_000;
-        sample.fanDuty = 15;
+        sample.gpuCur = 832_000_000;
+        sample.fanDuty = 0;
         sample.fanPeriod = 100;
 
         AutoPerfTuner.Input in = new AutoPerfTuner.Input();
         in.displayRefreshHz = 120;
         in.foregroundGame = true;
-        in.liveFps = 95;
-        in.liveFpsDeci = 950;
-        in.low1Fps = 90;
+        in.liveFps = 98;
+        in.liveFpsDeci = 980;
+        in.low1Fps = 92;
         in.effLoad = 45;
         in.effMaxCoreLoad = 55;
         in.perfLoad = 55;
@@ -227,30 +234,26 @@ public final class UnitTests {
         in.screenOn = true;
         in.fanBias = AutoPerfTuner.FAN_BIAS_AUTO;
 
-        // Entering game mode starts from balanced ceilings and targets 120 Hz.
+        // Entering game mode at 98 FPS targets 120 FPS and boosts cap-saturated GPU immediately.
         AutoPerfTuner.Decision d1 = t.step(tables, sample, in, 10_000L);
         check(d1.gameMode, "Foreground game enters game mode immediately");
-        check(d1.targetFps == 120, "120 Hz display sets 120 FPS target (got " + d1.targetFps + ")");
-        int startGpu = d1.gpuCapHz;
+        check(d1.targetFps == 120, "High FPS on 120 Hz display sets 120 FPS target (got " + d1.targetFps + ")");
+        check(d1.gpuCapHz > 832_000_000, "Cap-saturated GPU-bound FPS miss boosts GPU cap (" + d1.gpuCapHz + ")");
 
-        // On GPU-bound miss at 95/120 FPS, GPU ceiling jumps up quickly.
-        sample.gpuCur = startGpu;
-        AutoPerfTuner.Decision d2 = t.step(tables, sample, in, 10_500L);
-        check(d2.gpuCapHz > startGpu, "GPU-bound FPS miss boosts GPU cap quickly");
-
-        // Sustained high temperature engages the smooth thermal ceiling.
+        // Sustained 87 C trims 1 OPP at a time smoothly (no cliff) and ramps fan up.
         sample.cpuTemp = sample.cpuPkgTemp = 87f;
         sample.cpuMaxTemp = 96f;
         sample.gpuTemp = 86f;
-        AutoPerfTuner.Decision dHot = d2;
-        for (long ts = 11_000L; ts <= 25_000L; ts += 500L) {
+        AutoPerfTuner.Decision dHot = d1;
+        for (long ts = 11_000L; ts <= 26_000L; ts += 500L) {
             dHot = t.step(tables, sample, in, ts);
         }
-        check(dHot.thermalLimited, "Sustained 87 C engages thermal envelope");
-        check(dHot.perfCapKhz <= 2_841_600 && dHot.gpuCapHz <= 900_000_000,
-                "Thermal envelope caps Perf and GPU smoothly (" + dHot.perfCapKhz + "/" + dHot.gpuCapHz + ")");
+        check(dHot.thermalLimited, "Sustained 87 C engages v15 thermal trim");
+        check(dHot.gpuCapHz < d1.gpuCapHz,
+                "Thermal trim steps GPU down smoothly (" + dHot.gpuCapHz + " < " + d1.gpuCapHz + ")");
+        check(dHot.fanTargetDuty >= 30, "Hot SoC ramps fan target up (" + dHot.fanTargetDuty + "%)");
 
-        // When FPS locks at 120 with low load, GPU still glides down even when Perf is at target.
+        // Cool down to 55 C: fan shuts cleanly back down to 0%.
         sample.cpuTemp = sample.cpuPkgTemp = sample.cpuMaxTemp = 55f;
         sample.gpuTemp = 52f;
         in.liveFps = 120;
@@ -259,11 +262,11 @@ public final class UnitTests {
         in.effLoad = in.effMaxCoreLoad = 20;
         in.perfLoad = in.perfMaxCoreLoad = 20;
         in.gpuBusy = 20;
-        AutoPerfTuner.Decision dGlide = dHot;
-        for (long ts = 26_000L; ts <= 46_000L; ts += 500L) {
-            dGlide = t.step(tables, sample, in, ts);
+        AutoPerfTuner.Decision dCool = dHot;
+        for (long ts = 26_500L; ts <= 70_000L; ts += 500L) {
+            dCool = t.step(tables, sample, in, ts);
         }
-        check(dGlide.gpuCapHz <= 525_000_000,
-                "Locked 120 FPS with 20% GPU load glides GPU cap down (" + dGlide.gpuCapHz + ")");
+        check(dCool.fanTargetDuty == 0,
+                "Cooldown to 55 C drops fan target cleanly to 0% (got " + dCool.fanTargetDuty + "%)");
     }
 }

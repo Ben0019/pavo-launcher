@@ -931,6 +931,75 @@ final class Apps {
     }
 
     /**
+     * Option B (Aurora Dot Matrix): smoked-glass tile clipped to the active
+     * {@link IconShape}, with a 3x3 circular dot matrix and a glowing
+     * theme-accent center dot.
+     */
+    static Bitmap drawerMatrixIcon(int px, int shape) {
+        int size = Math.max(128, px * 2);
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        int accent = ThemeColors.accent();
+        int accentBright = blend(accent, 0xFFFFFFFF, 0.28f);
+
+        Path clip = IconShape.path(shape, size);
+        c.save();
+        c.clipPath(clip);
+
+        // Smoked glass plate matching Pavo's built-in app icons.
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bg.setShader(new LinearGradient(0, 0, 0, size,
+                0xFF1E273A, 0xFF0D121D, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, size, size, bg);
+
+        // Subtle radial accent bloom from the center.
+        Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
+        halo.setShader(new RadialGradient(size * 0.5f, size * 0.5f, size * 0.42f,
+                new int[]{(accent & 0x00FFFFFF) | 0x60000000,
+                        (accent & 0x00FFFFFF) | 0x18000000, 0x00000000},
+                new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, size, size, halo);
+
+        // Crisp hairline rim along the active icon silhouette.
+        Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
+        rim.setStyle(Paint.Style.STROKE);
+        rim.setStrokeWidth(Math.max(2f, size * 0.022f));
+        rim.setColor((blend(accent, 0xFFFFFFFF, 0.45f) & 0x00FFFFFF) | 0x48000000);
+        c.drawPath(clip, rim);
+
+        // 3x3 circular dot matrix: softer corners, crisp edges, glowing accent center.
+        float[] coords = {0.285f, 0.50f, 0.715f};
+        float rOuter = size * 0.060f;
+        float rCenter = size * 0.076f;
+
+        // Soft glow behind center accent dot.
+        Paint centerGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        centerGlow.setShader(new RadialGradient(size * 0.5f, size * 0.5f, rCenter * 2.4f,
+                new int[]{(accentBright & 0x00FFFFFF) | 0xA8000000,
+                        (accent & 0x00FFFFFF)},
+                null, Shader.TileMode.CLAMP));
+        c.drawCircle(size * 0.5f, size * 0.5f, rCenter * 2.4f, centerGlow);
+
+        Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+        for (int row = 0; row < 3; row++) {
+            for (int col = 0; col < 3; col++) {
+                float cx = size * coords[col];
+                float cy = size * coords[row];
+                if (row == 1 && col == 1) {
+                    dot.setColor(accentBright);
+                    c.drawCircle(cx, cy, rCenter, dot);
+                } else {
+                    boolean corner = (row != 1 && col != 1);
+                    dot.setColor(corner ? 0xB8FFFFFF : 0xE6FFFFFF);
+                    c.drawCircle(cx, cy, rOuter, dot);
+                }
+            }
+        }
+        c.restore();
+        return out;
+    }
+
+    /**
      * Makes a shortcut icon match app icons: the same rounded square, filled edge to edge.
      * Full-bleed art is simply clipped; bare glyphs on transparency are cropped to their
      * content and centred on a neutral tile so every shortcut has the same size and shape.

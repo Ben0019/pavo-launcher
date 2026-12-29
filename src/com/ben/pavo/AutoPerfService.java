@@ -41,6 +41,9 @@ public final class AutoPerfService extends Service {
     private boolean forceFanWrite;
     private boolean fanNormalized;
     private boolean manualHeld;
+    private boolean lastPacingOn;
+    private boolean lastBusBoostOn;
+    private long lastPacingCheckMs;
     private long lastDriftCheckMs;
 
     static boolean isRunning() {
@@ -107,10 +110,14 @@ public final class AutoPerfService extends Service {
         loopStarted = false;
         if (handler != null) handler.removeCallbacksAndMessages(null);
         if (thread != null) thread.quitSafely();
-        if (watchdogArmed && !new Prefs(this).autoPerfEnabled()
+        if (!new Prefs(this).autoPerfEnabled()
                 && !FanEngine.isRunning() && !FanCurveService.isActive()
                 && !PerAppFanService.isRunning()) {
-            FanWatchdog.disarm(this);
+            if (watchdogArmed) FanWatchdog.disarm(this);
+            if (fanNormalized) PerfTuner.releaseFanToFirmware(this);
+        }
+        if (lastPacingOn || lastBusBoostOn) {
+            applyPacing(false, false, 0L);
         }
         super.onDestroy();
     }
@@ -136,6 +143,8 @@ public final class AutoPerfService extends Service {
                 return;
             }
             boolean extClocks = ExternalTuner.ownsClocks(AutoPerfService.this);
+            // Auto Mode owns the fan while enabled (AutoPerfMode stops FanControl);
+            // only yield to an external owner like Winplay or the kernel daemon.
             boolean extFan = ExternalTuner.ownsFan(AutoPerfService.this);
             if (extClocks && !wasExternalClocks) tuner.reset();
             wasExternalClocks = extClocks;
@@ -145,6 +154,8 @@ public final class AutoPerfService extends Service {
                         FanWatchdog.disarm(AutoPerfService.this);
                         watchdogArmed = false;
                     }
+                    fanNormalized = false;
+                    manualHeld = false;
                     forceFanWrite = true;
                 }
                 wasExternalFan = extFan;
@@ -204,22 +215,24 @@ public final class AutoPerfService extends Service {
             long now = SystemClock.uptimeMillis();
             AutoPerfTuner.Decision d = tuner.step(device.tables, sample, input, now);
             if (!running || !prefs.autoPerfEnabled()) return;
-            if (!extClocks) applyClocks(device.lastState, d, now);
+            if (!extClocks) {
+                applyClocks(device.lastState, d, now);
+                applyPacing(d.pacingOn, d.busBoostOn, now);
+            }
             if (!extFan) {
                 if (!fanNormalized) {
                     fanNormalized = true;
-                    PerfTuner.setFanMode(AutoPerfService.this, PerfTuner.FAN_SMART);
-                }
-                if (forceFanWrite) {
+                    // Immediately take direct control via VendorFan so Odin's noisy
+                    // 4-second firmware SMART loop is cancelled on the very first tick.
+                    writeFan(d.fanDuty >= 0 ? d.fanDuty : d.fanTargetDuty);
+                } else if (forceFanWrite) {
                     forceFanWrite = false;
                     writeFan(d.fanTargetDuty);
                 } else if (d.fanDuty >= 0) {
                     writeFan(d.fanDuty);
                 }
             }
-            long delay = d.gameMode
-                    ? (d.clockChanged || d.fanChanged ? 300L : 500L)
-                    : (d.clockChanged || d.fanChanged ? 500L : 1000L);
+            long delay = d.gameMode ? 350L : 500L;
             schedule(delay);
         }
     };
@@ -258,6 +271,45 @@ public final class AutoPerfService extends Service {
             }
             if (need) PerfTuner.setGpu(st.gpu, d.gpuCapHz, d.gpuMinHz);
         }
+    }
+
+    private void applyPacing(boolean pacingOn, boolean busBoostOn, long now) {
+        if (!PServer.available()) return;
+        boolean pacingChanged = pacingOn != lastPacingOn
+                || (pacingOn && now > 0L && now - lastPacingCheckMs >= 10_000L);
+        boolean busChanged = busBoostOn != lastBusBoostOn;
+        if (!pacingChanged && !busChanged) return;
+
+        StringBuilder cmd = new StringBuilder();
+        if (pacingChanged) {
+            lastPacingOn = pacingOn;
+            lastPacingCheckMs = now;
+            if (pacingOn) {
+                cmd.append("echo 20000 > /sys/devices/system/cpu/cpufreq/policy0/walt/down_rate_limit_us 2>/dev/null; ")
+                        .append("echo 20000 > /sys/devices/system/cpu/cpufreq/policy6/walt/down_rate_limit_us 2>/dev/null; ")
+                        .append("echo 85 > /proc/sys/walt/sched_upmigrate 2>/dev/null; ")
+                        .append("echo 70 > /proc/sys/walt/sched_downmigrate 2>/dev/null; ")
+                        .append("echo 120 > /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null");
+            } else {
+                cmd.append("echo 5000 > /sys/devices/system/cpu/cpufreq/policy0/walt/down_rate_limit_us 2>/dev/null; ")
+                        .append("echo 5000 > /sys/devices/system/cpu/cpufreq/policy6/walt/down_rate_limit_us 2>/dev/null; ")
+                        .append("echo 80 > /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null");
+            }
+        }
+        if (busChanged) {
+            lastBusBoostOn = busBoostOn;
+            if (cmd.length() > 0) cmd.append("; ");
+            if (busBoostOn) {
+                cmd.append("echo 600000 > /sys/devices/system/cpu/bus_dcvs/LLCC/soc:qcom,memlat:llcc:gold/min_freq 2>/dev/null; ")
+                        .append("echo 600000 > /sys/devices/system/cpu/bus_dcvs/LLCC/soc:qcom,memlat:llcc:prime/min_freq 2>/dev/null; ")
+                        .append("echo 1555000 > /sys/devices/system/cpu/bus_dcvs/DDR/soc:qcom,memlat:ddr:prime/min_freq 2>/dev/null");
+            } else {
+                cmd.append("echo 350000 > /sys/devices/system/cpu/bus_dcvs/LLCC/soc:qcom,memlat:llcc:gold/min_freq 2>/dev/null; ")
+                        .append("echo 350000 > /sys/devices/system/cpu/bus_dcvs/LLCC/soc:qcom,memlat:llcc:prime/min_freq 2>/dev/null; ")
+                        .append("echo 547000 > /sys/devices/system/cpu/bus_dcvs/DDR/soc:qcom,memlat:ddr:prime/min_freq 2>/dev/null");
+            }
+        }
+        if (cmd.length() > 0) PerfTuner.Root.run(cmd.toString());
     }
 
     private void writeFan(int duty) {

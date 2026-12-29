@@ -3,52 +3,41 @@ package com.ben.pavo;
 import java.util.Arrays;
 
 /**
- * System-wide closed-loop Auto performance &amp; fan controller.
+ * System-wide Adaptive Engine v15 (ported from Odin 3 kernel {@code odin3_ctl.c}).
  *
- * <p>Designed for global Android use rather than a single fixed PC game:
+ * <p>Designed specifically for global Android use (UI, static standby, sleep,
+ * games, emulators, benchmarks):
  * <ul>
- * <li><b>UI / non-game apps:</b> leaves CPU/GPU ceilings uncapped (full stock
- *     max, bounded only by the smooth thermal envelope) so Android's WALT,
- *     Adreno-TZ, and touch-boost keep scrolling and app launches instant.</li>
- * <li><b>Games &amp; sustained 3D workloads:</b> starts from device-agnostic
- *     table fractions (70% eff / 65% perf / 75% GPU), tracks the real display
- *     refresh rate (60/90/120 Hz) as the upper FPS target, and uses fast
- *     proportional step-ups when a rail is actually bottlenecked paired with
- *     slow headroom glide-downs once FPS is locked.</li>
- * <li><b>Thermal &amp; battery envelope:</b> maps smoothed SoC + junction +
- *     battery temperature smoothly to per-rail ceiling limits with hysteresis
- *     so thermal protection and performance boosting never fight each other.</li>
- * <li><b>Fan control:</b> delegates to Pavo's shared {@link FanCurveController}
- *     (5-sample median, 3 s warm-up, seeded start, Silent/Auto/Cool curves).</li>
+ * <li><b>Pure hardware telemetry:</b> detects active rendering from live display
+ *     FPS + real GPU/CPU load, auto-tracks 30/40/60/90/120 FPS targets, drops to
+ *     ultra-lean static-screen standby after 2 s of {@code fps < 5}, and parks
+ *     clocks + fan on screen-off pocket sleep.</li>
+ * <li><b>Smooth 1-OPP thermal equilibrium:</b> trims 1 OPP every 1.0–1.8 s
+ *     (GPU min → GPU → Perf → Eff) instead of discrete cliffs, eliminating
+ *     thermal sawtooth oscillation.</li>
+ * <li><b>Cap-saturated boosting + marginal-FPS rollback:</b> only boosts rails
+ *     running at {@code >= 90%} of their ceiling; above efficiency knees, probes
+ *     for 1.5 s and rolls back any step that fails to gain {@code >= +1.5 FPS}.</li>
+ * <li><b>Unloaded &amp; GPU-bound rail trim:</b> trims idle GPU min and excess
+ *     efficiency clocks even during an FPS miss.</li>
+ * <li><b>Quiet SM8750-aware fan controller:</b> anchored on smoothed SoC package
+ *     temperature (5-sample median + asymmetric IIR), slope pre-cooling, charging
+ *     battery cushion, dwell/deadband/reversal guards, and fast cooldown to 0%.</li>
  * </ul>
  *
  * <p>Pure JVM logic: no Android calls, so the state machine is unit-tested.
  */
 final class AutoPerfTuner {
-    // Thermal envelope thresholds (smoothed max of CPU / GPU sensors, in C).
-    static final float THERMAL_SOFT_C = 78f;
-    static final float THERMAL_MID_C = 84f;
-    static final float THERMAL_HARD_C = 90f;
-    static final float THERMAL_HYST_C = 2.0f;
-    static final float JUNCTION_SOFT_C = 98f;
-    static final float JUNCTION_HARD_C = 106f;
-    static final float BATT_PRESSURE_C = 43.5f;
-    static final float BATT_CHARGING_PRESSURE_C = 42.0f;
-
-    /** Warm-up window after start before writing fan duties (matches FanEngine). */
-    static final long FAN_WARMUP_MS = 3000L;
-    static final long FAN_WRITE_INTERVAL_MS = 1000L;
-
-    /** Status display default for TDP proxy compatibility. */
     static final float DEFAULT_TDP_BUDGET = 52f;
 
-    // Fan curves for Silent, Auto, and Cool bias modes (35-100 C in 5 C steps).
+    // Fan curves for Silent, Auto (v15 quiet curve), and Cool bias modes.
     static final String AUTO_FAN_CURVE_SILENT =
-            "35:0,40:0,45:0,50:0,55:0,60:0,65:0,70:0,75:5,80:10,85:15,90:25,95:35,100:65";
+            "30:0,60:0,68:0,72:4,76:10,80:18,84:28,88:42,92:60,96:80,100:100";
     static final String AUTO_FAN_CURVE =
-            "35:0,40:0,45:0,50:0,55:0,60:0,65:0,70:5,75:10,80:20,85:35,90:50,95:70,100:100";
+            "30:0,60:0,66:0,68:3,70:6,72:10,75:16,78:24,80:32,82:42,"
+                    + "84:54,86:68,88:84,90:100,95:100,100:100";
     static final String AUTO_FAN_CURVE_COOL =
-            "35:0,40:0,45:0,50:0,55:0,60:0,65:5,70:15,75:25,80:45,85:70,90:95,95:100,100:100";
+            "30:0,55:0,60:4,65:10,70:20,75:34,80:52,85:74,90:95,95:100,100:100";
 
     static final String FAN_BIAS_SILENT = "silent";
     static final String FAN_BIAS_AUTO = "auto";
@@ -56,6 +45,22 @@ final class AutoPerfTuner {
     static final String[] FAN_BIAS_IDS = {
             FAN_BIAS_SILENT, FAN_BIAS_AUTO, FAN_BIAS_COOL
     };
+
+    // v15 fan policy constants (temps in 0.1 C, duty in 0.1% permille 0..1000).
+    private static final int FAN_MIN_ON_MS = 5000;
+    private static final int FAN_MIN_OFF_MS = 5000;
+    private static final int FAN_MIN_DWELL_MS = 8000;
+    private static final int FAN_REV_GUARD_MS = 20000;
+    private static final int FAN_COOL_GUARD_MS = 4000;
+    private static final int FAN_DEADBAND_TEMP = 25;   // 2.5 C
+    private static final int FAN_DEADBAND_DUTY = 30;   // 3.0%
+    private static final int FAN_RISE_TENTHS_S = 25;   // 2.5%/s
+    private static final int FAN_HARD_RISE_TENTHS_S = 40;
+    private static final int FAN_FALL_TENTHS_S = 25;   // 2.5%/s
+    private static final int FAN_COOL_FALL_TENTHS_S = 50; // 5.0%/s fast cooldown
+    private static final int FAN_FAST_RISE_TENTHS_S = 320;
+    private static final int[] FAN_ATK_MS = { 1500, 4000, 7000, 14000 };
+    private static final int[] FAN_REL_MS = { 3000, 7000, 12000, 22000 };
 
     static String normalizeFanBias(String bias) {
         return FAN_BIAS_SILENT.equals(bias) || FAN_BIAS_COOL.equals(bias)
@@ -100,33 +105,23 @@ final class AutoPerfTuner {
     /** Per-tick measurements supplied by the service. */
     static final class Input {
         public int liveFps;
-        /** Optional deci-FPS (e.g. 598 = 59.8 FPS); 0 falls back to liveFps * 10. */
         public int liveFpsDeci;
         public int low1Fps;
-        /** Explicit target FPS, or 0 to use displayRefreshHz with auto cap-detection. */
         public int targetFps;
-        /** Active display refresh rate (60/90/120 Hz); 0 defaults to 60. */
         public int displayRefreshHz;
-        /** True when the foreground package is a recognized game or emulator. */
         public boolean foregroundGame;
-        /** Per-cluster CPU busy percent (0-100), or -1 when unknown. */
         public int effLoad = -1;
         public int perfLoad = -1;
-        /** Highest single-core busy percent in each cluster, or -1 when unknown. */
         public int effMaxCoreLoad = -1;
         public int perfMaxCoreLoad = -1;
-        /** KGSL GPU busy percent (0-100), or -1 when unknown. */
         public int gpuBusy = -1;
-        /** Sensor-failsafe guarded hottest temperature; 0 falls back to sample temps. */
         public float guardedTemp;
         public boolean tempFailsafe;
         public boolean tempDegraded;
         public float batteryTemp;
         public boolean charging;
-        /** PowerManager thermal status (0 none .. 6 shutdown), or -1 when unknown. */
         public int thermalStatus = -1;
         public boolean screenOn = true;
-        /** Optional user ceilings (0 = device top). */
         public int effCeilingKhz;
         public int perfCeilingKhz;
         public int gpuCeilingHz;
@@ -135,9 +130,7 @@ final class AutoPerfTuner {
         public float initialTdpBudget;
         public boolean frameGenActive;
         public int presentedFps;
-        /** Selected Auto fan bias mode: silent, auto, or cool. */
         public String fanBias = FAN_BIAS_AUTO;
-        /** FanCurveController response index (default SMOOTH = 2). */
         public int fanResponse = FanCurveController.RESPONSE_SMOOTH;
         public boolean ecoMode;
         public boolean bypassSoftThrottle;
@@ -152,7 +145,7 @@ final class AutoPerfTuner {
         final boolean gameMode;
         final boolean pacingOn;
         final boolean busBoostOn;
-        /** Duty percent to write now, or -1 when the current fan duty still fits. */
+        /** Duty percent to write now, or -1 when unchanged. */
         final int fanDuty;
         final int fanTargetDuty;
         final String action;
@@ -205,7 +198,7 @@ final class AutoPerfTuner {
         }
     }
 
-    // ---- State ----
+    // ---- Clock state (v15 auto_state) ----
     private boolean initialized;
     private boolean split;
     private int[] effFreqs = new int[0];
@@ -214,44 +207,51 @@ final class AutoPerfTuner {
 
     private int effIdx, perfIdx, gpuIdx, gpuMinIdx;
     private int effFloor, perfFloor, gpuFloor;
-    private int lastEffCap, lastPerfCap, lastGpuCap, lastGpuMin;
+    private int lastEffCap = -1, lastPerfCap = -1, lastGpuCap = -1, lastGpuMin = -1;
 
-    // Mode tracking
-    private boolean inGameMode;
-    private long heavyRenderSince;
-    private long idleExitSince;
+    private final int[] tempRing = new int[5]; // 0.1 C
+    private int tempN;
+    private int tempSmooth; // 0.1 C
+    private int tempFast;   // 0.1 C
+    private int slopeH;     // 0.01 C/s
+    private long lastTempMs;
 
-    // Thermal filter (5-sample median + asymmetric low-pass)
-    private final float[] tempRing = new float[5];
-    private int tempCount;
-    private float tempFast, tempSmoothed, tempSlope;
-    private long lastTickMs;
-    private int thermalTier; // 0 = cool, 1 = soft, 2 = mid, 3 = hard
-
-    // Load smoothing (0..1000 permille)
     private boolean loadInit;
     private int effAvgS, effMaxS, perfAvgS, perfMaxS, gpuLoadS;
 
-    // FPS tracking (deci-FPS)
-    private int fpsSmooth;
-    private int fpsTarget = 600;
-    private int lastMaxTarget = 60;
-    private final int[] fpsRing = new int[6];
+    private int fpsCur, fpsSmooth, fpsTarget = 600;
+    private final int[] fpsRing = new int[8];
     private int fpsRingN, fpsRingI, fpsJitter;
-    private long capDetectSince;
-    private int capDetectCandidate;
-    private long stableSince;
-    private long uiBurstUntilMs;
-    private long lastUpMs, lastDownMs;
+    private long gameActiveSince, gameIdleSince, staticSince, lowGpuSince;
+    private long fps30Since, fps40Since, fps90Since;
+    private long lastUp, lastDown, lastThermal, stableSince;
 
-    // Unified fan controller
-    private final FanCurveController fanController = new FanCurveController();
-    private boolean fanStarted;
-    private long fanStartMs;
-    private long lastFanWriteMs;
-    private String lastFanBias = FAN_BIAS_AUTO;
+    // Marginal-FPS probe state (1=gpu, 2=eff, 3=perf, 4=gpu_min)
+    private int lastProbeRail;
+    private int probeFpsBefore;
+    private long lastProbeMs;
+    private final long[] probeCoolUntil = new long[5];
 
     private String reason = "initializing";
+
+    // ---- Fan state (v15 fan_state) ----
+    private boolean fanInit;
+    private boolean fanOn;
+    private final int[] fanTempRing = new int[5]; // 0.1 C
+    private int fanRingI, fanRingN;
+    private int fanSmoothTemp, fanFastTemp, fanSlopeH;
+    private int fanPreRamp;         // 0.1%
+    private int fanTarget10;        // 0.1% (0..1000)
+    private int fanApplied10;       // 0.1% (0..1000)
+    private int fanLastWrittenPct = -1;
+    private int fanTargetDir;       // -1, 0, +1
+    private int fanLastTargetTemp;
+    private long fanLastTickMs;
+    private long fanLastStateChange;
+    private long fanLastTargetMs;
+    private long fanLastDirMs;
+    private long fanLoadHighSince;
+    private String lastFanBias = FAN_BIAS_AUTO;
 
     void reset() {
         initialized = false;
@@ -262,32 +262,41 @@ final class AutoPerfTuner {
         effIdx = perfIdx = gpuIdx = gpuMinIdx = 0;
         effFloor = perfFloor = gpuFloor = 0;
         lastEffCap = lastPerfCap = lastGpuCap = lastGpuMin = -1;
-        inGameMode = false;
-        heavyRenderSince = 0L;
-        idleExitSince = 0L;
-        Arrays.fill(tempRing, 0f);
-        tempCount = 0;
-        tempFast = tempSmoothed = tempSlope = 0f;
-        lastTickMs = 0L;
-        thermalTier = 0;
+        Arrays.fill(tempRing, 0);
+        tempN = 0;
+        tempSmooth = tempFast = slopeH = 0;
+        lastTempMs = 0L;
         loadInit = false;
         effAvgS = effMaxS = perfAvgS = perfMaxS = gpuLoadS = 0;
-        fpsSmooth = 0;
+        fpsCur = fpsSmooth = 0;
         fpsTarget = 600;
-        lastMaxTarget = 60;
         Arrays.fill(fpsRing, 0);
         fpsRingN = fpsRingI = fpsJitter = 0;
-        capDetectSince = 0L;
-        capDetectCandidate = 0;
-        stableSince = 0L;
-        uiBurstUntilMs = 0L;
-        lastUpMs = lastDownMs = 0L;
-        fanController.reset();
-        fanStarted = false;
-        fanStartMs = 0L;
-        lastFanWriteMs = 0L;
-        lastFanBias = FAN_BIAS_AUTO;
+        gameActiveSince = gameIdleSince = staticSince = lowGpuSince = 0L;
+        fps30Since = fps40Since = fps90Since = 0L;
+        lastUp = lastDown = lastThermal = stableSince = 0L;
+        lastProbeRail = 0;
+        probeFpsBefore = 0;
+        lastProbeMs = 0L;
+        Arrays.fill(probeCoolUntil, 0L);
         reason = "initializing";
+
+        fanInit = false;
+        fanOn = false;
+        Arrays.fill(fanTempRing, 0);
+        fanRingI = fanRingN = 0;
+        fanSmoothTemp = fanFastTemp = fanSlopeH = 0;
+        fanPreRamp = 0;
+        fanTarget10 = fanApplied10 = 0;
+        fanLastWrittenPct = -1;
+        fanTargetDir = 0;
+        fanLastTargetTemp = 0;
+        fanLastTickMs = 0L;
+        fanLastStateChange = 0L;
+        fanLastTargetMs = 0L;
+        fanLastDirMs = 0L;
+        fanLoadHighSince = 0L;
+        lastFanBias = FAN_BIAS_AUTO;
     }
 
     // ---- Helpers ----
@@ -300,7 +309,6 @@ final class AutoPerfTuner {
         return Math.max(lo, Math.min(hi, v));
     }
 
-    /** Largest OPP index whose frequency <= cap, or 0 if none fits. */
     private static int idxForCap(int[] freqs, int cap) {
         if (freqs == null || freqs.length == 0) return 0;
         int idx = 0;
@@ -310,8 +318,7 @@ final class AutoPerfTuner {
         return idx;
     }
 
-    /** OPP index at a fraction (0..1) of the rail's top frequency. */
-    private static int idxForFraction(int[] freqs, float fraction) {
+    private static int idxForFrac(int[] freqs, float fraction) {
         if (freqs == null || freqs.length == 0) return 0;
         int target = Math.round(freqs[freqs.length - 1] * clamp(fraction, 0f, 1f));
         return idxForCap(freqs, target);
@@ -326,6 +333,10 @@ final class AutoPerfTuner {
 
     private static int permille(int pct) {
         return clampInt(pct, 0, 100) * 10;
+    }
+
+    private static int deciC(float c) {
+        return c > 0f ? Math.round(c * 10f) : 0;
     }
 
     private static float pow25(float norm) {
@@ -348,6 +359,14 @@ final class AutoPerfTuner {
         return clamp(cpuShare + gpuShare, 0f, 100f);
     }
 
+    private boolean gpuCanUp() {
+        return gpuFreqs.length > 0 && gpuIdx < gpuFreqs.length - 1;
+    }
+
+    private boolean gpuCanSave() {
+        return gpuFreqs.length > 0 && gpuIdx > gpuFloor;
+    }
+
     private void initTables(Tables tables, Input in, long now) {
         initialized = true;
         split = tables.perf != null && tables.perf != tables.eff
@@ -356,169 +375,98 @@ final class AutoPerfTuner {
         perfFreqs = split ? tables.perf.freqs : new int[0];
         gpuFreqs = tables.gpuFreqs != null ? tables.gpuFreqs : new int[0];
 
-        effFloor = idxForFraction(effFreqs, 0.45f);
-        perfFloor = split ? idxForFraction(perfFreqs, 0.45f) : 0;
-        gpuFloor = idxForFraction(gpuFreqs, 0.36f);
+        // v15 initial indices & floors (device-agnostic fractions matching Odin 3 exact OPPs).
+        effFloor = idxForFrac(effFreqs, 0.385f);
+        perfFloor = split ? idxForFrac(perfFreqs, 0.390f) : 0;
+        gpuFloor = idxForFrac(gpuFreqs, 0.414f);
 
-        // Start at lean UI ceilings (bursts immediately to 100% on heavy app/scroll demand).
-        effIdx = idxForFraction(effFreqs, 0.58f);
-        perfIdx = split ? idxForFraction(perfFreqs, 0.56f) : 0;
-        gpuIdx = idxForFraction(gpuFreqs, 0.48f);
+        effIdx = idxForFrac(effFreqs, 0.635f);
+        perfIdx = split ? idxForFrac(perfFreqs, 0.530f) : 0;
+        gpuIdx = idxForFrac(gpuFreqs, 0.760f);
         gpuMinIdx = 0;
 
-        int maxTarget = resolveMaxTarget(in);
-        lastMaxTarget = maxTarget;
-        fpsTarget = maxTarget * 10;
-        lastTickMs = now;
-        lastUpMs = now - 60_000L;
-        lastDownMs = now - 60_000L;
-        reason = "UI stock";
+        int maxHz = in.displayRefreshHz >= 30 ? in.displayRefreshHz : 60;
+        fpsTarget = in.targetFps > 0 ? in.targetFps * 10 : Math.min(600, maxHz * 10);
+        lastUp = now - 60_000L;
+        lastDown = now - 60_000L;
+        lastThermal = now - 60_000L;
+        lastTempMs = now;
+        reason = "initializing";
     }
 
-    private void seedGameStart(Input in, long now) {
-        effIdx = in.startEffKhz > 0
-                ? clampInt(idxForCap(effFreqs, in.startEffKhz), effFloor, Math.max(0, effFreqs.length - 1))
-                : idxForFraction(effFreqs, 0.70f);
-        if (split) {
-            perfIdx = in.startPerfKhz > 0
-                    ? clampInt(idxForCap(perfFreqs, in.startPerfKhz), perfFloor, Math.max(0, perfFreqs.length - 1))
-                    : idxForFraction(perfFreqs, 0.65f);
-        }
-        gpuIdx = in.startGpuHz > 0
-                ? clampInt(idxForCap(gpuFreqs, in.startGpuHz), gpuFloor, Math.max(0, gpuFreqs.length - 1))
-                : idxForFraction(gpuFreqs, 0.75f);
-        gpuMinIdx = 0;
-        stableSince = 0L;
-        capDetectSince = 0L;
-        capDetectCandidate = 0;
-        fpsRingN = fpsRingI = fpsJitter = 0;
-        fpsTarget = resolveMaxTarget(in) * 10;
-        lastUpMs = now - 10_000L;
-        lastDownMs = now - 10_000L;
-    }
-
-    private static int resolveMaxTarget(Input in) {
-        if (in.targetFps > 0) return in.targetFps;
-        if (in.displayRefreshHz >= 30) return in.displayRefreshHz;
-        return 60;
-    }
-
-    private void updateTemperature(Sample sample, Input in, long now, int dtMs) {
-        float cpuPkg = sample.cpuPkgTemp > 0f ? sample.cpuPkgTemp : sample.cpuTemp;
-        float hot = Math.max(cpuPkg, sample.gpuTemp);
-        if (hot <= 0f && in.guardedTemp > 0f) hot = in.guardedTemp;
-        if (hot <= 0f) hot = 40f;
-
-        for (int i = tempRing.length - 1; i > 0; i--) tempRing[i] = tempRing[i - 1];
-        tempRing[0] = hot;
-        if (tempCount < tempRing.length) tempCount++;
-        float[] tmp = Arrays.copyOf(tempRing, tempCount);
-        Arrays.sort(tmp);
-        tempFast = (tempCount & 1) == 1 ? tmp[tempCount / 2]
-                : (tmp[tempCount / 2 - 1] + tmp[tempCount / 2]) * 0.5f;
-
-        if (tempSmoothed <= 0f) {
-            tempSmoothed = tempFast;
-            tempSlope = 0f;
-        } else {
-            float tauMs = tempFast > tempSmoothed ? 4000f : 9000f;
-            float alpha = Math.min(1f, dtMs / (tauMs + dtMs));
-            float prev = tempSmoothed;
-            tempSmoothed += (tempFast - tempSmoothed) * alpha;
-            float inst = (tempSmoothed - prev) / Math.max(0.05f, dtMs / 1000f);
-            tempSlope = tempSlope * 0.8f + inst * 0.2f;
-        }
-
-        float junction = sample.cpuMaxTemp > 0f ? sample.cpuMaxTemp : cpuPkg;
-        boolean battHot = in.batteryTemp >= BATT_PRESSURE_C
-                || (in.charging && in.batteryTemp >= BATT_CHARGING_PRESSURE_C);
-        boolean hardSignal = !in.bypassHardLimit && (tempSmoothed >= THERMAL_HARD_C
-                || junction >= JUNCTION_HARD_C
-                || battHot
-                || in.thermalStatus >= 4
-                || in.tempFailsafe);
-        boolean midSignal = !in.bypassSoftThrottle && tempSmoothed >= THERMAL_MID_C;
-        boolean softSignal = !in.bypassSoftThrottle
-                && (tempSmoothed >= THERMAL_SOFT_C || junction >= JUNCTION_SOFT_C);
-
-        // Hysteresis prevents bouncing between thermal tiers.
-        if (hardSignal) {
-            thermalTier = 3;
-        } else if (thermalTier == 3 && !in.bypassHardLimit
-                && (tempSmoothed >= THERMAL_HARD_C - THERMAL_HYST_C
-                        || junction >= JUNCTION_HARD_C - 3f)) {
-            thermalTier = 3;
-        } else if (midSignal) {
-            thermalTier = 2;
-        } else if (thermalTier >= 2 && !in.bypassSoftThrottle
-                && tempSmoothed >= THERMAL_MID_C - THERMAL_HYST_C) {
-            thermalTier = 2;
-        } else if (softSignal) {
-            thermalTier = 1;
-        } else if (thermalTier >= 1 && !in.bypassSoftThrottle
-                && (tempSmoothed >= THERMAL_SOFT_C - THERMAL_HYST_C
-                        || junction >= JUNCTION_SOFT_C - 3f)) {
-            thermalTier = 1;
-        } else {
-            thermalTier = 0;
-        }
-    }
-
-    private int thermalMaxIdx(int[] freqs, float softFrac, float midFrac, float hardFrac,
-                              int userCeiling, boolean eco, float ecoFrac) {
-        if (freqs == null || freqs.length == 0) return 0;
-        int limit = freqs.length - 1;
-        if (userCeiling > 0) limit = Math.min(limit, idxForCap(freqs, userCeiling));
-        if (eco) limit = Math.min(limit, idxForFraction(freqs, ecoFrac));
-        if (thermalTier == 1) limit = Math.min(limit, idxForFraction(freqs, softFrac));
-        else if (thermalTier == 2) limit = Math.min(limit, idxForFraction(freqs, midFrac));
-        else if (thermalTier >= 3) limit = Math.min(limit, idxForFraction(freqs, hardFrac));
-        return clampInt(limit, 0, freqs.length - 1);
-    }
-
-    // ---- Main tick ----
+    // ---- Main tick (v15 auto_tick + fan_tick) ----
 
     Decision step(Tables tables, Sample sample, Input in, long now) {
         if (tables == null || sample == null || in == null || !tables.hasClocks()) {
             return new Decision(0, 0, 0, 0, false, false, false, -1, 0,
-                    "no clocks", "unknown", tempSmoothed, tempFast, tempSlope,
+                    "no clocks", "unknown", tempSmooth / 10f, tempFast / 10f, slopeH / 100f,
                     fpsSmooth / 10f, in != null ? in.liveFps : 0, in != null ? in.low1Fps : 0,
-                    in != null ? resolveMaxTarget(in) : 60,
-                    false, false, false, false, 0f, DEFAULT_TDP_BUDGET);
+                    fpsTarget / 10, false, false, false, false, 0f, DEFAULT_TDP_BUDGET);
         }
         if (!initialized) initTables(tables, in, now);
 
-        int dtMs = lastTickMs == 0L ? 300 : clampInt((int) (now - lastTickMs), 50, 3000);
-        lastTickMs = now;
-        updateTemperature(sample, in, now, dtMs);
+        int dt = lastTempMs != 0L ? clampInt((int) (now - lastTempMs), 50, 3000) : 250;
 
-        // Smooth CPU and GPU utilization (0..1000 permille).
+        // 1) Median + asymmetric IIR on package/SoC temp (cpuss-* / gpu, 0.1 C units).
+        float cpuPkgF = sample.cpuPkgTemp > 0f ? sample.cpuPkgTemp : sample.cpuTemp;
+        float cpuMaxF = sample.cpuMaxTemp > 0f ? sample.cpuMaxTemp : cpuPkgF;
+        float gpuHotF = sample.gpuTemp > 0f ? sample.gpuTemp : cpuPkgF;
+        int cpuHot = deciC(cpuPkgF);
+        int gpuHot = deciC(gpuHotF);
+        int cpuMax = deciC(cpuMaxF);
+        int hot = Math.max(cpuHot, gpuHot);
+        if (hot <= 0) hot = in.guardedTemp > 0f ? deciC(in.guardedTemp) : 400;
+        if (cpuMax <= 0) cpuMax = hot;
+        if (gpuHot <= 0) gpuHot = hot;
+        int batt = deciC(in.batteryTemp);
+
+        if (tempN < tempRing.length) tempN++;
+        for (int i = tempRing.length - 1; i > 0; i--) tempRing[i] = tempRing[i - 1];
+        tempRing[0] = hot;
+        int[] sorted = Arrays.copyOf(tempRing, tempN);
+        Arrays.sort(sorted);
+        tempFast = (tempN & 1) == 1 ? sorted[tempN / 2]
+                : (sorted[tempN / 2 - 1] + sorted[tempN / 2]) / 2;
+
+        if (tempSmooth == 0) {
+            tempSmooth = tempFast;
+            slopeH = 0;
+        } else {
+            int tau = tempFast > tempSmooth ? 5000 : 10000;
+            int prev = tempSmooth;
+            int alpha = Math.min(256, (256 * dt) / (tau + dt));
+            tempSmooth += ((tempFast - tempSmooth) * alpha) / 256;
+            slopeH = (slopeH * 4 + ((tempSmooth - prev) * 10000 / dt)) / 5;
+        }
+        lastTempMs = now;
+
+        // 2) Asymmetric load smoothing (400 ms attack, 1600 ms release).
         boolean hasEff = in.effLoad >= 0;
         boolean hasPerf = in.perfLoad >= 0;
         boolean hasGpu = in.gpuBusy >= 0;
-        int rawEff = hasEff ? permille(in.effLoad) : effAvgS;
-        int rawEffMax = in.effMaxCoreLoad >= 0 ? permille(in.effMaxCoreLoad) : rawEff;
-        int rawPerf = hasPerf ? permille(in.perfLoad) : perfAvgS;
-        int rawPerfMax = in.perfMaxCoreLoad >= 0 ? permille(in.perfMaxCoreLoad) : rawPerf;
+        int effAvg = hasEff ? permille(in.effLoad) : effAvgS;
+        int effMax = in.effMaxCoreLoad >= 0 ? permille(in.effMaxCoreLoad) : effAvg;
+        int perfAvg = hasPerf ? permille(in.perfLoad) : perfAvgS;
+        int perfMax = in.perfMaxCoreLoad >= 0 ? permille(in.perfMaxCoreLoad) : perfAvg;
         int rawGpu = hasGpu ? permille(in.gpuBusy) : gpuLoadS;
         if (!loadInit) {
             if (hasEff || hasPerf || hasGpu) {
-                effAvgS = rawEff; effMaxS = rawEffMax;
-                perfAvgS = rawPerf; perfMaxS = rawPerfMax;
+                effAvgS = effAvg; effMaxS = effMax;
+                perfAvgS = perfAvg; perfMaxS = perfMax;
                 gpuLoadS = rawGpu;
                 loadInit = true;
             }
         } else {
             if (hasEff) {
-                effAvgS = smoothIir(effAvgS, rawEff, dtMs, rawEff > effAvgS ? 350 : 1500);
-                effMaxS = smoothIir(effMaxS, rawEffMax, dtMs, rawEffMax > effMaxS ? 350 : 1500);
+                effAvgS = smoothIir(effAvgS, effAvg, dt, effAvg > effAvgS ? 400 : 1600);
+                effMaxS = smoothIir(effMaxS, effMax, dt, effMax > effMaxS ? 400 : 1600);
             }
             if (hasPerf) {
-                perfAvgS = smoothIir(perfAvgS, rawPerf, dtMs, rawPerf > perfAvgS ? 350 : 1500);
-                perfMaxS = smoothIir(perfMaxS, rawPerfMax, dtMs, rawPerfMax > perfMaxS ? 350 : 1500);
+                perfAvgS = smoothIir(perfAvgS, perfAvg, dt, perfAvg > perfAvgS ? 400 : 1600);
+                perfMaxS = smoothIir(perfMaxS, perfMax, dt, perfMax > perfMaxS ? 400 : 1600);
             }
             if (hasGpu) {
-                gpuLoadS = smoothIir(gpuLoadS, rawGpu, dtMs, rawGpu > gpuLoadS ? 350 : 1500);
+                gpuLoadS = smoothIir(gpuLoadS, rawGpu, dt, rawGpu > gpuLoadS ? 400 : 1600);
             }
         }
         int effDemand = Math.max(effAvgS, effMaxS);
@@ -526,144 +474,393 @@ final class AutoPerfTuner {
         int cpuDemand = Math.max(effDemand, perfDemand);
         int gpuLoad = Math.max(gpuLoadS, rawGpu);
 
-        // FPS tracking in deci-FPS.
-        int fpsCur = !in.screenOn ? 0
+        // 3) Cap-saturation check against actual current frequencies.
+        int capC0 = effFreqs.length > 0 ? effFreqs[effIdx] : 0;
+        int capC6 = split && perfFreqs.length > 0 ? perfFreqs[perfIdx] : 0;
+        int capGpu = gpuFreqs.length > 0 ? gpuFreqs[gpuIdx] : 0;
+        boolean c0Capped = capC0 > 0 && sample.effCur >= (int) (capC0 * 0.90f);
+        boolean c6Capped = capC6 > 0 && sample.perfCur >= (int) (capC6 * 0.90f);
+        boolean gpuCapped = capGpu > 0 && sample.gpuCur >= (int) (capGpu * 0.90f);
+
+        // 4) Live display FPS, 8-sample jitter spread, & auto target (30/40/60/90/120).
+        int fps = !in.screenOn ? 0
                 : (in.liveFpsDeci > 0 ? in.liveFpsDeci : Math.max(0, in.liveFps) * 10);
-        fpsSmooth = fpsSmooth == 0 ? fpsCur : smoothIir(fpsSmooth, fpsCur, dtMs, 450);
-        if (fpsCur >= 150) {
-            fpsRing[fpsRingI] = fpsCur;
-            fpsRingI = (fpsRingI + 1) % fpsRing.length;
+        fpsCur = fps;
+        fpsSmooth = fpsSmooth != 0 ? smoothIir(fpsSmooth, fps, dt, 500) : fps;
+        int maxDisplayDeci = (in.displayRefreshHz >= 30 ? in.displayRefreshHz : 120) * 10;
+
+        if (fps >= 150) {
+            int lo = fps, hi = fps;
+            fpsRing[fpsRingI] = fps;
+            fpsRingI = (fpsRingI + 1) & 7;
             if (fpsRingN < fpsRing.length) fpsRingN++;
-            int lo = fpsCur, hi = fpsCur;
             for (int i = 0; i < fpsRingN; i++) {
                 if (fpsRing[i] < lo) lo = fpsRing[i];
                 if (fpsRing[i] > hi) hi = fpsRing[i];
             }
             fpsJitter = hi - lo;
+            if (gameActiveSince == 0L) gameActiveSince = now;
+            gameIdleSince = 0L;
+
+            if (in.targetFps > 0) {
+                fpsTarget = in.targetFps * 10;
+            } else if (fps > 950) {
+                fpsTarget = Math.min(1200, maxDisplayDeci);
+                fps30Since = fps40Since = fps90Since = 0L;
+            } else if (fps >= 875 && fps <= 925) {
+                fps30Since = fps40Since = 0L;
+                if (fps90Since == 0L) fps90Since = now;
+                if (now - fps90Since >= 3000L) fpsTarget = 900;
+                else if (fpsTarget < 900) fpsTarget = Math.min(1200, maxDisplayDeci);
+            } else if (fps > 650) {
+                fps30Since = fps40Since = fps90Since = 0L;
+                if (fpsTarget != 900) fpsTarget = Math.min(1200, maxDisplayDeci);
+            } else if (fps >= 388 && fps <= 412) {
+                fps30Since = fps90Since = 0L;
+                if (fps40Since == 0L) fps40Since = now;
+                if (now - fps40Since >= 3000L) fpsTarget = 400;
+            } else if (fps >= 288 && fps <= 312) {
+                fps40Since = fps90Since = 0L;
+                if (fps30Since == 0L) fps30Since = now;
+                if (now - fps30Since >= 3000L) fpsTarget = 300;
+            } else {
+                fps30Since = fps40Since = fps90Since = 0L;
+                if ((fpsTarget == 300 && fps > 330)
+                        || (fpsTarget == 400 && fps > 430)
+                        || (fpsTarget != 300 && fpsTarget != 400)) {
+                    fpsTarget = 600;
+                }
+            }
         } else {
+            gameActiveSince = 0L;
+            fps30Since = fps40Since = fps90Since = 0L;
             fpsRingN = 0;
             fpsJitter = 0;
-        }
-
-        // Foreground-aware mode selection:
-        // 1) Screen off -> sleep
-        // 2) Known game/emulator OR sustained game load (GPU >= 40%, or GPU >= 20% + CPU >= 70%
-        //    with FPS >= 15 for 3 s) -> gameMode
-        // 3) Otherwise -> lean UI mode (with instant burst on heavy CPU demand)
-        boolean sustained3d = in.screenOn && fpsCur >= 150
-                && (gpuLoad >= 400 || (gpuLoad >= 200 && cpuDemand >= 700));
-        if (sustained3d) {
-            if (heavyRenderSince == 0L) heavyRenderSince = now;
-        } else {
-            heavyRenderSince = 0L;
-        }
-        boolean wantGame = in.screenOn && (in.foregroundGame
-                || (heavyRenderSince != 0L && now - heavyRenderSince >= 3000L));
-        if (wantGame) {
-            idleExitSince = 0L;
-            if (!inGameMode) {
-                inGameMode = true;
-                seedGameStart(in, now);
-            }
-        } else if (inGameMode) {
-            if (!in.screenOn) {
-                inGameMode = false;
-                idleExitSince = 0L;
-            } else if (gpuLoad < 250 && cpuDemand < 500) {
-                if (idleExitSince == 0L) idleExitSince = now;
-                if (now - idleExitSince >= 2000L) {
-                    inGameMode = false;
-                    idleExitSince = 0L;
+            if (fps < 100) {
+                if (gameIdleSince == 0L) gameIdleSince = now;
+                if (now - gameIdleSince >= 4000L) {
+                    lastProbeRail = 0;
+                    Arrays.fill(probeCoolUntil, 0L);
+                    fpsTarget = 600;
                 }
-            } else {
-                idleExitSince = 0L;
             }
         }
 
-        // Compute smooth thermal & user ceilings per rail.
-        int effMaxAllowed = thermalMaxIdx(effFreqs, 0.95f, 0.78f, 0.60f,
-                in.effCeilingKhz, in.ecoMode, 0.65f);
-        int perfMaxAllowed = split ? thermalMaxIdx(perfFreqs, 0.82f, 0.64f, 0.50f,
-                in.perfCeilingKhz, in.ecoMode, 0.68f) : 0;
-        int gpuMaxAllowed = thermalMaxIdx(gpuFreqs, 1.00f, 0.78f, 0.60f,
-                in.gpuCeilingHz, in.ecoMode, 0.85f);
+        boolean gameRendering = in.screenOn
+                && ((gameActiveSince != 0L && now - gameActiveSince >= 1000L) || in.foregroundGame)
+                && (gpuLoad >= 250 || cpuDemand >= 550);
 
-        // Update FPS target (honors displayRefreshHz up to 120 Hz!).
-        int maxTarget = resolveMaxTarget(in);
-        if (maxTarget != lastMaxTarget) {
-            lastMaxTarget = maxTarget;
-            fpsTarget = maxTarget * 10;
-            capDetectSince = 0L;
-            capDetectCandidate = 0;
-        }
-        boolean autoTarget = in.targetFps <= 0;
-        if (!autoTarget) {
-            fpsTarget = in.targetFps * 10;
-        } else if (inGameMode && fpsCur >= 150) {
-            boolean notStruggling = gpuLoad < 800 && cpuDemand < 800;
-            int detected = detectInternalCap(fpsCur, maxTarget);
-            if (detected > 0 && detected * 10 < maxTarget * 10
-                    && notStruggling && fpsRingN >= 4 && fpsJitter <= 30) {
-                if (capDetectCandidate != detected) {
-                    capDetectCandidate = detected;
-                    capDetectSince = now;
-                } else if (now - capDetectSince >= 2500L) {
-                    fpsTarget = detected * 10;
-                }
-            } else {
-                capDetectCandidate = 0;
-                capDetectSince = 0L;
-                if (fpsCur > fpsTarget + 30 || (!notStruggling && fpsTarget < maxTarget * 10)) {
-                    fpsTarget = maxTarget * 10;
-                }
+        // v15: Instant scene / game-switch reset when GPU drops < 15% for 1.5 s.
+        if (gpuLoad < 150) {
+            if (lowGpuSince == 0L) lowGpuSince = now;
+            if (now - lowGpuSince >= 1500L && lastProbeRail == 0) {
+                Arrays.fill(probeCoolUntil, 0L);
+                fps30Since = fps40Since = fps90Since = 0L;
             }
         } else {
-            fpsTarget = maxTarget * 10;
-            capDetectCandidate = 0;
-            capDetectSince = 0L;
+            lowGpuSince = 0L;
         }
 
-        // ---- Clock decision ----
-        boolean sensorBoostOk = !in.tempDegraded && !in.tempFailsafe;
-        if (!in.screenOn) {
-            effIdx = idxForFraction(effFreqs, 0.45f);
-            if (split) perfIdx = idxForFraction(perfFreqs, 0.42f);
-            gpuIdx = idxForFraction(gpuFreqs, 0.35f);
-            gpuMinIdx = 0;
-            reason = "sleep";
-        } else if (!inGameMode) {
-            // Non-game UI / library / video: keep lean ceilings that defeat vendor
-            // benchmark/boost pins, while bursting instantly to full max on real CPU load.
-            if (sensorBoostOk && (Math.max(effDemand, rawEffMax) >= 750
-                    || Math.max(perfDemand, rawPerfMax) >= 750)) {
-                uiBurstUntilMs = now + 2000L;
+        // v15: Static-screen tracker (fps < 5 while screen is on) for ultra-low-power standby.
+        if (in.screenOn && fpsCur < 50 && gpuLoad < 150 && cpuDemand < 350) {
+            if (staticSince == 0L) staticSince = now;
+        } else {
+            staticSince = 0L;
+        }
+
+        int missM = fpsTarget >= 1200 ? 50 : 18;
+        int lockM = fpsTarget >= 1200 ? 35 : 12;
+        int jitM = fpsTarget >= 1200 ? 60 : 35;
+        boolean fpsMiss = gameRendering && fpsCur > 0 && fpsCur < (fpsTarget - missM);
+        boolean fpsLocked = gameRendering && fpsCur >= (fpsTarget - lockM);
+        boolean fpsJittery = gameRendering && fpsRingN >= 4 && fpsJitter > jitM;
+        boolean wantBus = gameRendering && (gpuLoad >= 700 || fpsMiss || fpsJittery);
+
+        // 5) Smooth thermal envelope anchored on package temp + junction/battery safety.
+        boolean thermalPressure = batt >= 435 || (in.charging && batt >= 420);
+        boolean hotCpu = !in.bypassSoftThrottle && (tempSmooth >= 840 || cpuMax >= 1060);
+        boolean hotGpu = !in.bypassSoftThrottle && gpuHot >= 820;
+        boolean hardHot = !in.bypassHardLimit
+                && (tempSmooth >= 900 || cpuMax >= 1090 || thermalPressure
+                        || in.thermalStatus >= 4 || in.tempFailsafe);
+
+        boolean changed = false;
+
+        // 5b) Marginal-FPS ("diminishing returns") 1.5 s probe verification.
+        if (lastProbeRail != 0 && now - lastProbeMs >= 1500L) {
+            int r = lastProbeRail;
+            lastProbeRail = 0;
+            if (gameRendering && fpsSmooth < probeFpsBefore + 15) {
+                if (r == 4 && gpuMinIdx > 0) { gpuMinIdx--; changed = true; }
+                else if (r == 3 && split && perfIdx > perfFloor) { perfIdx--; changed = true; }
+                else if (r == 2 && effFreqs.length > 0 && effIdx > effFloor) { effIdx--; changed = true; }
+                else if (r == 1 && gpuCanSave()) { gpuIdx--; changed = true; }
+                if (changed) {
+                    probeCoolUntil[r] = now + 10_000L;
+                    lastDown = now;
+                    reason = "rollback (0 FPS gain)";
+                }
             }
-            if (now < uiBurstUntilMs) {
-                effIdx = effMaxAllowed;
-                if (split) perfIdx = perfMaxAllowed;
-                gpuIdx = Math.min(gpuMaxAllowed, idxForFraction(gpuFreqs, 0.65f));
+        }
+
+        // Device-agnostic efficiency knees (matching Odin 3: C0 2.45 GHz, C6 3.28 GHz, GPU 607 MHz).
+        int c0KneeIdx = idxForFrac(effFreqs, 0.696f);
+        int c6KneeIdx = split ? idxForFrac(perfFreqs, 0.760f) : 0;
+        int gpuKneeIdx = idxForFrac(gpuFreqs, 0.552f);
+        int c6EnvIdx = split ? idxForFrac(perfFreqs,
+                (tempSmooth < 780 && cpuMax < 1030) ? 0.950f
+                        : (tempSmooth < 820 && cpuMax < 1050) ? 0.815f
+                        : (tempSmooth < 860 && cpuMax < 1070) ? 0.760f : 0.660f) : 0;
+
+        // 5c) Unloaded & GPU-bound rail trim (runs ALWAYS, even during fpsMiss!).
+        if (!changed && now - lastDown >= 1200L) {
+            boolean gpuBoundWarm = gpuLoadS >= 900 && tempSmooth >= 800;
+            boolean invertedC0 = capC6 > 0 && capC0 > capC6 && tempSmooth >= 780;
+            if (gpuMinIdx > 0 && gpuLoadS < 550) {
+                gpuMinIdx--;
+                changed = true;
+                lastDown = now;
+                reason = "trim idle GPUmin";
+            } else if (effFreqs.length > 0 && effIdx > c0KneeIdx
+                    && (effAvgS < 500 || gpuBoundWarm || invertedC0)) {
+                effIdx--;
+                changed = true;
+                lastDown = now;
+                reason = gpuBoundWarm ? "trim C0 (GPU-bound)" : "trim idle C0";
+            }
+        }
+
+        if (changed) {
+            // Probe rollback or unloaded-rail trim already acted this tick.
+        } else if (hardHot || hotCpu || hotGpu) {
+            // 1-OPP-at-a-time thermal equilibrium (no 100% <-> 80% cliff sawtooth!).
+            long tInt = hardHot ? 1000L : 1800L;
+            if (lastThermal == 0L || now - lastThermal >= tInt) {
+                if (hotGpu && gpuMinIdx > 0) {
+                    gpuMinIdx--;
+                    changed = true;
+                    reason = "thermal GPUmin-";
+                } else if (hotGpu && gpuCanSave()) {
+                    gpuIdx--;
+                    changed = true;
+                    reason = "thermal GPU-";
+                } else if (split && perfIdx > c6EnvIdx) {
+                    perfIdx--;
+                    changed = true;
+                    reason = "thermal C6-";
+                } else if (effFreqs.length > 0 && effIdx > c0KneeIdx) {
+                    effIdx--;
+                    changed = true;
+                    reason = "thermal C0-";
+                } else if (hardHot && effFreqs.length > 0 && effIdx > effFloor && effAvgS < 550) {
+                    effIdx--;
+                    changed = true;
+                    reason = "thermal C0-";
+                } else if (hardHot && split && perfIdx > perfFloor) {
+                    perfIdx--;
+                    changed = true;
+                    reason = "thermal C6-";
+                }
+                if (changed) {
+                    lastThermal = now;
+                    lastDown = now;
+                }
+            }
+        } else if (fpsMiss) {
+            // 6) FPS-MISS: boost ONLY cap-saturated rails.
+            boolean severeMiss = fpsCur < fpsTarget - 120;
+            long boostInt = (fpsCur < fpsTarget - 80) ? 350L : 500L;
+            stableSince = 0L;
+            if (probeFpsBefore > 0 && fpsCur < probeFpsBefore - 60) {
+                Arrays.fill(probeCoolUntil, 0L);
+            }
+            if (lastProbeRail == 0 && (lastUp == 0L || now - lastUp >= boostInt)) {
+                int gpuMinCap = gpuFreqs.length > 0
+                        ? Math.min(gpuIdx, idxForFrac(gpuFreqs, 0.600f)) : 0;
+                int boostedRail = 0;
+
+                if (gpuCapped && gpuLoad >= 600 && gpuHot < 790
+                        && gpuCanUp() && now >= probeCoolUntil[1]) {
+                    int steps = (severeMiss && gpuIdx < gpuKneeIdx) ? 2 : 1;
+                    for (int s = 0; s < steps && gpuCanUp(); s++) gpuIdx++;
+                    boostedRail = 1;
+                    if (gpuIdx > gpuKneeIdx) {
+                        lastProbeRail = 1;
+                        probeFpsBefore = fpsSmooth;
+                        lastProbeMs = now;
+                    }
+                } else if (c6Capped && split && perfIdx < c6EnvIdx
+                        && now >= probeCoolUntil[3]) {
+                    int steps = (severeMiss && perfIdx < c6KneeIdx) ? 2 : 1;
+                    for (int s = 0; s < steps && perfIdx < c6EnvIdx; s++) perfIdx++;
+                    boostedRail = 3;
+                    if (perfIdx > c6KneeIdx) {
+                        lastProbeRail = 3;
+                        probeFpsBefore = fpsSmooth;
+                        lastProbeMs = now;
+                    }
+                } else if (c0Capped && effFreqs.length > 0 && effIdx < effFreqs.length - 1
+                        && (effIdx < c0KneeIdx || effAvgS >= 550)
+                        && now >= probeCoolUntil[2]) {
+                    effIdx++;
+                    boostedRail = 2;
+                    if (effIdx > c0KneeIdx) {
+                        lastProbeRail = 2;
+                        probeFpsBefore = fpsSmooth;
+                        lastProbeMs = now;
+                    }
+                } else if (gpuLoad >= 650 && !gpuCapped && gpuHot < 790
+                        && gpuFreqs.length > 0 && now >= probeCoolUntil[4]) {
+                    int curGi = idxForCap(gpuFreqs, sample.gpuCur);
+                    int nextMin = Math.min(gpuMinCap, Math.max(gpuMinIdx, curGi) + 1);
+                    if (nextMin > gpuMinIdx) {
+                        gpuMinIdx = nextMin;
+                        boostedRail = 4;
+                        lastProbeRail = 4;
+                        probeFpsBefore = fpsSmooth;
+                        lastProbeMs = now;
+                    }
+                }
+
+                if (boostedRail != 0) {
+                    changed = true;
+                    lastUp = now;
+                    reason = boostedRail == 4 ? "FPS probe GPUmin"
+                            : boostedRail == 3 ? "FPS boost C6"
+                            : boostedRail == 2 ? "FPS boost C0" : "FPS boost GPU";
+                } else {
+                    reason = "FPS efficiency knee";
+                }
+            }
+        } else if (!in.screenOn) {
+            // v14: Screen-off pocket sleep.
+            int slC0 = idxForFrac(effFreqs, 0.440f);
+            int slC6 = split ? idxForFrac(perfFreqs, 0.391f) : 0;
+            int slGpu = idxForFrac(gpuFreqs, 0.311f);
+            if (gpuMinIdx > 0) { gpuMinIdx = 0; changed = true; }
+            if (effIdx != slC0) { effIdx = slC0; changed = true; }
+            if (split && perfIdx != slC6) { perfIdx = slC6; changed = true; }
+            if (gpuIdx != slGpu) { gpuIdx = slGpu; changed = true; }
+            reason = "screen off (sleep)";
+        } else if (fpsLocked) {
+            // 7) FPS-LOCKED: proactive jitter-aware headroom or smooth +2 OPP glide-down.
+            int gpuHr = fpsJittery ? 780 : 840;
+            int c6Hr = fpsJittery ? 800 : 850;
+            int c0Hr = fpsJittery ? 550 : 600;
+            if (stableSince == 0L) stableSince = now;
+            if (gpuCapped && gpuLoadS >= gpuHr && gpuHot < 780
+                    && gpuCanUp() && now - lastUp >= 1200L) {
+                gpuIdx++;
+                changed = true;
+                lastUp = now;
+                stableSince = now;
+                reason = fpsJittery ? "jitter GPU+" : "headroom GPU+";
+            } else if (c6Capped && split && perfIdx < c6KneeIdx
+                    && perfMaxS >= c6Hr && tempSmooth < 780
+                    && now - lastUp >= 1200L) {
+                perfIdx++;
+                changed = true;
+                lastUp = now;
+                stableSince = now;
+                reason = fpsJittery ? "jitter C6+" : "headroom C6+";
+            } else if (c0Capped && effFreqs.length > 0 && effIdx < c0KneeIdx
+                    && effAvgS >= c0Hr && now - lastUp >= 1200L) {
+                effIdx++;
+                changed = true;
+                lastUp = now;
+                stableSince = now;
+                reason = fpsJittery ? "jitter C0+" : "headroom C0+";
+            } else if (!fpsJittery && now - stableSince >= 3000L
+                    && now - lastDown >= 1500L && now - lastUp >= 3000L) {
+                int wantC0 = effFreqs.length > 0
+                        ? Math.min(effFreqs.length - 1, Math.max(effFloor, idxForCap(effFreqs, sample.effCur) + 2)) : 0;
+                int wantC6 = split && perfFreqs.length > 0
+                        ? Math.min(perfFreqs.length - 1, Math.max(perfFloor, idxForCap(perfFreqs, sample.perfCur) + 2)) : 0;
+                int wantGpu = gpuFreqs.length > 0
+                        ? Math.min(gpuFreqs.length - 1, Math.max(gpuFloor, idxForCap(gpuFreqs, sample.gpuCur) + 1)) : 0;
+                if (gpuMinIdx > 0 && gpuLoadS < 650) { gpuMinIdx--; changed = true; }
+                else if (effIdx > wantC0 && !(c0Capped && effAvgS >= 500)) { effIdx--; changed = true; }
+                else if (split && perfIdx > wantC6 && !(c6Capped && perfAvgS >= 600)) { perfIdx--; changed = true; }
+                else if (gpuIdx > wantGpu && gpuLoadS < 700) { gpuIdx--; changed = true; }
+                if (changed) {
+                    lastDown = now;
+                    reason = "FPS locked (glide)";
+                } else {
+                    reason = "FPS locked (opt)";
+                }
+            } else {
+                reason = "FPS locked";
+            }
+        } else {
+            // 8) IDLE / UI / NON-GAME (v15 static-screen idle + calm +1 OPP UI burst/relax).
+            int uiC0 = idxForFrac(effFreqs, 0.696f); // 2.45 GHz on Odin 3
+            int uiC6 = split ? idxForFrac(perfFreqs, 0.587f) : 0; // 2.53 GHz on Odin 3
+            int uiGpu = idxForFrac(gpuFreqs, 0.500f); // 550 MHz on Odin 3
+            boolean staticIdle = staticSince != 0L && (now - staticSince >= 2000L);
+            if (gpuMinIdx > 0) {
                 gpuMinIdx = 0;
-                reason = "UI burst";
-            } else {
-                effIdx = Math.min(effMaxAllowed, idxForFraction(effFreqs, 0.58f));
-                if (split) perfIdx = Math.min(perfMaxAllowed, idxForFraction(perfFreqs, 0.56f));
-                gpuIdx = Math.min(gpuMaxAllowed, idxForFraction(gpuFreqs, 0.48f));
-                gpuMinIdx = 0;
-                reason = thermalTier > 0 ? "UI thermal cap" : "UI lean";
+                changed = true;
             }
-        } else {
-            stepGameClocks(sample, in, now, effDemand, perfDemand, cpuDemand, gpuLoad,
-                    effMaxAllowed, perfMaxAllowed, gpuMaxAllowed,
-                    hasEff, hasPerf, hasGpu, fpsCur, sensorBoostOk);
+            if (staticIdle) {
+                int stC0 = idxForFrac(effFreqs, 0.386f); // 1.36 GHz
+                int stC6 = split ? idxForFrac(perfFreqs, 0.325f) : 0; // 1.40 GHz
+                int stGpu = idxForFrac(gpuFreqs, 0.311f); // 342 MHz
+                if (effIdx > stC0) { effIdx = stC0; changed = true; }
+                if (split && perfIdx > stC6) { perfIdx = stC6; changed = true; }
+                if (gpuIdx > stGpu) { gpuIdx = stGpu; changed = true; }
+                reason = "static idle";
+            } else {
+                if (effIdx < uiC0) { effIdx = uiC0; changed = true; }
+                if (split && perfIdx < uiC6) { perfIdx = uiC6; changed = true; }
+                if (gpuIdx < uiGpu) { gpuIdx = uiGpu; changed = true; }
+                if (stableSince == 0L) stableSince = now;
+                // Require cluster load (not just 1 idle background thread) and thermal headroom
+                // (8 s recovery hysteresis below 80 C) to burst above UI ready.
+                boolean uiThermalOk = tempSmooth < 800
+                        && (lastThermal == 0L || now - lastThermal >= 8000L);
+                if (uiThermalOk && c0Capped && effAvgS >= 650 && effFreqs.length > 0
+                        && effIdx < effFreqs.length - 1 && now - lastUp >= 500L) {
+                    effIdx++; changed = true; lastUp = now;
+                    reason = "UI burst C0";
+                } else if (uiThermalOk && c6Capped && split && perfAvgS >= 650
+                        && perfIdx < c6EnvIdx && now - lastUp >= 500L) {
+                    perfIdx++; changed = true; lastUp = now;
+                    reason = "UI burst C6";
+                } else if (now - stableSince >= 2500L && now - lastDown >= 1000L) {
+                    if (effIdx > uiC0) { effIdx--; changed = true; }
+                    else if (split && perfIdx > uiC6) { perfIdx--; changed = true; }
+                    else if (gpuIdx > uiGpu) { gpuIdx--; changed = true; }
+                    if (changed) {
+                        lastDown = now;
+                        reason = "UI relax";
+                    } else {
+                        reason = "UI ready";
+                    }
+                } else if (changed) {
+                    reason = "UI wake";
+                }
+            }
         }
 
-        // Enforce thermal/user ceilings and valid bounds.
-        if (effFreqs.length > 0) effIdx = clampInt(effIdx, 0, effMaxAllowed);
-        if (split && perfFreqs.length > 0) perfIdx = clampInt(perfIdx, 0, perfMaxAllowed);
+        // Enforce user/eco ceilings and valid array bounds.
+        if (effFreqs.length > 0) {
+            int maxE = effFreqs.length - 1;
+            if (in.effCeilingKhz > 0) maxE = Math.min(maxE, idxForCap(effFreqs, in.effCeilingKhz));
+            if (in.ecoMode) maxE = Math.min(maxE, idxForFrac(effFreqs, 0.65f));
+            effIdx = clampInt(effIdx, 0, maxE);
+        }
+        if (split && perfFreqs.length > 0) {
+            int maxP = perfFreqs.length - 1;
+            if (in.perfCeilingKhz > 0) maxP = Math.min(maxP, idxForCap(perfFreqs, in.perfCeilingKhz));
+            if (in.ecoMode) maxP = Math.min(maxP, idxForFrac(perfFreqs, 0.68f));
+            perfIdx = clampInt(perfIdx, 0, maxP);
+        }
         if (gpuFreqs.length > 0) {
-            gpuIdx = clampInt(gpuIdx, 0, gpuMaxAllowed);
-            int maxGpuMin = thermalTier >= 2 ? 0 : Math.min(gpuIdx, idxForFraction(gpuFreqs, 0.65f));
-            gpuMinIdx = clampInt(gpuMinIdx, 0, maxGpuMin);
+            int maxG = gpuFreqs.length - 1;
+            if (in.gpuCeilingHz > 0) maxG = Math.min(maxG, idxForCap(gpuFreqs, in.gpuCeilingHz));
+            if (in.ecoMode) maxG = Math.min(maxG, idxForFrac(gpuFreqs, 0.85f));
+            gpuIdx = clampInt(gpuIdx, 0, maxG);
+            gpuMinIdx = clampInt(gpuMinIdx, 0, gpuIdx);
         }
 
         int effCap = effFreqs.length > 0 ? effFreqs[effIdx] : 0;
@@ -678,219 +875,214 @@ final class AutoPerfTuner {
         lastGpuCap = gpuCap;
         lastGpuMin = gpuMin;
 
-        // ---- Unified fan control via FanCurveController ----
-        int fanOut = stepFan(sample, in, now);
+        // ---- Quiet SM8750-aware v15 fan controller ----
+        int fanOut = stepFanV15(hot, cpuMax, gpuHot, batt, gpuLoad, cpuDemand, sample, in, now);
         boolean fanChanged = fanOut >= 0;
-        String activeCurve = fanCurveForBias(normalizeFanBias(in.fanBias));
-        int fanTargetDuty = FanCurve.dutyAt(activeCurve,
-                in.tempFailsafe ? FanTempGuard.FAILSAFE_C : tempSmoothed);
+        int fanTargetPct = Math.round(fanTarget10 / 10f);
 
-        boolean thermalLimited = thermalTier > 0;
-        boolean loading = inGameMode && fpsCur > 0 && fpsCur < 150;
+        boolean thermalLimited = hardHot || hotCpu || hotGpu;
+        boolean loading = gameRendering && fpsCur > 0 && fpsCur < 150;
         String bottleneck;
-        if (!in.screenOn) {
-            bottleneck = "sleep";
-        } else if (!inGameMode) {
-            bottleneck = thermalLimited ? "thermal" : "UI";
-        } else if (thermalLimited) {
-            bottleneck = "thermal";
-        } else if (gpuLoad >= cpuDemand + 80 && gpuLoad >= 450) {
-            bottleneck = "GPU";
-        } else if (cpuDemand >= gpuLoad + 80 && cpuDemand >= 450) {
-            bottleneck = "CPU";
-        } else if (Math.max(gpuLoad, cpuDemand) >= 550) {
-            bottleneck = "balanced";
-        } else {
-            bottleneck = "light";
-        }
+        if (!in.screenOn) bottleneck = "sleep";
+        else if (!gameRendering) bottleneck = thermalLimited ? "thermal" : "UI";
+        else if (thermalLimited) bottleneck = "thermal";
+        else if (gpuLoad >= cpuDemand + 80 && gpuLoad >= 450) bottleneck = "GPU";
+        else if (cpuDemand >= gpuLoad + 80 && cpuDemand >= 450) bottleneck = "CPU";
+        else if (Math.max(gpuLoad, cpuDemand) >= 550) bottleneck = "balanced";
+        else bottleneck = "light";
 
         int actualEff = sample.effCur > 0 ? sample.effCur : effCap;
         int actualPerf = sample.perfCur > 0 ? sample.perfCur : perfCap;
         int actualGpu = sample.gpuCur > 0 ? sample.gpuCur : gpuCap;
-        float tdpLoad = tdpProxy(actualEff, actualPerf, actualGpu,
-                gpuLoad, effDemand, perfDemand);
+        float tdpLoad = tdpProxy(actualEff, actualPerf, actualGpu, gpuLoad, effDemand, perfDemand);
 
         return new Decision(effCap, perfCap, gpuCap, gpuMin,
-                inGameMode, inGameMode, inGameMode && fpsCur > 0 && fpsCur < fpsTarget - 20,
-                fanOut, fanTargetDuty, reason, bottleneck,
-                tempSmoothed, tempFast, tempSlope,
+                gameRendering, gameRendering, wantBus,
+                fanOut, fanTargetPct, reason, bottleneck,
+                tempSmooth / 10f, tempFast / 10f, slopeH / 100f,
                 fpsSmooth / 10f, in.liveFps, in.low1Fps, fpsTarget / 10,
                 clockChanged, fanChanged, thermalLimited, loading,
                 tdpLoad, DEFAULT_TDP_BUDGET);
     }
 
-    private void stepGameClocks(Sample sample, Input in, long now,
-                                int effDemand, int perfDemand, int cpuDemand, int gpuLoad,
-                                int effMaxAllowed, int perfMaxAllowed, int gpuMaxAllowed,
-                                boolean hasEff, boolean hasPerf, boolean hasGpu,
-                                int fpsCur, boolean sensorBoostOk) {
-        int capEff = effFreqs.length > 0 ? effFreqs[effIdx] : 0;
-        int capPerf = split && perfFreqs.length > 0 ? perfFreqs[perfIdx] : 0;
-        int capGpu = gpuFreqs.length > 0 ? gpuFreqs[gpuIdx] : 0;
-
-        // Only treat a rail as cap-saturated when cur is near cap AND load is actually high
-        // (avoids vendor floor boosts at 20% load blocking glide-down).
-        boolean effSat = capEff > 0 && sample.effCur >= (int) (capEff * 0.88f)
-                && (!hasEff || effDemand >= 600);
-        boolean perfSat = capPerf > 0 && sample.perfCur >= (int) (capPerf * 0.88f)
-                && (!hasPerf || perfDemand >= 600);
-        boolean gpuSat = capGpu > 0 && sample.gpuCur >= (int) (capGpu * 0.88f)
-                && (!hasGpu || gpuLoad >= 600);
-
-        int missMargin = fpsTarget >= 900 ? 40 : 20;
-        int lockMargin = fpsTarget >= 900 ? 25 : 15;
-        boolean low1Drop = in.low1Fps > 0 && in.low1Fps * 10 < fpsTarget - Math.max(80, fpsTarget * 15 / 100);
-        boolean fpsJittery = (fpsRingN >= 4 && fpsJitter > (fpsTarget >= 900 ? 55 : 35)) || low1Drop;
-        boolean fpsMiss = fpsCur > 0 && fpsCur < fpsTarget - missMargin;
-        boolean fpsLocked = fpsCur >= fpsTarget - lockMargin;
-
-        if (fpsMiss || fpsJittery) {
-            stableSince = 0L;
-            if (!sensorBoostOk) {
-                reason = "sensor guard";
-                return;
-            }
-            long boostInterval = (fpsCur < fpsTarget - 100) ? 300L : 450L;
-            if (now - lastUpMs < boostInterval) return;
-
-            int deficit = Math.max(0, fpsTarget - fpsCur);
-            int step = deficit >= 120 ? 3 : (deficit >= 50 ? 2 : 1);
-            boolean boosted = false;
-
-            boolean gpuNeed = gpuFreqs.length > 0 && gpuIdx < gpuMaxAllowed
-                    && ((hasGpu && gpuLoad >= 750) || (!hasGpu && gpuSat) || gpuSat);
-            boolean perfNeed = split && perfFreqs.length > 0 && perfIdx < perfMaxAllowed
-                    && ((hasPerf && perfDemand >= 750) || (!hasPerf && perfSat) || perfSat);
-            boolean effNeed = effFreqs.length > 0 && effIdx < effMaxAllowed
-                    && ((hasEff && effDemand >= 750) || (!hasEff && effSat) || effSat);
-
-            if (gpuNeed && (!perfNeed || gpuLoad >= perfDemand)) {
-                gpuIdx = Math.min(gpuMaxAllowed, gpuIdx + step);
-                boosted = true;
-                reason = "boost GPU";
-            }
-            if (perfNeed) {
-                perfIdx = Math.min(perfMaxAllowed, perfIdx + step);
-                boosted = true;
-                reason = gpuNeed ? "boost CPU+GPU" : "boost Perf";
-            }
-            if (effNeed && (!perfNeed || effDemand >= 820)) {
-                effIdx = Math.min(effMaxAllowed, effIdx + Math.min(2, step));
-                boosted = true;
-                if (!perfNeed && !gpuNeed) reason = "boost Eff";
-            }
-            // If GPU is busy on a miss but Adreno-TZ isn't reaching the ceiling, nudge GPU min up.
-            if (!boosted && gpuFreqs.length > 0 && hasGpu && gpuLoad >= 720
-                    && !gpuSat && thermalTier < 2) {
-                int maxMin = Math.min(gpuIdx, idxForFraction(gpuFreqs, 0.65f));
-                int curGi = sample.gpuCur > 0 ? idxForCap(gpuFreqs, sample.gpuCur) : gpuMinIdx;
-                int nextMin = Math.min(maxMin, Math.max(gpuMinIdx, curGi) + 1);
-                if (nextMin > gpuMinIdx) {
-                    gpuMinIdx = nextMin;
-                    boosted = true;
-                    reason = "raise GPU min";
-                }
-            }
-            if (boosted) {
-                lastUpMs = now;
-            } else if (thermalTier > 0) {
-                reason = "thermal ceiling";
-            } else {
-                reason = "FPS hold";
-            }
-        } else if (fpsLocked) {
-            if (stableSince == 0L) stableSince = now;
-            // Slow glide-down once FPS has been locked smoothly for >= 3 s.
-            if (now - stableSince >= 3000L && now - lastDownMs >= 1500L && now - lastUpMs >= 2500L) {
-                int wantPerf = (!hasPerf || perfDemand < 350) ? perfFloor
-                        : (sample.perfCur > 0
-                                ? Math.max(perfFloor, idxForCap(perfFreqs, sample.perfCur) + 2)
-                                : perfFloor);
-                int wantEff = (!hasEff || effDemand < 350) ? effFloor
-                        : (sample.effCur > 0
-                                ? Math.max(effFloor, idxForCap(effFreqs, sample.effCur) + 2)
-                                : effFloor);
-                int wantGpu = (hasGpu && gpuLoad < 400) ? gpuFloor
-                        : (sample.gpuCur > 0
-                                ? Math.max(gpuFloor, idxForCap(gpuFreqs, sample.gpuCur) + 1)
-                                : gpuFloor);
-                boolean trimmed = false;
-                if (gpuMinIdx > 0 && (!hasGpu || gpuLoad < 550)) {
-                    gpuMinIdx--;
-                    trimmed = true;
-                }
-                if (split && perfFreqs.length > 0 && perfIdx > wantPerf
-                        && (!hasPerf || perfDemand < 600) && !perfSat) {
-                    perfIdx--;
-                    trimmed = true;
-                }
-                if (effFreqs.length > 0 && effIdx > wantEff
-                        && (!hasEff || effDemand < 600) && !effSat) {
-                    effIdx--;
-                    trimmed = true;
-                }
-                if (gpuFreqs.length > 0 && gpuIdx > wantGpu
-                        && (!hasGpu || gpuLoad < 600) && !gpuSat) {
-                    gpuIdx--;
-                    trimmed = true;
-                }
-                if (trimmed) {
-                    lastDownMs = now;
-                    reason = "FPS locked (glide)";
-                } else {
-                    reason = thermalTier > 0 ? "thermal ceiling" : "FPS locked";
-                }
-            } else {
-                reason = thermalTier > 0 ? "thermal ceiling" : "FPS locked";
-            }
-        } else {
-            // Loading screen or hysteresis band between miss and lock: hold steady.
-            reason = fpsCur == 0 ? "game idle" : "FPS hold";
-        }
-    }
-
-    private int stepFan(Sample sample, Input in, long now) {
+    /**
+     * Port of {@code odin3_ctl.c} {@code fan_tick} (v14/v15):
+     * package-anchored 5-sample median + asymmetric IIR, slope pre-cooling,
+     * charging battery cushion, screen-off sleep, dwell/deadband/reversal guards,
+     * and fast cooldown all the way to 0%.
+     */
+    private int stepFanV15(int hotDeci, int cpuMaxDeci, int gpuMaxDeci, int battDeci,
+                           int loadGpu, int loadCore, Sample sample, Input in, long now) {
         String activeBias = normalizeFanBias(in.fanBias);
         String curve = fanCurveForBias(activeBias);
-        fanController.setResponse(in.fanResponse);
-
-        if (!fanStarted) {
-            fanStarted = true;
-            fanStartMs = now;
-            lastFanBias = activeBias;
-            int currentDuty = sample.fanPercent();
-            if (currentDuty >= 0) fanController.seed(currentDuty);
-            return -1;
-        }
         boolean biasChanged = !activeBias.equals(lastFanBias);
         lastFanBias = activeBias;
 
-        float sensorC = in.tempFailsafe ? FanTempGuard.FAILSAFE_C
-                : (sample.cpuMaxTemp > 0f || sample.gpuTemp > 0f
-                        ? Math.max(sample.cpuMaxTemp, sample.gpuTemp)
-                        : tempSmoothed);
-        // Feed every tick into the 5-sample median, but hold writes during the 3 s warm-up
-        // (unless the user explicitly switched Silent/Auto/Cool bias or hit emergency temp).
-        int duty = fanController.next(curve, sensorC, now);
-        if (!biasChanged && !in.tempFailsafe && tempFast < THERMAL_HARD_C
-                && now - fanStartMs < FAN_WARMUP_MS) {
-            return -1;
+        int dt = fanLastTickMs != 0L ? clampInt((int) (now - fanLastTickMs), 50, 5000) : 500;
+        fanLastTickMs = now;
+
+        int raw = in.tempFailsafe ? Math.round(FanTempGuard.FAILSAFE_C * 10f) : hotDeci;
+        fanTempRing[fanRingI] = raw;
+        fanRingI = (fanRingI + 1) % fanTempRing.length;
+        if (fanRingN < fanTempRing.length) fanRingN++;
+        int[] tmp = Arrays.copyOf(fanTempRing, fanRingN);
+        Arrays.sort(tmp);
+        int fast = tmp[fanRingN / 2];
+
+        if (!fanInit) {
+            fanInit = true;
+            fanSmoothTemp = fast;
+            fanFastTemp = fast;
+            fanSlopeH = 0;
+            int curPct = sample.fanPercent();
+            fanApplied10 = curPct >= 0 ? curPct * 10 : 0;
+            fanTarget10 = fanApplied10;
+            fanOn = fanApplied10 >= 50;
+            fanLastStateChange = now - 60_000L;
+            fanLastTargetMs = now - 60_000L;
+            fanLastDirMs = now - 60_000L;
+            fanLastTargetTemp = fanSmoothTemp;
+        } else {
+            int sm = clampInt(in.fanResponse, 0, 3);
+            int tau = fast > fanSmoothTemp ? FAN_ATK_MS[sm] : FAN_REL_MS[sm];
+            int alpha = Math.min(256, (256 * dt) / (tau + dt));
+            int prev = fanSmoothTemp;
+            fanSmoothTemp += ((fast - fanSmoothTemp) * alpha) / 256;
+            fanSlopeH = (fanSlopeH * 4 + ((fanSmoothTemp - prev) * 10000 / dt)) / 5;
+            fanFastTemp = fast;
         }
-        if (biasChanged && duty < 0) {
-            duty = FanCurve.dutyAt(curve, Math.max(tempSmoothed, sensorC));
+
+        boolean emergency = in.tempFailsafe || fanSmoothTemp >= 920 || fast >= 950
+                || cpuMaxDeci >= 1090 || gpuMaxDeci >= 920 || battDeci >= 450;
+        boolean hard = emergency || fanSmoothTemp >= 880 || fast >= 910 || cpuMaxDeci >= 1060;
+
+        boolean highLoad = loadCore >= 850 || loadGpu >= 850;
+        if (highLoad) {
+            if (fanLoadHighSince == 0L) fanLoadHighSince = now;
+        } else {
+            fanLoadHighSince = 0L;
         }
-        if (duty >= 0 && (biasChanged || now - lastFanWriteMs >= FAN_WRITE_INTERVAL_MS)) {
-            lastFanWriteMs = now;
-            return duty;
+        boolean sustained = highLoad && fanLoadHighSince != 0L && now - fanLoadHighSince >= 5000L;
+
+        // v14: Smooth thermal-slope pre-cooling (+3%..+8% early when >= 72 C and rising >= +0.8 C/s).
+        int extra = 0;
+        if (in.screenOn && fanSmoothTemp >= 720 && fanSlopeH >= 80) {
+            extra = Math.min(80, 30 + (fanSlopeH - 80) / 2);
+        } else if (sustained && fanSmoothTemp >= 680 && fanSlopeH > 8) {
+            extra = Math.min(30, (fanSlopeH - 8) * 3 / 2);
+        }
+        fanPreRamp += (extra - fanPreRamp) / 4;
+        if (fanPreRamp < 1) fanPreRamp = 0;
+
+        int desired = FanCurve.dutyAt(curve, fanSmoothTemp / 10f) * 10 + fanPreRamp;
+        if (hard && (emergency || fast >= 900)) {
+            int fd = FanCurve.dutyAt(curve, fast / 10f) * 10;
+            if (fd > desired) desired = fd;
+        }
+        if (emergency) desired = 1000;
+
+        // v14: Charging-aware battery cushion (25%..35% floor when charging and batt >= 39 C).
+        if (in.charging && battDeci >= 390 && in.screenOn) {
+            int chgFloor = Math.min(350, 250 + (battDeci - 390) * 10 / 3);
+            if (desired < chgFloor) desired = chgFloor;
+        }
+        // v14: Screen-off pocket sleep — park fan off unless genuinely hot (>= 75 C or batt >= 42 C).
+        if (!in.screenOn && !emergency && fanSmoothTemp < 750 && battDeci < 420) {
+            desired = 0;
+        }
+        desired = clampInt(desired, 0, 1000);
+
+        if (!fanOn) {
+            boolean dwellOk = now - fanLastStateChange >= FAN_MIN_OFF_MS;
+            if (emergency || biasChanged || (dwellOk && desired >= 20)) {
+                if (desired >= 20 || emergency) {
+                    fanOn = true;
+                    fanLastStateChange = now;
+                    fanTarget10 = desired;
+                    fanLastTargetMs = now;
+                    fanLastTargetTemp = fanSmoothTemp;
+                    fanTargetDir = 0;
+                    fanLastDirMs = now - 60_000L;
+                } else {
+                    fanTarget10 = 0;
+                }
+            }
+        } else {
+            boolean dwellOk = now - fanLastStateChange >= FAN_MIN_ON_MS;
+            if ((dwellOk || biasChanged) && !emergency && desired < 10) {
+                fanOn = false;
+                fanLastStateChange = now;
+                fanTarget10 = 0;
+                fanTargetDir = -1;
+                fanLastDirMs = now;
+                fanLastTargetMs = now;
+            }
+        }
+
+        if (fanOn) {
+            boolean update = false;
+            boolean cooling = desired < fanTarget10 - FAN_DEADBAND_DUTY
+                    && fanSmoothTemp <= fanLastTargetTemp - FAN_DEADBAND_TEMP;
+            if (biasChanged) {
+                update = true;
+            } else if (hard) {
+                if (fanLastTargetMs == 0L || now - fanLastTargetMs >= 1000L
+                        || Math.abs(desired - fanTarget10) >= 100) {
+                    update = true;
+                }
+            } else if (cooling && now - fanLastTargetMs >= 2000L) {
+                update = true;
+            } else if (fanLastTargetMs == 0L || now - fanLastTargetMs >= FAN_MIN_DWELL_MS) {
+                if (Math.abs(desired - fanTarget10) >= FAN_DEADBAND_DUTY) {
+                    int newDir = desired > fanTarget10 + 5 ? 1
+                            : desired < fanTarget10 - 5 ? -1 : 0;
+                    long guard = newDir < 0 ? FAN_COOL_GUARD_MS : FAN_REV_GUARD_MS;
+                    if (!(newDir != 0 && fanTargetDir != 0 && newDir != fanTargetDir
+                            && now - fanLastDirMs < guard)) {
+                        update = true;
+                    }
+                }
+            }
+            if (update) {
+                int newDir = desired > fanTarget10 + 5 ? 1
+                        : desired < fanTarget10 - 5 ? -1 : 0;
+                if (newDir != 0 && newDir != fanTargetDir) {
+                    fanTargetDir = newDir;
+                    fanLastDirMs = now;
+                }
+                fanTarget10 = desired;
+                fanLastTargetMs = now;
+                fanLastTargetTemp = fanSmoothTemp;
+            }
+        }
+
+        int maxUp = emergency ? FAN_FAST_RISE_TENTHS_S
+                : (hard ? FAN_HARD_RISE_TENTHS_S : FAN_RISE_TENTHS_S);
+        int maxDown = FAN_FALL_TENTHS_S;
+        if (!hard && fanSmoothTemp < 640 && fanApplied10 - fanTarget10 > 80) {
+            maxDown = FAN_COOL_FALL_TENTHS_S;
+        }
+        if (!hard && fanSmoothTemp < 760 && fanApplied10 - fanTarget10 > 200) {
+            maxDown = FAN_COOL_FALL_TENTHS_S;
+        }
+        if (!fanOn) maxDown = FAN_COOL_FALL_TENTHS_S;
+
+        if (fanTarget10 > fanApplied10) {
+            int step = Math.max(1, maxUp * dt / 1000);
+            fanApplied10 = Math.min(fanTarget10, fanApplied10 + step);
+        } else if (fanTarget10 < fanApplied10) {
+            int step = Math.max(1, maxDown * dt / 1000);
+            fanApplied10 = Math.max(fanTarget10, fanApplied10 - step);
+        }
+        fanApplied10 = clampInt(fanApplied10, 0, 1000);
+
+        int outPct = Math.round(fanApplied10 / 10f);
+        if (!fanOn && fanApplied10 < 10) outPct = 0;
+
+        if (outPct != fanLastWrittenPct || biasChanged) {
+            fanLastWrittenPct = outPct;
+            return outPct;
         }
         return -1;
-    }
-
-    private static int detectInternalCap(int fpsDeci, int maxTarget) {
-        if (fpsDeci >= 875 && fpsDeci <= 925 && maxTarget > 90) return 90;
-        if (fpsDeci >= 575 && fpsDeci <= 625 && maxTarget > 60) return 60;
-        if (fpsDeci >= 385 && fpsDeci <= 415 && maxTarget > 40) return 40;
-        if (fpsDeci >= 285 && fpsDeci <= 315 && maxTarget > 30) return 30;
-        return 0;
     }
 }
