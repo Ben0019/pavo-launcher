@@ -101,7 +101,7 @@ public final class PerAppFanService extends Service {
             stopAndRestoreGlobal();
             return START_NOT_STICKY;
         }
-        if (!prefs.fanControlEnabled()) {
+        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()) {
             if (ServiceNotifications.needsForeground(intent)) {
                 startForeground(NOTIFICATION_ID, notification("Fan control is off"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
@@ -123,11 +123,14 @@ public final class PerAppFanService extends Service {
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
         }
         FanWatchdog.arm(this);
-        if (tunerVisible) return START_STICKY;
         if (intent != null && ACTION_REFRESH.equals(intent.getAction())) {
             lastKey = "";
             lastCurveDuty = -1;
         }
+        // Keep the loop scheduled even while Fan Control is open. processOnce()
+        // still beats the watchdog while tunerVisible and skips applying a new
+        // profile, so leaving the screen open can no longer starve the watchdog
+        // and make it hand the fan back to the firmware after 20 s.
         schedule(0L);
         return START_STICKY;
     }
@@ -135,7 +138,10 @@ public final class PerAppFanService extends Service {
     @Override
     public void onDestroy() {
         running = false;
-        if (!FanEngine.isRunning() && !FanCurveService.isActive()) FanWatchdog.disarm(this);
+        if (!FanEngine.isRunning() && !FanCurveService.isActive()
+                && !new Prefs(this).autoPerfEnabled()) {
+            FanWatchdog.disarm(this);
+        }
         main.removeCallbacksAndMessages(null);
         io.shutdownNow();
         super.onDestroy();
@@ -176,7 +182,7 @@ public final class PerAppFanService extends Service {
 
     /** @return true when the service should stop. */
     private boolean processOnce() {
-        if (!prefs.fanControlEnabled()) return true;
+        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()) return true;
         FanWatchdog.beat(this);
         if (!store.hasOverrides()) {
             applyGlobalOnce();

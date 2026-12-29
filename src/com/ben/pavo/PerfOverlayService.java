@@ -134,6 +134,10 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     };
     private float pinchStartSpan, pinchStartScale;
     private int pinchCenterX, pinchCenterY;
+    private boolean downOnResizeCorner, cornerResizing, scaleFromTopLeft;
+    private float resizeStartDist, resizeStartScale;
+    private int resizeAnchorX, resizeAnchorY;
+    private boolean modeSwapping;
     private float targetScale;
     private boolean scaleTickerRunning;
     private boolean interacting;
@@ -160,11 +164,16 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             float diff = targetScale - scale;
             if (Math.abs(diff) < 0.0015f) {
                 scale = targetScale;
-                applyScaleAt(scale, pinchCenterX, pinchCenterY);
+                if (scaleFromTopLeft) {
+                    applyScaleFromTopLeft(scale, resizeAnchorX, resizeAnchorY);
+                } else {
+                    applyScaleAt(scale, pinchCenterX, pinchCenterY);
+                }
                 scaleTickerRunning = false;
+                scaleFromTopLeft = false;
                 // Commit the detail level only once the gesture settles, so the
                 // card scales smoothly instead of dropping rows mid-pinch.
-                applyScaleGeometry(true);
+                applyScaleGeometry(!cornerResizing);
                 if (scaleSettleSave) {
                     scaleSettleSave = false;
                     saveGeometry();
@@ -172,9 +181,13 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 return;
             }
             // Gentle approach so the card glides to the finger position instead
-            // of snapping; 0.18 at 60 fps settles in roughly a third of a second.
-            scale += diff * 0.18f;
-            applyScaleAt(scale, pinchCenterX, pinchCenterY);
+            // of snapping; 0.24 at 60 fps feels crisp and fluid.
+            scale += diff * 0.24f;
+            if (scaleFromTopLeft) {
+                applyScaleFromTopLeft(scale, resizeAnchorX, resizeAnchorY);
+            } else {
+                applyScaleAt(scale, pinchCenterX, pinchCenterY);
+            }
             main.postDelayed(this, 16);
         }
     };
@@ -414,9 +427,25 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             final Context c = shortcutContext;
             if (c == null) return;
             PerfOverlayService s = instance;
+            Prefs prefs = new Prefs(c);
+            if (!prefs.perfOverlay()) {
+                // The shortcut hide stores the overlay as off so an update or
+                // restart keeps it hidden. The next press brings it back.
+                Haptics.click(c);
+                prefs.setPerfOverlay(true);
+                start(c);
+                if (s != null) {
+                    s.main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            s.ensureOverlayShown();
+                        }
+                    });
+                }
+                return;
+            }
             if (s == null) {
                 Haptics.click(c);
-                new Prefs(c).setPerfOverlay(true);
                 start(c);
                 return;
             }
@@ -477,6 +506,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                s.prefs.setPerfOverlay(true);
                 s.openDetail();
             }
         });
@@ -495,6 +525,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                s.prefs.setPerfOverlay(true);
                 s.enterEditMode();
             }
         });
@@ -556,6 +587,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void showOverlayPanel() {
         if (container == null) return;
+        prefs.setPerfOverlay(true);
         hiddenForBuiltinApp = false;
         Haptics.key(container);
         container.setVisibility(View.VISIBLE);
@@ -569,6 +601,12 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         Haptics.key(container);
         setOverlayTouchable(false);
         container.setVisibility(View.INVISIBLE);
+        // Remember the hidden state so a process restart or app update does
+        // not bring the overlay back; the shortcut/settings can re-enable it.
+        prefs.setPerfOverlay(false);
+        if (menu != null) closeMenu();
+        if (detail != null) closeDetail();
+        stopSelf();
     }
 
     private void toggleOverlayLock() {
@@ -585,10 +623,20 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     /** Controller shortcut (double press) swaps panel and strip. */
     static void toggleModeFromShortcut(Context c) {
         final PerfOverlayService s = instance;
-        if (s == null) {
+        Prefs prefs = new Prefs(c);
+        if (s == null || !prefs.perfOverlay()) {
             Haptics.click(c);
-            new Prefs(c).setPerfOverlayHorizontal(!new Prefs(c).perfOverlayHorizontal());
+            prefs.setPerfOverlay(true);
+            prefs.setPerfOverlayHorizontal(!prefs.perfOverlayHorizontal());
             start(c);
+            if (s != null) {
+                s.main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        s.ensureOverlayShown();
+                    }
+                });
+            }
             return;
         }
         s.main.post(new Runnable() {
@@ -609,6 +657,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         worker.execute(new Runnable() {
             @Override
             public void run() {
+                AutoPerfMode.stopForManual(PerfOverlayService.this);
                 final TuneStore store = new TuneStore(PerfOverlayService.this);
                 TuneConfig current = store.global();
                 String profile = current == null || current.profile == null
@@ -727,12 +776,16 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 store.setGlobal(config);
 
                 Prefs p = new Prefs(PerfOverlayService.this);
+                // Applying a preset from the overlay is an explicit opt-in to
+                // the background hold, like Quick Controls.
+                p.setTunerServicesEnabled(true);
                 p.setPerfHoldEnabled(true);
                 p.setTuneTargets(config.p0Max, config.p0Min, config.p0Gov,
                         config.p6Max, config.p6Min, config.p6Gov,
                         config.gpuMax, config.gpuMin);
                 p.setHoldMode(PerfTuner.currentMode(PerfOverlayService.this));
                 if (!PerfTuneService.isRunning()) PerfTuneService.start(PerfOverlayService.this);
+                if (store.hasOverrides()) PerAppTuneService.start(PerfOverlayService.this);
 
                 main.post(new Runnable() {
                     @Override
@@ -760,6 +813,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void ensureOverlayShown() {
         if (container == null) return;
+        prefs.setPerfOverlay(true);
         hiddenForBuiltinApp = false;
         container.setVisibility(View.VISIBLE);
         applyCardTouchability();
@@ -1345,7 +1399,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             panel.measure(View.MeasureSpec.makeMeasureSpec(baseWidthPx,
                             View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            baseHeightPx = Math.max(Ui.dp(uiContext, 44), panel.getMeasuredHeight());
+            baseHeightPx = Math.max(Ui.dp(uiContext, 34), panel.getMeasuredHeight());
         } else {
             int widthSpec = View.MeasureSpec.makeMeasureSpec(baseWidthPx, View.MeasureSpec.EXACTLY);
             panel.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
@@ -1473,11 +1527,41 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
      * mode you left it on, and the change fades instead of flashing.
      */
     private void swapPanelOrientation() {
-        if (container == null || params == null) return;
+        if (container == null || params == null || modeSwapping) return;
+        modeSwapping = true;
+        final PerfOverlayView oldPanel = panel;
+        if (oldPanel != null && oldPanel.getWidth() > 0) {
+            oldPanel.animate().cancel();
+            oldPanel.setPivotX(oldPanel.getWidth() / 2f);
+            oldPanel.setPivotY(oldPanel.getHeight() / 2f);
+            oldPanel.animate()
+                    .alpha(0f)
+                    .scaleX(oldPanel.getScaleX() * 0.90f)
+                    .scaleY(oldPanel.getScaleY() * 0.90f)
+                    .setDuration(90L)
+                    .setInterpolator(new android.view.animation.AccelerateInterpolator(1.5f))
+                    .withEndAction(new Runnable() {
+                        @Override
+                        public void run() {
+                            commitSwapPanelOrientation();
+                        }
+                    })
+                    .start();
+        } else {
+            commitSwapPanelOrientation();
+        }
+    }
+
+    private void commitSwapPanelOrientation() {
+        modeSwapping = false;
+        if (!running || container == null || params == null) return;
         boolean toStrip = prefs.perfOverlayHorizontal();
         int oldCx = params.x + params.width / 2;
         int oldCy = params.y + params.height / 2;
-        if (panel != null) container.removeView(panel);
+        if (panel != null) {
+            panel.animate().cancel();
+            container.removeView(panel);
+        }
         baseWidthPx = Ui.dp(uiContext, toStrip ? BASE_WIDTH_DP : BASE_WIDTH_DP + 30);
         panel = new PerfOverlayView(uiContext);
         overlayLocked = prefs.perfOverlayLocked();
@@ -1492,7 +1576,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         targetScale = desiredScale;
         container.addView(panel, 0, new FrameLayout.LayoutParams(baseWidthPx, baseHeightPx));
         panel.setAlpha(0f);
-        if (panel.horizontal()) measurePanel();
+        measurePanel();
         int[] size = scaledWindowSize();
         params.width = size[0];
         params.height = size[1];
@@ -1510,15 +1594,21 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 params.y = oldCy - size[1] / 2;
             }
         }
-        float render = size[2] / 1000f;
-        panel.setScaleX(render);
-        panel.setScaleY(render);
+        final float render = size[2] / 1000f;
+        panel.setScaleX(render * 0.90f);
+        panel.setScaleY(render * 0.90f);
         clampPosition(false);
         try {
             windowManager.updateViewLayout(container, params);
         } catch (Throwable ignored) {
         }
-        panel.animate().alpha(1f).setDuration(170).start();
+        panel.animate()
+                .alpha(1f)
+                .scaleX(render)
+                .scaleY(render)
+                .setDuration(190L)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(2.2f))
+                .start();
         applyCardTouchability();
     }
 
@@ -1572,9 +1662,11 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 downY = params.y;
                 moved = false;
                 pinching = false;
+                cornerResizing = false;
                 longPressed = false;
                 gestureLocked = false;
                 lockWarned = false;
+                downOnResizeCorner = !overlayLocked && isResizeCorner(e.getX(), e.getY());
                 interacting = true;
                 main.postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
                 return true;
@@ -1593,6 +1685,9 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                     return true;
                 }
                 pinching = true;
+                cornerResizing = false;
+                downOnResizeCorner = false;
+                scaleFromTopLeft = false;
                 gestureLocked = true;
                 moved = true;
                 tapCount = 0;
@@ -1639,8 +1734,32 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                         }
                         return true;
                     }
+                    if (downOnResizeCorner && !cornerResizing) {
+                        cornerResizing = true;
+                        scaleFromTopLeft = true;
+                        resizeAnchorX = params.x;
+                        resizeAnchorY = params.y;
+                        resizeStartScale = scale;
+                        resizeStartDist = (float) Math.max(Ui.dp(uiContext, 20),
+                                Math.hypot(Math.max(12f, downRawX - resizeAnchorX),
+                                        Math.max(12f, downRawY - resizeAnchorY)));
+                        Haptics.tick(container);
+                    }
                 }
                 if (longPressed) return true;
+                if (cornerResizing) {
+                    float curDist = (float) Math.hypot(
+                            Math.max(12f, e.getRawX() - resizeAnchorX),
+                            Math.max(12f, e.getRawY() - resizeAnchorY));
+                    float ratio = curDist / Math.max(1f, resizeStartDist);
+                    targetScale = clampScale(resizeStartScale * ratio);
+                    desiredScale = targetScale;
+                    if (!scaleTickerRunning) {
+                        scaleTickerRunning = true;
+                        main.post(scaleTicker);
+                    }
+                    return true;
+                }
                 if (moved) {
                     moveTo(downX + Math.round(dx), downY + Math.round(dy));
                 }
@@ -1662,7 +1781,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             case MotionEvent.ACTION_CANCEL:
                 main.removeCallbacks(longPress);
                 boolean wasMoved = moved;
-                boolean wasPinching = pinching;
+                boolean wasPinching = pinching || cornerResizing;
                 boolean wasLongPressed = longPressed;
                 if (wasMoved || wasPinching) {
                     if (scaleTickerRunning) {
@@ -1701,17 +1820,16 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                     lastTapUpY = e.getRawY();
                     main.removeCallbacks(tapAction);
                     if (tapCount == 2) {
-                        // Give a third tap time to arrive before switching orientation.
-                        main.postDelayed(tapAction, TAP_SETTLE_MS);
-                    } else if (tapCount >= 3) {
-                        // There is only one panel layout now; a third tap
-                        // simply settles a double tap without switching modes.
+                        // Switch immediately on double tap (no dead 3rd-tap wait).
                         tapCount = 0;
                         lastTapUpMs = 0L;
+                        toggleOverlayMode();
                     }
                 }
                 moved = false;
                 pinching = false;
+                cornerResizing = false;
+                downOnResizeCorner = false;
                 longPressed = false;
                 gestureLocked = false;
                 endInteraction();
@@ -1738,6 +1856,30 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
      * Live pinch frame: the level updates as the size crosses its threshold, but
      * the measured content size is cached so only that one frame re-lays out.
      */
+    /** Generous bottom-right corner hit area so even tiny overlays resize with 1 finger. */
+    private boolean isResizeCorner(float localX, float localY) {
+        if (params == null || params.width <= 0 || params.height <= 0) return false;
+        int hitW = Math.max(Ui.dp(uiContext, 26), Math.min(params.width / 3, Ui.dp(uiContext, 40)));
+        int hitH = Math.max(Ui.dp(uiContext, 24), Math.min(params.height / 2, Ui.dp(uiContext, 36)));
+        return localX >= params.width - hitW && localY >= params.height - hitH;
+    }
+
+    private void applyScaleFromTopLeft(float newScale, int anchorX, int anchorY) {
+        if (params == null) return;
+        scale = clampScale(newScale);
+        int[] size = scaledWindowSize();
+        params.width = size[0];
+        params.height = size[1];
+        params.x = anchorX;
+        params.y = anchorY;
+        if (panel != null) {
+            float render = size[2] / 1000f;
+            panel.setScaleX(render);
+            panel.setScaleY(render);
+        }
+        clampPosition(false);
+    }
+
     private void applyScaleAt(float newScale, int centerX, int centerY) {
         if (params == null) return;
         scale = clampScale(newScale);

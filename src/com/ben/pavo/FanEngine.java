@@ -51,6 +51,10 @@ final class FanEngine {
                 thread.start();
                 handler = new Handler(thread.getLooper());
             }
+            // Already controlling: updates must not reset the controller or
+            // start another three-second warm-up (which leaves the firmware in
+            // charge while every UI tweak restarts the loop).
+            if (running) return;
             running = true;
             controlTemp = 0f;
             tempGuard.reset();
@@ -72,29 +76,33 @@ final class FanEngine {
     }
 
     static void stop(Context c) {
-        Context context = c;
+        final Context target;
         synchronized (LOCK) {
+            if (!running) return;
             running = false;
             controlTemp = 0f;
             if (handler != null) handler.removeCallbacks(tick);
+            target = c != null ? c.getApplicationContext() : app;
         }
-        final Context target = context != null ? context.getApplicationContext() : app;
         if (target == null) return;
         // Hand the blower back to the firmware curve instead of leaving it at
         // whatever duty the loop last wrote - but do not override a mode the
         // user just picked (OFF/LOW/MANUAL are applied separately).  The old
         // unconditional SMART write raced the OFF write, so OFF sometimes
         // ended up back on the smart curve.
-        // Always disarm the root watchdog: otherwise the unmanaged OFF/LOW/
-        // MANUAL branch returns below and the watchdog re-enables the fan 20 s later.
-        FanWatchdog.disarm(target);
+        // Only disarm the root watchdog when no other Pavo fan loop remains.
+        // During an Auto takeover keep it armed until Auto's loop starts beating.
+        if (!FanCurveService.isActive() && !PerAppFanService.isRunning()
+                && !new Prefs(target).autoPerfEnabled()) {
+            FanWatchdog.disarm(target);
+        }
         final int selected = new Prefs(target).fanAppMode();
         if (!FanProfile.isLoopMode(selected)) return;
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    Thread.sleep(250L);
+                    Thread.sleep(500L);
                 } catch (InterruptedException ignored) {
                     Thread.currentThread().interrupt();
                     return;
@@ -103,7 +111,9 @@ final class FanEngine {
                 // switch or per-app watcher); never let this release thread
                 // stomp the duty that loop is now applying.
                 if (FanEngine.isRunning() || FanCurveService.isActive()
-                        || PerAppFanService.isRunning()) return;
+                        || PerAppFanService.isRunning()
+                        || new Prefs(target).autoPerfEnabled()
+                        || ExternalTuner.ownsFan(target)) return;
                 PerfTuner.releaseFanToFirmware(target);
             }
         }, "PavoFanRelease");
@@ -115,9 +125,15 @@ final class FanEngine {
         public void run() {
             if (!running || app == null) return;
             Prefs prefs = new Prefs(app);
+            if (prefs.autoPerfEnabled()) {
+                running = false;
+                return;
+            }
             if (!prefs.fanControlEnabled()) {
                 running = false;
-                FanWatchdog.disarm(app);
+                if (!FanCurveService.isActive() && !PerAppFanService.isRunning()) {
+                    FanWatchdog.disarm(app);
+                }
                 return;
             }
             FanWatchdog.beat(app);

@@ -31,18 +31,19 @@ final class ServiceNotifications {
     static final int INPUT = 0x415552;
     static final int PER_TUNE = 0x50455241;
     static final int PER_FAN = 0x46414E50;
+    static final int AUTO = 0x4155544F;
 
     private static final int[] PERSISTENT = {
-            FAN, RGB, OVERLAY, TUNE, GUARD, INPUT, PER_TUNE, PER_FAN
+            FAN, RGB, OVERLAY, TUNE, GUARD, INPUT, PER_TUNE, PER_FAN, AUTO
     };
 
     private static final int[] HOSTED_IDS = {
-            RGB, OVERLAY, TUNE, GUARD, INPUT, PER_TUNE, PER_FAN
+            RGB, OVERLAY, TUNE, GUARD, INPUT, PER_TUNE, PER_FAN, AUTO
     };
     private static final Class<?>[] HOSTED_SERVICES = {
             RgbService.class, PerfOverlayService.class, PerfTuneService.class,
             BatteryGuardService.class, PavoInputService.class,
-            PerAppTuneService.class, PerAppFanService.class
+            PerAppTuneService.class, PerAppFanService.class, AutoPerfService.class
     };
 
     /** Rows that have been dropped; further updates must not re-post them. */

@@ -81,6 +81,12 @@ public final class PerfTuneService extends Service {
         return running;
     }
 
+    /** True when a preset/per-app hold target is stored and usable. */
+    private static boolean hasActiveTargets(Prefs prefs) {
+        return prefs != null && prefs.tuneP0Max() > 0
+                && prefs.tuneP6Max() > 0 && prefs.tuneGpuMax() > 0;
+    }
+
     static void start(Context context) {
         Intent intent = new Intent(context, PerfTuneService.class);
         ServiceNotifications.start(context, intent);
@@ -126,17 +132,33 @@ public final class PerfTuneService extends Service {
             new Prefs(this).setHoldMode(PerfTuner.currentMode(this));
         }
         Prefs prefs = new Prefs(this);
+        if (prefs.autoPerfEnabled()) {
+            stopForeground(true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         TuneConfig globalCfg = new TuneStore(this).global();
-        if (globalCfg == null || PerfProfiles.STOCK.equals(globalCfg.profile)) {
-            // Stock profile is system-owned; never hold Pavo stock caps.
+        if (!hasActiveTargets(prefs)
+                && (globalCfg == null || PerfProfiles.STOCK.equals(globalCfg.profile))) {
+            // Stock profile is system-owned; never hold Pavo stock caps. Do
+            // the release on the worker and only then stop, so onDestroy's
+            // shutdownNow() cannot discard the release before it runs.
+            final Context app = getApplicationContext();
             io.execute(new Runnable() {
                 @Override
                 public void run() {
-                    PerfTuner.releaseClocksToSystem(PerfTuneService.this);
+                    if (!ExternalTuner.ownsClocks(app)) {
+                        PerfTuner.releaseClocksToSystem(app);
+                    }
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            stopForeground(true);
+                            stopSelf();
+                        }
+                    });
                 }
             });
-            stopForeground(true);
-            stopSelf();
             return START_NOT_STICKY;
         }
         if (!prefs.perfHoldEnabled() || !prefs.tunerServicesEnabled()) {
@@ -230,8 +252,27 @@ public final class PerfTuneService extends Service {
     /** @return {thermalHold} */
     private boolean[] applyOnce() {
         Prefs prefs = new Prefs(this);
+        if (prefs.autoPerfEnabled()) {
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    stopSelf();
+                }
+            });
+            return new boolean[]{false, false};
+        }
         TuneConfig gcfg = new TuneStore(this).global();
-        if (gcfg == null || PerfProfiles.STOCK.equals(gcfg.profile)) {
+        if (!hasActiveTargets(prefs)
+                && (gcfg == null || PerfProfiles.STOCK.equals(gcfg.profile))) {
+            if (!ExternalTuner.ownsClocks(this)) {
+                PerfTuner.releaseClocksToSystem(getApplicationContext());
+            }
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    stopSelf();
+                }
+            });
             return new boolean[]{false, false};
         }
         if (!prefs.perfHoldEnabled() || !prefs.tunerServicesEnabled()) {

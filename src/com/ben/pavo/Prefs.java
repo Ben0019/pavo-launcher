@@ -11,6 +11,24 @@ final class Prefs {
     static final int MODE_CUSTOM = 2;
     static final int MODE_VIDEO = 3;
 
+    static final String[] BUILTIN_WALLPAPERS = {
+            "aurora_prism.webp",
+            "obsidian_glass.webp",
+            "ember_horizon.webp",
+            "liquid_emerald.webp"
+    };
+    static final String[] BUILTIN_WALLPAPER_LABELS = {
+            "Aurora Prism",
+            "Obsidian Glass",
+            "Ember Horizon",
+            "Liquid Emerald"
+    };
+
+    static String randomBuiltinWallpaper() {
+        int idx = new java.util.Random().nextInt(BUILTIN_WALLPAPERS.length);
+        return BUILTIN_WALLPAPERS[idx];
+    }
+
     static final int DRAWER_FULL = 0;
     static final int DRAWER_POPUP = 1;
 
@@ -72,6 +90,14 @@ final class Prefs {
     int cornerDp() { return getInt("corner", 28); }
     boolean lightGlass() { return getBoolean("light_glass", false); }
     int wallpaperMode() { return getInt("wallpaper_mode", MODE_DEVICE); }
+    String builtinWallpaper() { return getString("wallpaper_builtin", ""); }
+    void setBuiltinWallpaper(String asset) {
+        sp.edit().putString("wallpaper_builtin", asset == null ? "" : asset).apply();
+    }
+    boolean defaultWallpapersMigrated() { return getBoolean("default_wallpapers_migrated_v1", false); }
+    void setDefaultWallpapersMigrated(boolean v) {
+        sp.edit().putBoolean("default_wallpapers_migrated_v1", v).apply();
+    }
     String videoWallpaper() { return getString("wallpaper_video", ""); }
     void setVideoWallpaper(String path) {
         sp.edit().putString("wallpaper_video", path == null ? "" : path).apply();
@@ -484,7 +510,7 @@ final class Prefs {
 
     /** Colour strength of the captured background inside built-in app cards. */
     int builtinSaturation() {
-        return clamp(getInt("builtin_saturation", 150), 0, 200);
+        return clamp(getInt("builtin_saturation", 115), 0, 200);
     }
 
     void setBuiltinSaturation(int v) {
@@ -493,7 +519,7 @@ final class Prefs {
 
     /** 0 = untouched capture, 100 = black. Applies inside built-in app cards. */
     int builtinBackdropDarkness() {
-        return clamp(getInt("builtin_darkness", 50), 0, 100);
+        return clamp(getInt("builtin_darkness", 70), 0, 100);
     }
 
     void setBuiltinBackdropDarkness(int v) {
@@ -832,6 +858,24 @@ final class Prefs {
         sp.edit().putBoolean("fan_control_enabled", value).apply();
     }
 
+    /** Global Auto performance/fan controller (Adaptive Engine v15). */
+    boolean autoPerfEnabled() { return getBoolean("auto_perf_enabled", false); }
+
+    void setAutoPerfEnabled(boolean value) {
+        sp.edit().putBoolean("auto_perf_enabled", value).apply();
+    }
+
+    /** Auto fan bias selected from Fan Control / Quick Controls: silent, auto or cool. */
+    String autoPerfFanBias() {
+        return AutoPerfTuner.normalizeFanBias(
+                getString("auto_perf_fan_bias", AutoPerfTuner.FAN_BIAS_AUTO));
+    }
+
+    void setAutoPerfFanBias(String value) {
+        sp.edit().putString("auto_perf_fan_bias",
+                AutoPerfTuner.normalizeFanBias(value)).apply();
+    }
+
     /** Master switch for the clock-cap hold and per-app tuner services. */
     boolean tunerServicesEnabled() { return getBoolean("tuner_services_enabled", false); }
 
@@ -1136,6 +1180,7 @@ final class Prefs {
                 .remove("dock_drawer_index")
                 .remove("dots_auto_hide")
                 .remove("wallpaper_video").remove("wallpaper_history_path")
+                .remove("wallpaper_builtin")
                 .remove("icon_shape").remove("display_font").remove("text_font")
                 .remove("theme_accent")
                 .remove("panel_saturation").remove("panel_temperature")

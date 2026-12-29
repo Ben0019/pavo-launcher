@@ -177,13 +177,13 @@ abstract class PavoGlassActivity extends Activity {
                             card.setLiquidEffect(true);
                             liquidCard = true;
                             if (liquidGlassCard()) {
-                                // Same material as the drawer/menus: clear body,
-                                // rim, specular and the deep drawer darkening.
+                                // Frosted readability veil: keeps the live blurred
+                                // backdrop visible while giving text crisp contrast.
                                 card.setClearGlass(true);
-                                card.setClearBodyAlpha(0x14);
+                                card.setClearBodyAlpha(0x78);
                                 card.setLiquidClear(true);
                                 card.setRimWidthDp(1.3f);
-                                card.setSheenStrength(0.9f);
+                                card.setSheenStrength(0.75f);
                                 card.setDeepBackdrop(true);
                             }
                         } else {
@@ -282,8 +282,8 @@ abstract class PavoGlassActivity extends Activity {
     /** One saturation/darkness pair for every glass card in a built-in app. */
     private void applyBuiltinSaturation(View root) {
         Prefs prefs = new Prefs(this);
-        float saturation = Math.max(0f, prefs.builtinSaturation() / 100f);
-        float darkness = prefs.builtinBackdropDarkness() / 100f;
+        float saturation = Math.max(0f, Math.min(1.25f, prefs.builtinSaturation() / 100f));
+        float darkness = Math.max(0.68f, prefs.builtinBackdropDarkness() / 100f);
         applyGlassTuning(root, saturation, darkness);
     }
 

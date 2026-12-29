@@ -521,6 +521,12 @@ public final class SetupActivity extends Activity {
 
     private void finishSetup() {
         prefs.setSetupDone(true);
+        if (prefs.wallpaperMode() == Prefs.MODE_DEVICE
+                || (prefs.wallpaperMode() == Prefs.MODE_AURORA && prefs.builtinWallpaper().isEmpty())) {
+            prefs.setBuiltinWallpaper(Prefs.randomBuiltinWallpaper());
+            prefs.setWallpaperMode(Prefs.MODE_AURORA);
+        }
+        prefs.setDefaultWallpapersMigrated(true);
         // Apply the defaults the enabled features asked for; anything left off
         // keeps Odin's stock clocks and fan curve.
         new Thread(new Runnable() {

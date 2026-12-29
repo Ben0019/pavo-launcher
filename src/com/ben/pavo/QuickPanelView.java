@@ -70,9 +70,16 @@ final class QuickPanelView extends FrameLayout {
     private final List<String> perfNames = new ArrayList<>();
     private final List<TextView> fanChips = new ArrayList<>();
     private final List<Integer> fanValues = new ArrayList<>();
+    private final List<TextView> autoFanChips = new ArrayList<>();
+    private final List<String> autoFanBiases = new ArrayList<>();
     private final List<TextView> refreshChips = new ArrayList<>();
     private final List<Integer> refreshValues = new ArrayList<>();
     private int refreshSelection = -1;
+    private TextView autoPerfChip;
+    private TextView fanHeader;
+    private LinearLayout fanManualRow1;
+    private LinearLayout fanManualRow2;
+    private LinearLayout fanAutoRow;
 
     private FrameLayout card;
     private GlassPanel glass;
@@ -161,6 +168,7 @@ final class QuickPanelView extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         buildTopRow(content);
+        buildAutoPerfRow(content);
         buildPerfRow(content);
         buildFanRow(content);
         buildScreenshot(content);
@@ -336,6 +344,49 @@ final class QuickPanelView extends FrameLayout {
     }
 
 
+    private void buildAutoPerfRow(LinearLayout content) {
+        content.addView(sectionHeader(Loc.s(context, "Auto") + " · "
+                + Loc.s(context, "Performance")));
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        content.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 30)));
+        TextView chip = chip("", true);
+        chip.setMinHeight(0);
+        chip.setPadding(Ui.dp(context, 1), 0, Ui.dp(context, 1), 0);
+        chip.setAutoSizeTextTypeUniformWithConfiguration(
+                7, 9, 1, TypedValue.COMPLEX_UNIT_SP);
+        chip.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                AutoPerfMode.setEnabled(context, !prefs.autoPerfEnabled());
+                syncChips();
+            }
+        });
+        row.addView(chip, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        registerNav(chip);
+        autoPerfChip = chip;
+        styleAutoPerfChip(prefs.autoPerfEnabled());
+    }
+
+    private void styleAutoPerfChip(boolean selected) {
+        if (autoPerfChip == null) return;
+        autoPerfChip.setText(Loc.s(context, "AUTO") + " "
+                + Loc.s(context, selected ? "ON" : "OFF"));
+        autoPerfChip.setTypeface(selected ? Fonts.uiBold() : Fonts.uiMedium());
+        if (selected) {
+            autoPerfChip.setTextColor(0xFF071018);
+            autoPerfChip.setBackground(Ui.rounded(accent(), Ui.dpf(context, 11),
+                    0xFFFFFFFF, Ui.dpf(context, 2)));
+        } else {
+            autoPerfChip.setTextColor(TEXT);
+            autoPerfChip.setBackground(Ui.rounded(0x12FFFFFF, Ui.dpf(context, 10),
+                    0x26FFFFFF, Ui.dpf(context, 1)));
+        }
+    }
+
     private void buildPerfRow(LinearLayout content) {
         content.addView(sectionHeader(Loc.s(context, "Performance")));
         LinearLayout row = new LinearLayout(context);
@@ -373,7 +424,8 @@ final class QuickPanelView extends FrameLayout {
 
 
     private void buildFanRow(LinearLayout content) {
-        content.addView(sectionHeader(Loc.s(context, "Fan")));
+        fanHeader = sectionHeader(Loc.s(context, "Fan"));
+        content.addView(fanHeader);
         int[] fanAll = new int[]{
                 FAN_SMALL, FAN_MEDIUM, FAN_LARGE, FAN_HOLD,
                 FAN_OFF, FAN_SMART, FAN_HIGH
@@ -386,6 +438,8 @@ final class QuickPanelView extends FrameLayout {
                     ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 26));
             if (r == 0) gridRowLp.bottomMargin = Ui.dp(context, 6);
             content.addView(gridRow, gridRowLp);
+            if (r == 0) fanManualRow1 = gridRow;
+            else fanManualRow2 = gridRow;
             for (int c = 0; c < 4; c++) {
                 int idx = r * 4 + c;
                 if (idx >= fanAll.length) break;
@@ -412,6 +466,37 @@ final class QuickPanelView extends FrameLayout {
                 fanValues.add(fanMode);
                 styleFanChip(chip, fanMode, fanMode == fanSelected);
             }
+        }
+
+        fanAutoRow = new LinearLayout(context);
+        fanAutoRow.setOrientation(LinearLayout.HORIZONTAL);
+        fanAutoRow.setVisibility(GONE);
+        content.addView(fanAutoRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 26)));
+        String autoBias = prefs.autoPerfFanBias();
+        for (int i = 0; i < AutoPerfTuner.FAN_BIAS_IDS.length; i++) {
+            final String bias = AutoPerfTuner.FAN_BIAS_IDS[i];
+            TextView chip = chip(AutoPerfMode.fanBiasLabel(context, bias), true);
+            chip.setMinHeight(0);
+            chip.setPadding(Ui.dp(context, 1), 0, Ui.dp(context, 1), 0);
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            chip.setAutoSizeTextTypeUniformWithConfiguration(
+                    6, 9, 1, TypedValue.COMPLEX_UNIT_SP);
+            chip.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    Haptics.click(v);
+                    applyAutoFanBias(bias);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (i < AutoPerfTuner.FAN_BIAS_IDS.length - 1) lp.rightMargin = Ui.dp(context, 5);
+            fanAutoRow.addView(chip, lp);
+            registerNav(chip);
+            autoFanChips.add(chip);
+            autoFanBiases.add(bias);
+            styleAutoFanChip(chip, bias, bias.equals(autoBias));
         }
 
         content.addView(sectionHeader(Loc.s(context, "Refresh rate")));
@@ -609,7 +694,7 @@ final class QuickPanelView extends FrameLayout {
         // cards or the button row instead of jumping diagonally.
         for (int pass = 0; pass < 2 && best == null; pass++) {
             for (View v : navItems) {
-                if (v == navFocus || v.getVisibility() != View.VISIBLE) continue;
+                if (v == navFocus || v.getVisibility() != View.VISIBLE || !v.isShown()) continue;
                 if (dx != 0 && pass == 0 && rowOf(v) != focusRow) continue;
                 int[] p = centerOf(v);
                 int vx = p[0] - c[0];
@@ -944,6 +1029,7 @@ final class QuickPanelView extends FrameLayout {
             @Override
             public void run() {
                 try {
+                    AutoPerfMode.stopForManual(context);
                     PerfTuner.State state = PerfTuner.readState(context);
                     boolean custom = PerfProfiles.CUSTOM.equals(name);
                     TuneStore store = new TuneStore(context);
@@ -964,6 +1050,9 @@ final class QuickPanelView extends FrameLayout {
                         prefs.setPerfHoldEnabled(false);
                         prefs.clearTuneTargets();
                         PerfTuneService.stop(context);
+                        main.post(new Runnable() {
+                            @Override public void run() { syncChips(); }
+                        });
                         toast(name + " " + Loc.s(context, "APPLIED"));
                         return;
                     }
@@ -1020,6 +1109,10 @@ final class QuickPanelView extends FrameLayout {
                     cfg.profile = name;
                     store.setGlobal(cfg);
                     PerfTuneService.start(context);
+                    if (store.hasOverrides()) PerAppTuneService.start(context);
+                    main.post(new Runnable() {
+                        @Override public void run() { syncChips(); }
+                    });
                     toast(name + " " + Loc.s(context, "APPLIED"));
                 } catch (Throwable t) {
                     toast(Loc.s(context, "Could not apply the preset"));
@@ -1036,6 +1129,7 @@ final class QuickPanelView extends FrameLayout {
             @Override
             public void run() {
                 try {
+                    AutoPerfMode.stopForManualFan(context);
                     new FanProfile(mode, prefs.fanManualPercent(), prefs.fanCurve())
                             .saveToPrefs(prefs);
                     if (mode == FAN_SMART) {
@@ -1058,12 +1152,22 @@ final class QuickPanelView extends FrameLayout {
                             PerfTuneService.start(context);
                         }
                     }
+                    main.post(new Runnable() {
+                        @Override public void run() { syncChips(); }
+                    });
                     toast(Loc.s(context, fanName(mode)));
                 } catch (Throwable t) {
                     toast(Loc.s(context, "Could not apply the fan preset"));
                 }
             }
         });
+    }
+
+    private void applyAutoFanBias(final String bias) {
+        if (!prefs.autoPerfEnabled()) return;
+        AutoPerfMode.setFanBias(context, bias);
+        styleAutoFanChips();
+        toast(Loc.s(context, "AUTO") + " · " + AutoPerfMode.fanBiasLabel(context, bias));
     }
 
     /** Long press: free the screen, drag a rectangle, save that crop. */
@@ -1142,14 +1246,34 @@ final class QuickPanelView extends FrameLayout {
     }
 
     private void syncChips() {
+        boolean auto = prefs.autoPerfEnabled();
+        styleAutoPerfChip(auto);
         String perf = currentPerf();
         for (int i = 0; i < perfChips.size(); i++) {
             styleProfileChip(perfChips.get(i), perfNames.get(i),
                     perfNames.get(i).equals(perf));
         }
+        if (fanHeader != null) {
+            fanHeader.setText(auto
+                    ? Loc.s(context, "Fan") + " · " + Loc.s(context, "Auto")
+                    : Loc.s(context, "Fan"));
+        }
+        if (fanManualRow1 != null) fanManualRow1.setVisibility(auto ? GONE : VISIBLE);
+        if (fanManualRow2 != null) fanManualRow2.setVisibility(auto ? GONE : VISIBLE);
+        if (fanAutoRow != null) fanAutoRow.setVisibility(auto ? VISIBLE : GONE);
         int fan = prefs.fanAppMode();
         for (int i = 0; i < fanChips.size(); i++) {
             styleFanChip(fanChips.get(i), fanValues.get(i), fanValues.get(i) == fan);
+        }
+        styleAutoFanChips();
+        if (navFocus != null && !navFocus.isShown()) navFocus = null;
+    }
+
+    private void styleAutoFanChips() {
+        String bias = prefs.autoPerfFanBias();
+        for (int i = 0; i < autoFanChips.size() && i < autoFanBiases.size(); i++) {
+            styleAutoFanChip(autoFanChips.get(i), autoFanBiases.get(i),
+                    autoFanBiases.get(i).equals(bias));
         }
     }
 
@@ -1322,6 +1446,22 @@ final class QuickPanelView extends FrameLayout {
     private void styleFanChip(TextView chip, int mode, boolean selected) {
         if (chip == null) return;
         int color = fanModeColor(mode);
+        markSelected(chip, selected, color);
+        if (selected) {
+            chip.setTextColor(0xFF071018);
+            chip.setBackground(Ui.rounded(color, Ui.dpf(context, 11),
+                    0xFFFFFFFF, Ui.dpf(context, 2)));
+        } else {
+            chip.setTextColor(HeatColor.mixColor(color, 0xFFFFFFFF, 0.38f));
+            chip.setBackground(Ui.rounded(HeatColor.withAlpha(color, 0x1C),
+                    Ui.dpf(context, 10), HeatColor.withAlpha(color, 0x77),
+                    Ui.dpf(context, 1)));
+        }
+    }
+
+    private void styleAutoFanChip(TextView chip, String bias, boolean selected) {
+        if (chip == null) return;
+        int color = AutoPerfMode.fanBiasColor(bias);
         markSelected(chip, selected, color);
         if (selected) {
             chip.setTextColor(0xFF071018);

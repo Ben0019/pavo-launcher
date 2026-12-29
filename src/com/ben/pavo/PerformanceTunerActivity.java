@@ -1,6 +1,7 @@
 package com.ben.pavo;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -82,6 +83,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     }
 
     static int profileColor(String name) {
+        if ("AUTO".equals(name)) return 0xFF4DD0E1;
         if ("SMALL".equals(name)) return profileColor(3);
         if ("MEDIUM".equals(name)) return profileColor(1);
         if ("LARGE".equals(name)) return profileColor(0);
@@ -157,6 +159,10 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     private TextView rootStatus;
     private TextView footerRoot;
     private TextView modeStatus;
+    private TextView autoChip;
+    private TextView closeChip;
+    private boolean autoMode;
+    private boolean rootReady = true;
     private TextView holdChip;
     private TextView tunerChip;
     private TextView bigCoreChip;
@@ -273,7 +279,8 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
                 PerfTuner.State snapshot = PerfTuner.readState(PerformanceTunerActivity.this);
                 TuneConfig global = tuneStore.globalOrInit(snapshot, prefs);
                 TuneConfig initialCfg = global;
-                if (root && global != null) {
+                final boolean autoNow = prefs.autoPerfEnabled();
+                if (root && global != null && !autoNow) {
                     if (PerfProfiles.STOCK.equals(global.profile)) {
                         // STOCK hands clocks/governors back to the system.
                         PerfTuner.releaseClocksToSystem(PerformanceTunerActivity.this);
@@ -306,7 +313,8 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
                         updateAppSelector();
                         applyState(shown, true);
                         updateHoldChip();
-                        if (root) {
+                        updateAutoUi();
+                        if (root && !prefs.autoPerfEnabled()) {
                             maybeResumeHold();
                         }
                     }
@@ -417,7 +425,8 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
 
         LinearLayout.LayoutParams profileLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        profileLp.topMargin = dp(2);
+        profileLp.topMargin = dp(5);
+        profileLp.bottomMargin = dp(5);
         column.addView(buildProfiles(), profileLp);
 
         LinearLayout body = new LinearLayout(this);
@@ -438,7 +447,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         bottomRow.setBaselineAligned(false);
         LinearLayout.LayoutParams bottomLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        bottomLp.topMargin = dp(4);
+        bottomLp.topMargin = dp(5);
         body.addView(bottomRow, bottomLp);
 
         DeviceProfile profile = DeviceProfile.get(this);
@@ -479,10 +488,10 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         } else {
             LinearLayout.LayoutParams halfLeft = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            halfLeft.rightMargin = dp(2);
+            halfLeft.rightMargin = dp(4);
             LinearLayout.LayoutParams halfRight = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-            halfRight.leftMargin = dp(2);
+            halfRight.leftMargin = dp(4);
             efficiencyCard.card.setLayoutParams(halfLeft);
             thermalCardView.setLayoutParams(halfRight);
             performanceCard.card.setLayoutParams(halfLeft);
@@ -490,8 +499,10 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             column.addView(body, bodyLp);
         }
 
-        column.addView(buildFooter(), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams footLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        footLp.topMargin = dp(5);
+        column.addView(buildFooter(), footLp);
 
         setContentView(root);
         shrinkForFourThree(root);
@@ -518,30 +529,36 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
 
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView title = text("PERFORMANCE TUNER", 19f, TEXT, true);
-        title.setTypeface(Fonts.display());
-        title.setLetterSpacing(0.05f);
-        title.setGravity(Gravity.CENTER);
+        titles.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text("Performance Tuner", 18f, 0xFFF6F8FC, false);
+        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        title.setLetterSpacing(0.02f);
+        title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         title.setSingleLine(true);
         title.setAutoSizeTextTypeUniformWithConfiguration(
-                10, 16, 1, TypedValue.COMPLEX_UNIT_SP);
+                11, 18, 1, TypedValue.COMPLEX_UNIT_SP);
         titles.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView subtitle = text(DeviceProfile.get(this).name.toUpperCase()
                 + "  ·  " + Loc.s(this, "THERMALS"), 9.5f, MUTED, false);
         subtitle.setLetterSpacing(0.13f);
-        subtitle.setGravity(Gravity.CENTER);
         subtitle.setSingleLine(true);
-        subtitle.setAutoSizeTextTypeUniformWithConfiguration(
-                6, 10, 1, TypedValue.COMPLEX_UNIT_SP);
-        subtitle.setPadding(0, dp(2), 0, 0);
-        // The device/thermal subtitle is intentionally omitted: the title row
-        // must stay short enough for the cards to fit without clipping.
-        header.addView(titles, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        header.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        boolean narrowHead = Ui.widthDp(this) < 700;
+        if (narrowHead) {
+            title.setGravity(Gravity.CENTER);
+            header.addView(titles, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            header.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        } else {
+            LinearLayout.LayoutParams tlpTitle = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlpTitle.rightMargin = dp(12);
+            row.addView(titles, tlpTitle);
+            header.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
 
         LinearLayout leftControls = new LinearLayout(this);
         leftControls.setOrientation(LinearLayout.HORIZONTAL);
@@ -710,19 +727,22 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         addFocusable(holdChip, true);
         headerFocus.add(holdChip);
 
-        TextView close = text("\u00D7", 22f, RAMP_RED, false);
-        close.setGravity(Gravity.CENTER);
-        close.setPadding(dp(10), 0, dp(3), 0);
-        close.setOnClickListener(new View.OnClickListener() {
+        closeChip = text("\u00D7", 18f, 0xFFD5DCE8, false);
+        closeChip.setGravity(Gravity.CENTER);
+        closeChip.setMinWidth(dp(32));
+        closeChip.setMinHeight(dp(32));
+        closeChip.setPadding(dp(8), dp(2), dp(8), dp(2));
+        closeChip.setBackground(Ui.rounded(0x18FFFFFF, dp(11), 0x26FFFFFF, dp(1)));
+        closeChip.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
                 finishAnimated();
             }
         });
-        controls.addView(close);
-        addFocusable(close, true);
-        headerFocus.add(close);
+        controls.addView(closeChip);
+        addFocusable(closeChip, true);
+        headerFocus.add(closeChip);
 
         // 4:3 and other narrow panels: shrink the header instead of restacking.
         if (Ui.widthDp(this) < 700) {
@@ -927,15 +947,42 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     private View buildProfiles() {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(5), dp(5), dp(5), dp(5));
+        wrap.setBackground(Ui.rounded(0x14FFFFFF, dp(17), 0x22FFFFFF, dp(1)));
         LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wlp.topMargin = dp(10);
         wrap.setLayoutParams(wlp);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         wrap.addView(row);
+
+        autoChip = text(Loc.s(this, "AUTO") + "\n" + Loc.s(this, "OFF"),
+                10f, TEXT, true);
+        autoChip.setGravity(Gravity.CENTER);
+        autoChip.setLineSpacing(dp(2), 1f);
+        autoChip.setPadding(dp(4), dp(7), dp(4), dp(7));
+        autoChip.setMaxLines(2);
+        autoChip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        autoChip.setAutoSizeTextTypeUniformWithConfiguration(
+                6, 10, 1, TypedValue.COMPLEX_UNIT_SP);
+        autoChip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                boolean next = !prefs.autoPerfEnabled();
+                AutoPerfMode.setEnabled(PerformanceTunerActivity.this, next);
+                updateAutoUi();
+                scheduleRefresh(next ? 700L : 1500L);
+            }
+        });
+        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(
+                0, dp(44), 1f);
+        autoLp.rightMargin = dp(7);
+        row.addView(autoChip, autoLp);
+        addFocusable(autoChip, true);
+        styleProfileChip(autoChip, "AUTO", prefs.autoPerfEnabled(), false);
 
         for (int i = 0; i < profileNames.length; i++) {
             final String name = profileNames[i];
@@ -1149,6 +1196,8 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(12), dp(5), dp(10), dp(5));
+        footer.setBackground(Ui.rounded(0x36080C14, dp(13), 0x1EFFFFFF, dp(1)));
         boolean tightFooter = Ui.widthDp(this) < 700;
         TextView hints = text(tightFooter
                         ? "Move  ·  R-Stick adjust  ·  L1/R1 card  ·  A select  ·  B close"
@@ -1183,21 +1232,43 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     private LinearLayout section(String title, String subtitle) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(8), dp(5), dp(8), dp(5));
-        card.setBackground(Ui.rounded(0x300B0E14, dp(16),
-                0x2EFFFFFF, dp(1)));
+        card.setPadding(dp(11), dp(6), dp(11), dp(6));
+        android.graphics.drawable.GradientDrawable glassCard =
+                new android.graphics.drawable.GradientDrawable(
+                        android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
+                        new int[]{0x1AFFFFFF, 0x0BFFFFFF});
+        glassCard.setCornerRadius(dp(18));
+        glassCard.setStroke(dp(1), 0x26FFFFFF);
+        card.setBackground(glassCard);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         card.setLayoutParams(lp);
 
+        int dotColor = accent;
+        String upper = title == null ? "" : title.toUpperCase(Locale.US);
+        if (upper.contains("EFFICIENCY")) dotColor = 0xFF58A6FF;
+        else if (upper.contains("PERFORMANCE")) dotColor = 0xFFFF7BC0;
+        else if (upper.contains("GPU")) dotColor = 0xFF5EE08A;
+        else if (upper.contains("THERMAL")) dotColor = 0xFF4DD0E1;
+
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView t = text(title, 10f, accent, true);
-        t.setLetterSpacing(0.13f);
+        titleRow.setPadding(0, 0, 0, dp(3));
+
+        View dot = new View(this);
+        dot.setBackground(Ui.rounded(dotColor, dp(4)));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
+        dotLp.rightMargin = dp(7);
+        titleRow.addView(dot, dotLp);
+
+        TextView t = text(title, 10.5f, 0xFFEEF2F8, true);
+        t.setLetterSpacing(0.14f);
         titleRow.addView(t, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView sub = text(subtitle, 9f, MUTED, false);
+        TextView sub = text(subtitle, 8.5f, 0xFFB8C2D0, false);
+        sub.setPadding(dp(7), dp(2), dp(7), dp(2));
+        sub.setBackground(Ui.rounded(0x40060A12, dp(8), 0x1EFFFFFF, dp(1)));
         titleRow.addView(sub);
         card.addView(titleRow);
         return card;
@@ -1216,13 +1287,20 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         int color = profileColor(name);
         int light = lighten(color, 0.36f);
         chip.setTextColor(selected ? DARK_TEXT : light);
+        chip.setTypeface(Typeface.create("sans-serif-medium",
+                selected ? Typeface.BOLD : Typeface.NORMAL));
         if (selected) {
-            chip.setBackground(Ui.rounded(color, dp(13), 0xFFFFFFFF, dp(1)));
+            chip.setBackground(Ui.rounded(color, dp(13), 0xFFFFFFFF, dp(2)));
         } else {
             chip.setBackground(Ui.rounded(
-                    withAlpha(color, focused ? 0x48 : 0x2C), dp(13),
-                    withAlpha(focused ? light : color, focused ? 0xE0 : 0x88),
+                    withAlpha(color, focused ? 0x42 : 0x22), dp(13),
+                    withAlpha(focused ? light : color, focused ? 0xE0 : 0x78),
                     dp(1)));
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            chip.setElevation(selected ? dp(6) : 0f);
+            chip.setOutlineSpotShadowColor(color);
+            chip.setOutlineAmbientShadowColor(color);
         }
     }
 
@@ -1724,6 +1802,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             modeStatus.setText(DeviceProfile.get(this).performanceModes
                     ? Loc.s(this, "MODE ") + cfg.performanceMode + "  ·  " + min : min);
         }
+        updateAutoUi();
         if (updateRoot) setRootState(snapshot.root);
     }
 
@@ -1800,11 +1879,38 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     }
 
     private void enableControls(boolean enabled) {
+        rootReady = enabled;
+        applyControlEnable();
+    }
+
+    private void applyControlEnable() {
         for (View v : focusables) {
             if (v == rootStatus) continue;
-            v.setEnabled(enabled);
-            v.setAlpha(enabled ? 1f : 0.38f);
+            boolean allow = rootReady
+                    && (!autoMode || v == autoChip || v == closeChip);
+            v.setEnabled(allow);
+            v.setAlpha(allow ? 1f : 0.38f);
         }
+    }
+
+    /** Syncs the Auto toggle and locks manual preset controls while Auto owns clocks. */
+    private void updateAutoUi() {
+        if (prefs == null) return;
+        autoMode = prefs.autoPerfEnabled();
+        if (autoChip != null) {
+            autoChip.setText(Loc.s(this, "AUTO") + "\n"
+                    + Loc.s(this, autoMode ? "ON" : "OFF"));
+            styleProfileChip(autoChip, "AUTO", autoMode, autoChip.isFocused());
+        }
+        if (autoMode && profileStatus != null) {
+            profileStatus.setText(Loc.s(this, "AUTO"));
+            profileStatus.setTextColor(accent);
+            profileStatus.setBackground(Ui.rounded(ThemeColors.withAlpha(0x1A),
+                    dp(11), ThemeColors.withAlpha(0x44), dp(1)));
+        } else if (!autoMode && profileStatus != null) {
+            updateProfileStatus();
+        }
+        applyControlEnable();
     }
 
     /**
@@ -1820,6 +1926,23 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         } else {
             PerfTuneService.disable(this);
             PerAppTuneService.disable(this);
+            // Turning the tuner switch off hands clocks back to the system
+            // instead of leaving the last capped values in sysfs.
+            final Context app = getApplicationContext();
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(300L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (!PerfTuneService.isRunning() && !ExternalTuner.ownsClocks(app)) {
+                        PerfTuner.releaseClocksToSystem(app);
+                    }
+                }
+            }, "pavo-release-clocks").start();
         }
         updateTunerChip();
         updateHoldChip();
@@ -1862,6 +1985,10 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             updateHoldChip();
             return;
         }
+        if (prefs.autoPerfEnabled()) {
+            updateHoldChip();
+            return;
+        }
         if (PerfProfiles.STOCK.equals(selectedProfile)
                 || (contextConfig != null
                 && PerfProfiles.STOCK.equals(contextConfig.profile))) {
@@ -1875,6 +2002,10 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
             updateHoldChip();
             return;
         }
+        // Applying a profile or moving a clock slider is an explicit opt-in to
+        // the background hold; without the master switch the service exits on
+        // start and the vendor simply restores stock clocks.
+        prefs.setTunerServicesEnabled(true);
         prefs.setPerfHoldEnabled(true);
         TuneConfig c = contextConfig;
         if (c == null) c = TuneConfig.fromState(state);
@@ -1882,6 +2013,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
                 c.p6Max, c.p6Min, c.p6Gov, c.gpuMax, c.gpuMin);
         // Re-arm the hold for the firmware mode that is current right now.
         prefs.setHoldMode(PerfTuner.currentMode(this));
+        if (tuneStore != null && tuneStore.hasOverrides()) PerAppTuneService.start(this);
         if (!PerfTuneService.isRunning()) {
             PerfTuneService.start(this);
         }
@@ -1899,6 +2031,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
 
     private void maybeResumeHold() {
         if (prefs == null || state == null) return;
+        if (prefs.autoPerfEnabled()) return;
         if (PerfProfiles.STOCK.equals(selectedProfile)
                 || (contextConfig != null
                 && PerfProfiles.STOCK.equals(contextConfig.profile))) return;
@@ -2615,6 +2748,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         List<List<View>> rows = new ArrayList<>();
         rows.add(headerFocus);
         List<View> profiles = new ArrayList<>();
+        if (autoChip != null) profiles.add(autoChip);
         for (TextView chip : profileChips) if (chip != null) profiles.add(chip);
         rows.add(profiles);
         if (efficiencyCard != null) {
@@ -2768,6 +2902,10 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     }
 
     private void focusInitial() {
+        if (autoChip != null && prefs != null && prefs.autoPerfEnabled()
+                && autoChip.isEnabled() && autoChip.requestFocus()) {
+            return;
+        }
         if (appSelector != null && appSelector.getVisibility() == View.VISIBLE
                 && appSelector.isEnabled() && appSelector.requestFocus()) {
             return;
@@ -2860,9 +2998,9 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         bar.setPadding(dp(12), 0, dp(12), 0);
         int initial = ramp(0f);
         bar.setProgressTintList(android.content.res.ColorStateList.valueOf(initial));
-        bar.setThumbTintList(android.content.res.ColorStateList.valueOf(initial));
+        bar.setThumbTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
         bar.setProgressBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(0x33FFFFFF));
+                android.content.res.ColorStateList.valueOf(0x28FFFFFF));
         bar.setFocusable(true);
         bar.setFocusable(true);
         bar.setDefaultFocusHighlightEnabled(false);
@@ -2881,7 +3019,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
     private int tintSeekBar(SeekBar bar, int value, int max) {
         int color = ramp(max <= 0 ? 0f : value / (float) max);
         bar.setProgressTintList(android.content.res.ColorStateList.valueOf(color));
-        bar.setThumbTintList(android.content.res.ColorStateList.valueOf(color));
+        bar.setThumbTintList(android.content.res.ColorStateList.valueOf(0xFFFFFFFF));
         return color;
     }
 
@@ -2898,7 +3036,7 @@ public final class PerformanceTunerActivity extends PavoGlassActivity {
         name.setLetterSpacing(0.10f);
         name.setMinWidth(dp(34));
         row.addView(name);
-        row.addView(bar, new LinearLayout.LayoutParams(0, dp(26), 1f));
+        row.addView(bar, new LinearLayout.LayoutParams(0, dp(22), 1f));
         value.setGravity(Gravity.END);
         value.setMinWidth(dp(68));
         row.addView(value);

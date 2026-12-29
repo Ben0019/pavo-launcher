@@ -70,12 +70,16 @@ final class WallpaperView extends View {
         invalidate();
     }
 
+    private String loadedBuiltin = "";
+
     void setMode(int m) {
-        if (mode == m) {
+        String builtin = m == Prefs.MODE_AURORA ? new Prefs(getContext()).builtinWallpaper() : "";
+        if (mode == m && (m != Prefs.MODE_AURORA || builtin.equals(loadedBuiltin))) {
             reload();
             return;
         }
         mode = m;
+        loadedBuiltin = builtin;
         systemWallpaperRetries = 0;
         clearSourceCache();
         reload();
@@ -258,8 +262,10 @@ final class WallpaperView extends View {
         int mode = this.mode;
         if (mode == Prefs.MODE_DEVICE) return;
         Prefs prefs = new Prefs(getContext());
+        String builtin = prefs.builtinWallpaper();
         String source = mode == Prefs.MODE_VIDEO ? prefs.videoWallpaper()
-                : mode == Prefs.MODE_CUSTOM ? "custom" : "aurora";
+                : mode == Prefs.MODE_CUSTOM ? "custom"
+                : (builtin.isEmpty() ? "aurora" : "builtin:" + builtin);
         String key = mode + "|" + source + "|" + w + "x" + h;
         if (key.equals(syncedKey)) return;
         syncedKey = key;
@@ -290,7 +296,10 @@ final class WallpaperView extends View {
 
         Bitmap source = null;
         if (mode == Prefs.MODE_AURORA) {
-            source = aurora(w, h);
+            String asset = new Prefs(getContext()).builtinWallpaper();
+            loadedBuiltin = asset;
+            source = loadBuiltinWallpaper(asset);
+            if (source == null) source = aurora(w, h);
         } else if (mode == Prefs.MODE_CUSTOM) {
             source = loadCustomWallpaper();
         } else if (mode == Prefs.MODE_VIDEO) {
@@ -311,6 +320,21 @@ final class WallpaperView extends View {
         if (source == null) source = fallback(w, h);
         sourceCache = source;
         return source;
+    }
+
+    private Bitmap loadBuiltinWallpaper(String asset) {
+        if (asset == null || asset.isEmpty()) return null;
+        java.io.InputStream in = null;
+        try {
+            in = getContext().getAssets().open("wallpapers/" + asset);
+            return BitmapFactory.decodeStream(in);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private void clearSourceCache() {

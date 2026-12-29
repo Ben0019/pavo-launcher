@@ -9,6 +9,7 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.os.SystemClock;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -17,13 +18,12 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * One adaptive performance panel.
+ * Unified canvas performance HUD renderer for both Square (Fusion Tiles) and
+ * Horizontal Strip (Option A — Fusion Pill) modes.
  *
- * <p>Pure canvas drawing with a monospace bold typeface. A hero FPS block sits
- * above a grid of metric modules; every metric toggle adds or removes one
- * module, and optional core bars, a frametime graph and a footer grow with the
- * card. There are no fixed size modes — the panel hugs its content and the
- * scale gesture changes only its size.
+ * <p>Both modes share the same frosted liquid-glass surface, solid preset pill,
+ * glowing colored metric dots, monospace bold values, inline frametime
+ * sparkline, and bottom-right resize grip.
  */
 final class FusionHudRenderer {
 
@@ -31,13 +31,15 @@ final class FusionHudRenderer {
     private static final int COL_CPU = 0xFF58A6FF;
     private static final int COL_RAM = 0xFFFF7BC0;
     private static final int COL_BAT = 0xFFFFAB5E;
-    private static final int COL_FPS = 0xFFFF6B6B;
+    private static final int COL_FPS = 0xFF5EE08A;
     private static final int COL_GRAPH = 0xFF5EE08A;
     private static final int COL_VALUE = 0xFFF2F5F9;
+    private static final int COL_SUB = 0xFFB8C2D0;
     private static final int COL_DIM = 0xFF9AA4B2;
     private static final int COL_LOCK = 0xFFFFD27F;
     private static final int COL_FAN = 0xFF4DD0E1;
     private static final int COL_POWER = 0xFFFFD166;
+    private static final int COL_DARK_TEXT = 0xFF061015;
 
     private static final int GRAPH_CAP = 60;
     private static final int HISTORY_CAP = 180;
@@ -70,19 +72,51 @@ final class FusionHudRenderer {
         }
     }
 
-    private static final class Module {
+    private static final class RoundBox {
+        final RectF rect;
+        final float radius;
+        final int fill;
+        final int stroke;
+        final float strokeW;
+
+        RoundBox(RectF rect, float radius, int fill, int stroke, float strokeW) {
+            this.rect = rect;
+            this.radius = radius;
+            this.fill = fill;
+            this.stroke = stroke;
+            this.strokeW = strokeW;
+        }
+    }
+
+    private static final class Dot {
+        final float cx;
+        final float cy;
+        final float r;
+        final int color;
+
+        Dot(float cx, float cy, float r, int color) {
+            this.cx = cx;
+            this.cy = cy;
+            this.r = r;
+            this.color = color;
+        }
+    }
+
+    private static final class TileModule {
         final String key;
         final int color;
-        final List<Span> value;
-        final List<Span> detail;
-        /** 0..1 inline meter level, or -1 when the metric is not a percentage. */
+        final List<Span> topRight;
+        final List<Span> primary;
+        final List<Span> secondary;
         final float level;
 
-        Module(String key, int color, List<Span> value, List<Span> detail, float level) {
+        TileModule(String key, int color, List<Span> topRight,
+                   List<Span> primary, List<Span> secondary, float level) {
             this.key = key;
             this.color = color;
-            this.value = value;
-            this.detail = detail;
+            this.topRight = topRight;
+            this.primary = primary;
+            this.secondary = secondary;
             this.level = level;
         }
     }
@@ -97,9 +131,12 @@ final class FusionHudRenderer {
     private final Paint dividerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint graphPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint graphFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint gripPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path graphPath = new Path();
     private final Path graphFillPath = new Path();
 
+    private final ArrayList<RoundBox> boxes = new ArrayList<>();
+    private final ArrayList<Dot> dots = new ArrayList<>();
     private final ArrayList<Glyph> glyphs = new ArrayList<>();
     private final ArrayList<RectF> dividers = new ArrayList<>();
     private final ArrayList<RectF> barTracks = new ArrayList<>();
@@ -108,17 +145,20 @@ final class FusionHudRenderer {
     private final ArrayDeque<Float> graphSamples = new ArrayDeque<>();
     private final ArrayDeque<Float> fpsHistory = new ArrayDeque<>();
     private RectF graphRect;
+    private RectF presetPillRect;
 
     private Prefs prefs;
     private PerfStats stats;
+    private boolean horizontal;
     private boolean locked;
     private float opacity = 0.88f;
     private float scale = 1f;
     private float colorIntensity = 1f;
     private boolean outline = true;
-    private int accent = 0xFFA9BEFF;
+    private int accent = 0xFF58A6FF;
     private String engineLabel = "";
     private String presetLabel = "";
+    private long presetReadAt;
 
     // Metric toggles, mapped from Prefs.
     private boolean showFps = true;
@@ -133,7 +173,7 @@ final class FusionHudRenderer {
     private boolean showFan = true;
     private boolean showGraph = true;
     private boolean showEngine = true;
-    private boolean fpsDecimal = true;
+    private boolean fpsDecimal = false;
 
     private float contentW;
     private float contentH;
@@ -150,8 +190,36 @@ final class FusionHudRenderer {
         graphPaint.setStyle(Paint.Style.STROKE);
         graphPaint.setStrokeCap(Paint.Cap.ROUND);
         graphPaint.setStrokeJoin(Paint.Join.ROUND);
+        gripPaint.setStyle(Paint.Style.STROKE);
+        gripPaint.setStrokeCap(Paint.Cap.ROUND);
         presetLabel = readPreset();
         engineLabel = presetLabel;
+        presetReadAt = SystemClock.uptimeMillis();
+    }
+
+    void setHorizontal(boolean value) {
+        if (horizontal != value) {
+            horizontal = value;
+            dirty = true;
+            rebuild();
+        }
+    }
+
+    boolean isHorizontal() {
+        return horizontal;
+    }
+
+    void invalidatePreset() {
+        presetLabel = null;
+        presetReadAt = 0L;
+        dirty = true;
+    }
+
+    boolean hitPresetChip(float x, float y) {
+        if (presetPillRect == null) return false;
+        float slop = sp(6f);
+        return x >= presetPillRect.left - slop && x <= presetPillRect.right + slop
+                && y >= presetPillRect.top - slop && y <= presetPillRect.bottom + slop;
     }
 
     void applyPrefs(Prefs p) {
@@ -168,8 +236,9 @@ final class FusionHudRenderer {
         showBattery = p.perfBattery();
         showFan = p.perfFan();
         showGraph = p.perfFpsGraph();
-        presetLabel = readPreset();
+        presetLabel = readPreset(p);
         engineLabel = presetLabel;
+        presetReadAt = SystemClock.uptimeMillis();
         accent = ThemeColors.accent();
         dirty = true;
         rebuild();
@@ -177,6 +246,7 @@ final class FusionHudRenderer {
 
     void update(PerfStats s) {
         stats = s;
+        refreshPresetLabel();
         float fps = fpsNow();
         if (fps > 0f) {
             if (graphSamples.size() >= GRAPH_CAP) graphSamples.removeFirst();
@@ -253,12 +323,14 @@ final class FusionHudRenderer {
     }
 
     private float runWidth(List<Span> spans) {
+        if (spans == null) return 0f;
         float w = 0f;
         for (Span s : spans) w += measure(s.text, s.size);
         return w;
     }
 
     private float placeRun(float startX, float baseline, List<Span> spans) {
+        if (spans == null) return startX;
         float x = startX;
         for (Span s : spans) {
             glyphs.add(new Glyph(x, baseline, s.text, blend(s.color), s.size));
@@ -292,35 +364,19 @@ final class FusionHudRenderer {
         return out;
     }
 
-    private List<Span> valueUnit(String text, float numPx, float unitPx) {
-        List<Span> out = new ArrayList<>();
-        int i = 0;
-        while (i < text.length()) {
-            char c = text.charAt(i);
-            if (Character.isDigit(c) || c == '.' || c == '-' || c == '/') i++;
-            else break;
-        }
-        if (i <= 0) {
-            out.add(span(text, COL_VALUE, numPx));
-        } else {
-            out.add(span(text.substring(0, i), COL_VALUE, numPx));
-            out.add(span(text.substring(i), COL_DIM, unitPx));
-        }
-        return out;
-    }
-
     private List<Span> tempSpans(float c, float numPx, float unitPx) {
         List<Span> out = new ArrayList<>();
         if (c <= 0f) return out;
-        String txt = Math.round(c) + "\u00b0";
         int col = PerfOverlayView.heat((c - 32f) / 55f);
-        out.add(span(txt.substring(0, txt.length() - 1), col, numPx));
+        out.add(span(String.valueOf(Math.round(c)), col, numPx));
         out.add(span("\u00b0", COL_DIM, unitPx));
         return out;
     }
 
-    private static Span gap(float unitPx) {
-        return span("  ", COL_DIM, unitPx);
+    private static List<Span> listOf(Span... spans) {
+        List<Span> out = new ArrayList<>();
+        for (Span s : spans) out.add(s);
+        return out;
     }
 
     // ------------------------------------------------------------------
@@ -331,13 +387,10 @@ final class FusionHudRenderer {
         return stats != null && stats.fpsValid ? stats.fps : 0f;
     }
 
-    private String one(float v) {
-        return fpsDecimal ? String.format(Locale.US, "%.1f", v)
-                : String.valueOf(Math.round(v));
-    }
-
     private String fpsText() {
-        return stats != null && stats.fpsValid ? one(fpsNow()) : "--";
+        if (stats == null || !stats.fpsValid) return "--";
+        return fpsDecimal ? String.format(Locale.US, "%.1f", fpsNow())
+                : String.valueOf(Math.round(fpsNow()));
     }
 
     private String fmt1(float v) {
@@ -352,7 +405,7 @@ final class FusionHudRenderer {
         for (Float f : fpsHistory) vals[i++] = f;
         Arrays.sort(vals);
         int idx = Math.max(0, Math.min(n - 1, (int) (n * percentile / 100f)));
-        return fmt1(vals[idx]);
+        return String.valueOf(Math.round(vals[idx]));
     }
 
     private String avgText() {
@@ -360,11 +413,7 @@ final class FusionHudRenderer {
         if (n == 0) return null;
         float sum = 0f;
         for (Float f : fpsHistory) sum += f;
-        return fmt1(sum / n);
-    }
-
-    private String pct(boolean known, int value) {
-        return known ? String.valueOf(value) : null;
+        return String.valueOf(Math.round(sum / n));
     }
 
     private String ramUsedText() {
@@ -379,338 +428,522 @@ final class FusionHudRenderer {
         return totalGb + "G";
     }
 
+    private int presetColor() {
+        if (!showEngine || engineLabel == null || engineLabel.isEmpty()
+                || "FPS".equals(engineLabel)) {
+            return COL_FPS;
+        }
+        if ("AUTO".equals(engineLabel)) return 0xFF5FB8FF;
+        return PerformanceTunerActivity.profileColor(engineLabel);
+    }
+
+    private String readPreset() {
+        return readPreset(prefs != null ? prefs : new Prefs(ctx));
+    }
+
+    private String readPreset(Prefs p) {
+        try {
+            if (p != null && p.autoPerfEnabled()) return "AUTO";
+            TuneConfig cfg = new TuneStore(ctx).global();
+            String name = cfg == null || cfg.profile == null || cfg.profile.isEmpty()
+                    ? "PAVO" : cfg.profile;
+            return name.toUpperCase(Locale.US);
+        } catch (Throwable t) {
+            return "PAVO";
+        }
+    }
+
+    private void refreshPresetLabel() {
+        long now = SystemClock.uptimeMillis();
+        Prefs p = prefs != null ? prefs : new Prefs(ctx);
+        boolean auto = p.autoPerfEnabled();
+        if (!auto && !"AUTO".equals(engineLabel) && now - presetReadAt < 1000L) return;
+        presetReadAt = now;
+        String label = readPreset(p);
+        if (!label.equals(engineLabel)) {
+            engineLabel = label;
+            presetLabel = label;
+        }
+    }
+
+    private String fanModeLabel() {
+        Prefs p = prefs != null ? prefs : new Prefs(ctx);
+        if (p.autoPerfEnabled()) {
+            return AutoPerfMode.fanBiasLabel(ctx, p.autoPerfFanBias());
+        }
+        return FanProfile.activeLabel(ctx);
+    }
+
     private void rebuild() {
         if (!dirty) return;
         dirty = false;
+        boxes.clear();
+        dots.clear();
         glyphs.clear();
         dividers.clear();
         barTracks.clear();
         barFills.clear();
         barColors.clear();
         graphRect = null;
+        presetPillRect = null;
         contentW = 0f;
         contentH = 0f;
-        if (stats == null) return;
-        buildModular();
-    }
-
-    private int presetColor() {
-        if (!showEngine || engineLabel == null || engineLabel.isEmpty()
-                || "FPS".equals(engineLabel)) {
-            return COL_FPS;
+        if (stats == null) {
+            buildWaiting();
+            return;
         }
-        return PerformanceTunerActivity.profileColor(engineLabel);
-    }
-
-    private String readPreset() {
-        try {
-            TuneConfig cfg = new TuneStore(ctx).global();
-            String p = cfg == null || cfg.profile == null || cfg.profile.isEmpty()
-                    ? "PAVO" : cfg.profile;
-            return p.toUpperCase(Locale.US);
-        } catch (Throwable t) {
-            return "PAVO";
+        if (horizontal) {
+            buildHorizontalPill();
+        } else {
+            buildSquareTiles();
         }
     }
 
-    private void buildModular() {
-        final float pad = sp(10f);
-        final float headerPx = sp(8.5f);
-        final float heroPx = sp(30f);
-        final float heroUnitPx = sp(10f);
-        final float statValuePx = sp(9.5f);
-        final float labelPx = sp(8.5f);
-        final float valuePx = sp(14f);
-        final float unitPx = sp(9f);
-        final float detailPx = sp(9f);
-        final float dotR = sp(2.4f);
-        final float meterW = sp(30f);
-        final float meterH = sp(4.5f);
-        final float rowGap = sp(5f);
-        final float sectionGap = sp(7f);
-        final float ribbonH = sp(16f);
+    private void buildWaiting() {
+        float padX = sp(12f);
+        float padY = sp(8f);
+        float txtPx = sp(9.5f);
+        String msg = "PAVO  \u00b7  waiting...";
+        contentW = measure(msg, txtPx) + padX * 2f;
+        contentH = lineH(txtPx) + padY * 2f;
+        placeRun(padX, padY - ascent(txtPx), listOf(span(msg, COL_DIM, txtPx)));
+    }
 
-        String engine = showEngine && engineLabel != null ? engineLabel : "";
-        boolean hasEngine = !engine.isEmpty() && !"FPS".equals(engine);
-        boolean hero = showFps;
+    // ------------------------------------------------------------------
+    // Option A — Fusion Pill (Horizontal Strip Mode)
+    // ------------------------------------------------------------------
 
-        // --- hero data --------------------------------------------------
-        List<Span> fpsLine = null;
-        String[] statNames = {"AVG", "1%", "MS"};
-        String[] statValues = {"\u2014", "\u2014", "\u2014"};
-        float heroW = 0f, heroH = 0f;
-        float statW = 0f, statValueW = 0f, statH = 0f;
-        if (hero) {
-            fpsLine = listOf(span(fpsText(),
-                            stats.fpsValid ? PerfOverlayView.fpsColor(stats.fps) : COL_DIM,
-                            heroPx),
-                    span(" fps", COL_DIM, heroUnitPx));
-            String avg = stats.fpsValid ? avgText() : null;
-            String low = stats.fpsValid ? lowText(1) : null;
-            statValues[0] = avg == null ? "\u2014" : avg;
-            statValues[1] = low == null ? "\u2014" : low;
-            statValues[2] = fpsNow() > 0f ? fmt1(1000f / fpsNow()) : "\u2014";
-            float statLabelW = 0f;
-            for (int i = 0; i < statNames.length; i++) {
-                statLabelW = Math.max(statLabelW, measure(statNames[i], labelPx));
-                statValueW = Math.max(statValueW, measure(statValues[i], statValuePx));
+    private void buildHorizontalPill() {
+        final float padX = sp(12f);
+        final float padY = sp(7f);
+        final float pillPx = sp(8.5f);
+        final float fpsPx = sp(16f);
+        final float unitPx = sp(8f);
+        final float keyPx = sp(8f);
+        final float valPx = sp(10f);
+        final float subPx = sp(8.5f);
+        final float dotR = sp(2.6f);
+        final float gap = sp(10f);
+        final float sepH = sp(14f);
+
+        float stripH = Math.max(lineH(fpsPx), lineH(pillPx) + sp(8f)) + padY * 2f;
+        float cy = stripH / 2f;
+        float x = padX;
+
+        // 1) Solid preset pill badge on left
+        String engine = showEngine && engineLabel != null && !engineLabel.isEmpty()
+                ? engineLabel : "PAVO";
+        float pillPadX = sp(7f);
+        float pillH = lineH(pillPx) + sp(6f);
+        float pillW = measure(engine, pillPx) + pillPadX * 2f;
+        RectF pillR = new RectF(x, cy - pillH / 2f, x + pillW, cy + pillH / 2f);
+        presetPillRect = pillR;
+        boxes.add(new RoundBox(pillR, sp(7f), presetColor(), 0, 0f));
+        placeRun(x + pillPadX, cy - lineH(pillPx) / 2f - ascent(pillPx),
+                listOf(span(engine, COL_DARK_TEXT, pillPx)));
+        x += pillW + gap;
+
+        boolean hasPrev = false;
+
+        // 2) Hero FPS + inline frametime sparkline
+        if (showFps) {
+            int fpsCol = stats.fpsValid ? PerfOverlayView.fpsColor(stats.fps) : COL_DIM;
+            List<Span> fpsRun = listOf(
+                    span(fpsText(), fpsCol, fpsPx),
+                    span(" FPS", COL_DIM, unitPx));
+            x = placeRun(x, cy - lineH(fpsPx) / 2f - ascent(fpsPx), fpsRun);
+            if (showGraph && stats.fpsValid && hasGraphSamples()) {
+                x += sp(7f);
+                float gw = sp(38f);
+                float gh = sp(14f);
+                graphRect = new RectF(x, cy - gh / 2f, x + gw, cy + gh / 2f);
+                x += gw;
             }
-            statW = statLabelW + sp(9f) + statValueW;
-            statH = 3f * lineH(statValuePx) + 2f * sp(2f);
-            heroW = runWidth(fpsLine) + sp(18f) + statW;
-            heroH = Math.max(lineH(heroPx), statH);
+            hasPrev = true;
         }
 
-        // --- one row per enabled metric --------------------------------
-        List<Module> modules = new ArrayList<>();
-        addCpuModule(modules, valuePx, unitPx, detailPx);
-        addGpuModule(modules, valuePx, unitPx, detailPx);
-        if (showRam) {
-            List<Span> value = stats.memTotalKb > 0
-                    ? valueUnit(ramUsedText() + "/" + ramTotalText(), valuePx, unitPx)
-                    : listOf(span("\u2014", COL_DIM, valuePx));
-            List<Span> detail = stats.memTotalKb > 0
-                    ? listOf(span(Math.round(stats.memPercent) + "%", COL_DIM, detailPx))
-                    : null;
-            float level = stats.memTotalKb > 0
-                    ? Math.max(0f, Math.min(1f, stats.memPercent / 100f)) : -1f;
-            modules.add(new Module("RAM", COL_RAM, value, detail, level));
-        }
-        if (showBattery) {
-            boolean hasPct = stats.battery >= 0;
-            int batColor = hasPct && stats.battery <= 20
-                    ? PerfOverlayView.batteryColor(stats.battery) : COL_VALUE;
-            List<Span> value = hasPct
-                    ? listOf(span(String.valueOf(stats.battery), batColor, valuePx),
-                            span("%", COL_DIM, unitPx))
-                    : listOf(span("\u2014", COL_DIM, valuePx));
-            List<Span> detail = new ArrayList<>();
-            if (stats.charging) detail.add(span("\u26A1", COL_BAT, detailPx));
-            if (stats.batteryTempC > 0f) {
-                if (!detail.isEmpty()) detail.add(span("  ", COL_DIM, detailPx));
-                detail.addAll(tempSpans(stats.batteryTempC, detailPx, detailPx * 0.78f));
+        // 3) CPU
+        if (showCpuTemp || showCpuClock || showCpuUsage) {
+            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
+            x = addStripDot(x, cy, dotR, COL_CPU);
+            List<Span> run = new ArrayList<>();
+            run.add(span("CPU ", COL_DIM, keyPx));
+            if (showCpuUsage) {
+                run.add(span(stats.cpuUsageKnown ? stats.cpuUsage + "%" : "\u2014", COL_VALUE, valPx));
             }
-            float level = hasPct ? Math.max(0f, Math.min(1f, stats.battery / 100f)) : -1f;
-            modules.add(new Module("BAT", COL_BAT, value,
-                    detail.isEmpty() ? null : detail, level));
+            if (showCpuTemp && stats.cpuTempC > 0f) {
+                if (showCpuUsage) run.add(span(" ", COL_DIM, subPx));
+                run.addAll(tempSpans(stats.cpuTempC, subPx, subPx * 0.85f));
+            }
+            if (showCpuClock && stats.cpuHz > 0) {
+                if (showCpuUsage || (showCpuTemp && stats.cpuTempC > 0f)) {
+                    run.add(span(" \u00b7 ", COL_DIM, subPx));
+                }
+                run.add(span(PerfOverlayView.fmtHz(stats.cpuHz), COL_SUB, subPx));
+            }
+            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
+            hasPrev = true;
         }
+
+        // 4) GPU
+        if (showGpuTemp || showGpuClock || showGpuUsage) {
+            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
+            x = addStripDot(x, cy, dotR, COL_GPU);
+            List<Span> run = new ArrayList<>();
+            run.add(span("GPU ", COL_DIM, keyPx));
+            if (showGpuUsage) {
+                run.add(span(stats.gpuUsageKnown ? stats.gpuUsage + "%" : "\u2014", COL_VALUE, valPx));
+            }
+            if (showGpuTemp && stats.gpuTempC > 0f) {
+                if (showGpuUsage) run.add(span(" ", COL_DIM, subPx));
+                run.addAll(tempSpans(stats.gpuTempC, subPx, subPx * 0.85f));
+            }
+            if (showGpuClock && stats.gpuHz > 0) {
+                if (showGpuUsage || (showGpuTemp && stats.gpuTempC > 0f)) {
+                    run.add(span(" \u00b7 ", COL_DIM, subPx));
+                }
+                run.add(span(PerfOverlayView.fmtHz(stats.gpuHz), COL_SUB, subPx));
+            }
+            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
+            hasPrev = true;
+        }
+
+        // 5) RAM
+        if (showRam && stats.memTotalKb > 0) {
+            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
+            x = addStripDot(x, cy, dotR, COL_RAM);
+            List<Span> run = listOf(
+                    span("RAM ", COL_DIM, keyPx),
+                    span(ramUsedText() + "G", COL_VALUE, valPx));
+            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
+            hasPrev = true;
+        }
+
+        // 6) Power
         if (showBattery && stats.powerW > 0f) {
-            List<Span> value = numUnit(fmt1(stats.powerW), "W", valuePx, unitPx);
-            List<Span> detail = listOf(span(Loc.s(ctx, "DEVICE"), COL_DIM, detailPx));
-            modules.add(new Module(Loc.s(ctx, "POWER"), COL_POWER, value, detail, -1f));
+            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
+            x = addStripDot(x, cy, dotR, COL_POWER);
+            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx),
+                    listOf(span(fmt1(stats.powerW) + "W", COL_VALUE, valPx)));
+            hasPrev = true;
+        }
+
+        // 7) Battery
+        if (showBattery && stats.battery >= 0) {
+            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
+            x = addStripDot(x, cy, dotR, COL_BAT);
+            int batCol = stats.battery <= 20 ? PerfOverlayView.batteryColor(stats.battery) : COL_VALUE;
+            List<Span> run = new ArrayList<>();
+            run.add(span(stats.battery + "%", batCol, valPx));
+            if (stats.batteryTempC > 0f) {
+                run.add(span(" ", COL_DIM, subPx));
+                run.addAll(tempSpans(stats.batteryTempC, subPx, subPx * 0.85f));
+            }
+            if (stats.charging) run.add(span(" \u26A1", COL_POWER, subPx));
+            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
+            hasPrev = true;
+        }
+
+        // 8) Fan
+        if (showFan) {
+            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
+            x = addStripDot(x, cy, dotR, COL_FAN);
+            int duty = PerfTuner.fanPercent(ctx);
+            List<Span> run = listOf(
+                    span("FAN ", COL_DIM, keyPx),
+                    span(duty >= 0 ? duty + "%" : "\u2014", COL_VALUE, valPx));
+            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
+        }
+
+        // Space for subtle corner resize grip (or lock icon)
+        x += sp(locked ? 16f : 12f);
+        contentW = x + padX;
+        contentH = stripH;
+    }
+
+    private float addVerticalSep(float x, float cy, float h, float gap) {
+        x += gap * 0.65f;
+        dividers.add(new RectF(x, cy - h / 2f, x + sp(0.9f), cy + h / 2f));
+        return x + sp(0.9f) + gap * 0.65f;
+    }
+
+    private float addStripDot(float x, float cy, float r, int color) {
+        dots.add(new Dot(x + r, cy, r, color));
+        return x + r * 2f + sp(5f);
+    }
+
+    // ------------------------------------------------------------------
+    // Square 1 — Fusion Tiles (Vertical / Square Panel Mode)
+    // ------------------------------------------------------------------
+
+    private void buildSquareTiles() {
+        final float pad = sp(12f);
+        final float headerPx = sp(8.5f);
+        final float pillPx = sp(8f);
+        final float heroPx = sp(26f);
+        final float heroUnitPx = sp(9f);
+        final float statPx = sp(8.5f);
+        final float tileKeyPx = sp(8f);
+        final float tileValPx = sp(13f);
+        final float tileSubPx = sp(8.5f);
+        final float dotR = sp(2.5f);
+        final float tileGap = sp(6f);
+        final float barH = sp(3f);
+
+        // Collect tile modules in clean order
+        List<TileModule> tiles = new ArrayList<>();
+        addCpuTile(tiles, tileValPx, tileSubPx);
+        addGpuTile(tiles, tileValPx, tileSubPx);
+        if (showRam && stats.memTotalKb > 0) {
+            tiles.add(new TileModule("RAM", COL_RAM,
+                    listOf(span(Math.round(stats.memPercent) + "%", COL_DIM, tileSubPx)),
+                    listOf(span(ramUsedText() + "G", COL_VALUE, tileValPx)),
+                    listOf(span("/" + ramTotalText(), COL_SUB, tileSubPx)),
+                    Math.max(0f, Math.min(1f, stats.memPercent / 100f))));
+        }
+        if (showBattery && stats.battery >= 0) {
+            int batCol = stats.battery <= 20 ? PerfOverlayView.batteryColor(stats.battery) : COL_VALUE;
+            List<Span> tr = stats.batteryTempC > 0f
+                    ? tempSpans(stats.batteryTempC, tileSubPx, tileSubPx * 0.85f) : null;
+            List<Span> sec = new ArrayList<>();
+            if (stats.powerW > 0f) sec.add(span(fmt1(stats.powerW) + "W", COL_SUB, tileSubPx));
+            if (stats.charging) sec.add(span(sec.isEmpty() ? "\u26A1" : " \u26A1", COL_POWER, tileSubPx));
+            tiles.add(new TileModule("BAT", COL_BAT, tr,
+                    listOf(span(stats.battery + "%", batCol, tileValPx)),
+                    sec.isEmpty() ? null : sec,
+                    Math.max(0f, Math.min(1f, stats.battery / 100f))));
         }
         if (showFan) {
             int duty = PerfTuner.fanPercent(ctx);
-            List<Span> value = numUnit(duty >= 0 ? String.valueOf(duty) : null,
-                    "%", valuePx, unitPx);
             String mode = fanModeLabel();
-            List<Span> detail = mode == null ? null
-                    : listOf(span(mode, COL_DIM, detailPx));
-            float level = duty >= 0 ? Math.max(0f, Math.min(1f, duty / 100f)) : -1f;
-            modules.add(new Module("FAN", COL_FAN, value, detail, level));
+            tiles.add(new TileModule("FAN", COL_FAN,
+                    mode != null ? listOf(span(mode, COL_DIM, tileSubPx)) : null,
+                    listOf(span(duty >= 0 ? duty + "%" : "\u2014", COL_VALUE, tileValPx)),
+                    null,
+                    duty >= 0 ? Math.max(0f, Math.min(1f, duty / 100f)) : -1f));
         }
 
-        // --- module grid measurements ----------------------------------
-        float labelW = 0f, valueW = 0f, detailW = 0f;
-        for (Module m : modules) {
-            labelW = Math.max(labelW, measure(m.key, labelPx));
-            valueW = Math.max(valueW, runWidth(m.value));
-            if (m.detail != null) detailW = Math.max(detailW, runWidth(m.detail));
-        }
-        float dotD = dotR * 2f;
-        float rowW = dotD + sp(6f) + labelW + sp(7f) + valueW + sp(7f) + meterW
-                + (detailW > 0f ? sp(7f) + detailW + sp(4f) : 0f);
-        int rows = modules.size();
-        float gridW = rowW;
-        float rowH = lineH(valuePx) + sp(6f);
-        float gridH = rows > 0 ? rows * rowH + (rows - 1) * rowGap : 0f;
-
-        // --- frametime ribbon ------------------------------------------
-        boolean graphOn = hero && showGraph && stats.fpsValid && hasGraphSamples();
-        float graphW = graphOn ? sp(200f) : 0f;
-
-        // --- header text -----------------------------------------------
-        float headerLeftW = dotD + sp(6f) + measure("PAVO", headerPx);
-        List<Span> profileLine = hasEngine
-                ? listOf(span(Loc.s(ctx, "PERF") + "  \u00b7  ", COL_DIM, headerPx),
-                        span(engine, presetColor(), headerPx))
-                : null;
-        float headerW = hasEngine
-                ? headerLeftW + sp(16f) + runWidth(profileLine) : headerLeftW;
-
-        float innerW = Math.max(Math.max(headerW, heroW), gridW);
-        innerW = Math.max(innerW, graphW);
-        innerW = Math.max(innerW, sp(120f));
+        // Square card width
+        float innerW = sp(224f);
         contentW = innerW + pad * 2f;
 
-        // --- header -----------------------------------------------------
         float y = pad;
-        barFills.add(dot(pad, y + lineH(headerPx) / 2f, dotR));
-        barColors.add(accent);
-        placeRun(pad + dotD + sp(6f), y - ascent(headerPx),
-                listOf(span("PAVO", COL_DIM, headerPx)));
-        if (hasEngine) {
-            float ew = runWidth(profileLine);
-            placeRun(pad + innerW - ew, y - ascent(headerPx), profileLine);
-        }
-        y += lineH(headerPx) + sp(6f);
-        dividers.add(divider(pad, y, pad + innerW, sp(0.8f)));
-        y += sp(6f);
 
-        // --- hero and frametime ribbon ---------------------------------
-        if (hero) {
-            placeRun(pad, y - ascent(heroPx), fpsLine);
-            float sx = pad + innerW - statW;
-            float sy = y + (heroH - statH) / 2f;
-            for (int i = 0; i < statNames.length; i++) {
-                float baseline = sy - ascent(statValuePx);
-                placeRun(sx, baseline, listOf(span(statNames[i], COL_DIM, labelPx)));
-                float vx = pad + innerW - measure(statValues[i], statValuePx);
-                placeRun(vx, baseline, listOf(span(statValues[i], COL_VALUE, statValuePx)));
-                sy += lineH(statValuePx) + sp(2f);
+        // 1) Header: dot + PAVO on left, solid preset pill on right
+        String engine = showEngine && engineLabel != null && !engineLabel.isEmpty()
+                ? engineLabel : "PAVO";
+        float pillPadX = sp(7f);
+        float pillH = lineH(pillPx) + sp(5f);
+        float pillW = measure(engine, pillPx) + pillPadX * 2f;
+        float headH = Math.max(lineH(headerPx), pillH);
+        float headCy = y + headH / 2f;
+
+        dots.add(new Dot(pad + dotR, headCy, dotR, accent));
+        placeRun(pad + dotR * 2f + sp(6f), headCy - lineH(headerPx) / 2f - ascent(headerPx),
+                listOf(span("PAVO", COL_DIM, headerPx)));
+
+        float pillRight = pad + innerW - (locked ? sp(16f) : 0f);
+        RectF pillR = new RectF(pillRight - pillW, headCy - pillH / 2f, pillRight, headCy + pillH / 2f);
+        presetPillRect = pillR;
+        boxes.add(new RoundBox(pillR, sp(7f), presetColor(), 0, 0f));
+        placeRun(pillR.left + pillPadX, headCy - lineH(pillPx) / 2f - ascent(pillPx),
+                listOf(span(engine, COL_DARK_TEXT, pillPx)));
+
+        y += headH + sp(9f);
+
+        // 2) Tinted FPS Hero box
+        if (showFps) {
+            int fpsCol = stats.fpsValid ? PerfOverlayView.fpsColor(stats.fps) : COL_DIM;
+            String avg = stats.fpsValid ? avgText() : null;
+            String low = stats.fpsValid ? lowText(1) : null;
+            String ms = fpsNow() > 0f ? fmt1(1000f / fpsNow()) : "\u2014";
+            String[] sKeys = {"AVG", "1%", "MS"};
+            String[] sVals = {avg == null ? "\u2014" : avg, low == null ? "\u2014" : low, ms};
+
+            float statRowH = lineH(statPx) + sp(1.5f);
+            float heroInnerH = Math.max(lineH(heroPx), statRowH * 3f);
+            float heroPadX = sp(10f);
+            float heroPadY = sp(8f);
+            float heroBoxH = heroInnerH + heroPadY * 2f;
+            RectF heroRect = new RectF(pad, y, pad + innerW, y + heroBoxH);
+            boxes.add(new RoundBox(heroRect, sp(11f), 0x165EE08A, 0x385EE08A, sp(1f)));
+
+            float heroCy = y + heroBoxH / 2f;
+            placeRun(pad + heroPadX, heroCy - lineH(heroPx) / 2f - ascent(heroPx),
+                    listOf(span(fpsText(), fpsCol, heroPx), span(" FPS", COL_DIM, heroUnitPx)));
+
+            float statColW = sp(56f);
+            float sx = pad + innerW - heroPadX - statColW;
+            float sy = y + (heroBoxH - statRowH * 3f) / 2f;
+            for (int i = 0; i < 3; i++) {
+                float base = sy - ascent(statPx);
+                placeRun(sx, base, listOf(span(sKeys[i], COL_DIM, statPx)));
+                float vw = measure(sVals[i], statPx);
+                placeRun(pad + innerW - heroPadX - vw, base,
+                        listOf(span(sVals[i], COL_VALUE, statPx)));
+                sy += statRowH;
             }
-            y += heroH;
-            if (graphOn) {
-                y += sp(5f);
+            y += heroBoxH + sp(7f);
+
+            // 3) Frametime Sparkline Box
+            if (showGraph && stats.fpsValid && hasGraphSamples()) {
                 float capPx = sp(7.5f);
-                placeRun(pad, y - ascent(capPx),
-                        listOf(span("FRAMETIME", COL_FPS, capPx)));
+                float gPadX = sp(8f);
+                float gPadY = sp(5f);
+                float sparkH = sp(22f);
+                float gBoxH = gPadY + lineH(capPx) + sp(3f) + sparkH + gPadY;
+                boxes.add(new RoundBox(new RectF(pad, y, pad + innerW, y + gBoxH),
+                        sp(9f), 0x0DFFFFFF, 0x16FFFFFF, sp(0.8f)));
+
+                float capBase = y + gPadY - ascent(capPx);
+                placeRun(pad + gPadX, capBase, listOf(span("FRAMETIME", COL_DIM, capPx)));
                 float gmin = graphMin();
                 float gmax = graphMax();
-                String stat = gmax - gmin < 0.15f
+                String gStat = gmax - gmin < 0.15f
                         ? fmt1(gmax) + " ms"
-                        : "min " + fmt1(gmin) + "  max " + fmt1(gmax) + " ms";
-                float sw = measure(stat, capPx);
-                placeRun(pad + innerW - sw, y - ascent(capPx),
-                        listOf(span(stat, COL_DIM, capPx)));
-                y += lineH(capPx) + sp(2f);
-                graphRect = new RectF(pad, y, pad + innerW, y + ribbonH);
-                y += ribbonH;
+                        : "min " + fmt1(gmin) + " \u00b7 max " + fmt1(gmax) + " ms";
+                placeRun(pad + innerW - gPadX - measure(gStat, capPx), capBase,
+                        listOf(span(gStat, COL_SUB, capPx)));
+
+                float gt = y + gPadY + lineH(capPx) + sp(3f);
+                graphRect = new RectF(pad + gPadX, gt, pad + innerW - gPadX, gt + sparkH);
+                y += gBoxH + sp(8f);
             }
-            if (!modules.isEmpty()) y += sectionGap;
         }
 
-        // --- metric ledger ---------------------------------------------
-        if (!modules.isEmpty()) {
-            float gy = y;
-            for (int i = 0; i < modules.size(); i++) {
-                Module m = modules.get(i);
-                float cy = gy + rowH / 2f;
-                float baseline = gy + (rowH - lineH(valuePx)) / 2f - ascent(valuePx);
-                barFills.add(dot(pad, cy, dotR));
-                barColors.add(m.color);
-                float lx = pad + dotD + sp(6f);
-                placeRun(lx, baseline, listOf(span(m.key, m.color, labelPx)));
-                float vx = lx + labelW + sp(7f);
-                float vw = runWidth(m.value);
-                placeRun(vx + valueW - vw, baseline, m.value);
-                float mx = vx + valueW + sp(7f);
-                float my = cy - meterH / 2f;
+        // 4) 2-column Metric Tiles Grid (last odd tile spans full width)
+        float tileW = (innerW - tileGap) / 2f;
+        float tPadX = sp(9f);
+        float tPadY = sp(7f);
+        float tileH = tPadY + lineH(tileKeyPx) + sp(4f) + lineH(tileValPx) + sp(5f) + barH + tPadY;
+
+        int i = 0;
+        while (i < tiles.size()) {
+            boolean fullWidth = (i == tiles.size() - 1);
+            if (fullWidth) {
+                TileModule m = tiles.get(i);
+                float rowH = lineH(tileValPx) + sp(12f);
+                RectF tr = new RectF(pad, y, pad + innerW, y + rowH);
+                boxes.add(new RoundBox(tr, sp(10f), 0x0EFFFFFF, 0x18FFFFFF, sp(0.8f)));
+                float rcy = y + rowH / 2f;
+                dots.add(new Dot(pad + tPadX + dotR, rcy, dotR, m.color));
+                float lx = pad + tPadX + dotR * 2f + sp(5f);
+                String lbl = m.key;
+                if (m.topRight != null && !m.topRight.isEmpty()) {
+                    lbl = m.key + " \u00b7 " + m.topRight.get(0).text;
+                }
+                lx = placeRun(lx, rcy - lineH(tileKeyPx) / 2f - ascent(tileKeyPx),
+                        listOf(span(lbl, COL_DIM, tileKeyPx)));
+
+                float valW = runWidth(m.primary);
+                float vx = pad + innerW - tPadX - valW;
+                placeRun(vx, rcy - lineH(tileValPx) / 2f - ascent(tileValPx), m.primary);
+
                 if (m.level >= 0f) {
-                    barTracks.add(new RectF(mx, my, mx + meterW, my + meterH));
-                    float fillW = Math.max(0f, Math.min(1f, m.level)) * meterW;
-                    if (fillW > sp(0.5f)) {
-                        barFills.add(new RectF(mx, my, mx + fillW, my + meterH));
-                        barColors.add(m.color);
+                    float bx1 = Math.max(lx + sp(10f), pad + innerW * 0.44f);
+                    float bx2 = vx - sp(8f);
+                    if (bx2 > bx1 + sp(12f)) {
+                        barTracks.add(new RectF(bx1, rcy - barH / 2f, bx2, rcy + barH / 2f));
+                        float fw = (bx2 - bx1) * Math.max(0f, Math.min(1f, m.level));
+                        if (fw > sp(1f)) {
+                            barFills.add(new RectF(bx1, rcy - barH / 2f, bx1 + fw, rcy + barH / 2f));
+                            barColors.add(m.color);
+                        }
                     }
                 }
-                if (m.detail != null) {
-                    placeRun(mx + meterW + sp(7f), baseline, m.detail);
+                y += rowH + tileGap;
+                i++;
+            } else {
+                for (int col = 0; col < 2 && i < tiles.size(); col++, i++) {
+                    TileModule m = tiles.get(i);
+                    float tx = pad + col * (tileW + tileGap);
+                    RectF tr = new RectF(tx, y, tx + tileW, y + tileH);
+                    boxes.add(new RoundBox(tr, sp(10f), 0x0EFFFFFF, 0x18FFFFFF, sp(0.8f)));
+
+                    // Top row: dot + key on left, topRight on right
+                    float topY = y + tPadY;
+                    float topCy = topY + lineH(tileKeyPx) / 2f;
+                    dots.add(new Dot(tx + tPadX + dotR, topCy, dotR, m.color));
+                    placeRun(tx + tPadX + dotR * 2f + sp(5f), topY - ascent(tileKeyPx),
+                            listOf(span(m.key, COL_DIM, tileKeyPx)));
+                    if (m.topRight != null) {
+                        float rw = runWidth(m.topRight);
+                        placeRun(tx + tileW - tPadX - rw, topY - ascent(tileSubPx), m.topRight);
+                    }
+
+                    // Middle row: primary value on left, secondary on right
+                    float midY = topY + lineH(tileKeyPx) + sp(4f);
+                    float midBase = midY - ascent(tileValPx);
+                    placeRun(tx + tPadX, midBase, m.primary);
+                    if (m.secondary != null) {
+                        float sw = runWidth(m.secondary);
+                        placeRun(tx + tileW - tPadX - sw, midBase, m.secondary);
+                    }
+
+                    // Bottom micro load bar
+                    if (m.level >= 0f) {
+                        float by = y + tileH - tPadY - barH;
+                        float bx1 = tx + tPadX;
+                        float bx2 = tx + tileW - tPadX;
+                        barTracks.add(new RectF(bx1, by, bx2, by + barH));
+                        float fw = (bx2 - bx1) * Math.max(0f, Math.min(1f, m.level));
+                        if (fw > sp(1f)) {
+                            barFills.add(new RectF(bx1, by, bx1 + fw, by + barH));
+                            barColors.add(m.color);
+                        }
+                    }
                 }
-                gy += rowH + rowGap;
-                if (i < modules.size() - 1) {
-                    dividers.add(divider(pad, gy - rowGap / 2f,
-                            pad + innerW, sp(0.8f)));
-                }
+                y += tileH + tileGap;
             }
-            y += gridH;
         }
 
-        contentH = y + pad;
+        contentH = y - (tiles.isEmpty() ? 0f : tileGap) + pad + (locked ? 0f : sp(4f));
     }
 
-    private static RectF dot(float cx, float cy, float r) {
-        return new RectF(cx, cy - r, cx + r * 2f, cy + r);
-    }
-
-    private static RectF divider(float x1, float y, float x2, float h) {
-        return new RectF(x1, y, x2, y + h);
-    }
-
-    private String fanModeLabel() {
-        return FanProfile.activeLabel(ctx);
-    }
-
-    private void addCpuModule(List<Module> modules, float valPx, float unitPx, float detailPx) {
+    private void addCpuTile(List<TileModule> out, float valPx, float subPx) {
         if (!showCpuTemp && !showCpuClock && !showCpuUsage) return;
-        int primary = showCpuUsage ? 0 : showCpuClock ? 1 : 2;
-        List<Span> value;
-        if (primary == 0) {
-            value = numUnit(pct(stats.cpuUsageKnown, stats.cpuUsage), "%", valPx, unitPx);
-        } else if (primary == 1) {
-            value = valueUnit(stats.cpuHz > 0 ? PerfOverlayView.fmtHz(stats.cpuHz) : "\u2014",
-                    valPx, unitPx);
+        List<Span> topRight = showCpuTemp && stats.cpuTempC > 0f
+                ? tempSpans(stats.cpuTempC, subPx, subPx * 0.85f) : null;
+        List<Span> primary;
+        List<Span> secondary = null;
+        if (showCpuUsage) {
+            primary = listOf(span(stats.cpuUsageKnown ? stats.cpuUsage + "%" : "\u2014", COL_VALUE, valPx));
+            if (showCpuClock && stats.cpuHz > 0) {
+                secondary = listOf(span(PerfOverlayView.fmtHz(stats.cpuHz), COL_SUB, subPx));
+            }
+        } else if (showCpuClock) {
+            primary = listOf(span(stats.cpuHz > 0 ? PerfOverlayView.fmtHz(stats.cpuHz) : "\u2014", COL_VALUE, valPx));
         } else {
-            value = tempSpans(stats.cpuTempC, valPx, unitPx);
-            if (value.isEmpty()) value = listOf(span("\u2014", COL_DIM, valPx));
-        }
-        List<Span> detail = new ArrayList<>();
-        if (primary != 2 && showCpuTemp && stats.cpuTempC > 0f) {
-            detail.addAll(tempSpans(stats.cpuTempC, detailPx, detailPx * 0.78f));
-        }
-        if (primary != 1 && showCpuClock) {
-            if (!detail.isEmpty()) detail.add(span("  \u00b7  ", COL_DIM, detailPx));
-            detail.addAll(valueUnit(stats.cpuHz > 0 ? PerfOverlayView.fmtHz(stats.cpuHz) : "\u2014",
-                    detailPx, detailPx * 0.78f));
-        }
-        if (primary != 0 && showCpuUsage) {
-            if (!detail.isEmpty()) detail.add(span("  \u00b7  ", COL_DIM, detailPx));
-            detail.addAll(numUnit(pct(stats.cpuUsageKnown, stats.cpuUsage), "%",
-                    detailPx, detailPx * 0.78f));
+            primary = topRight != null ? tempSpans(stats.cpuTempC, valPx, valPx * 0.8f)
+                    : listOf(span("\u2014", COL_DIM, valPx));
+            topRight = null;
         }
         float level = showCpuUsage && stats.cpuUsageKnown
                 ? Math.max(0f, Math.min(1f, stats.cpuUsage / 100f)) : -1f;
-        modules.add(new Module("CPU", COL_CPU, value,
-                detail.isEmpty() ? null : detail, level));
+        out.add(new TileModule("CPU", COL_CPU, topRight, primary, secondary, level));
     }
 
-    private void addGpuModule(List<Module> modules, float valPx, float unitPx, float detailPx) {
+    private void addGpuTile(List<TileModule> out, float valPx, float subPx) {
         if (!showGpuTemp && !showGpuClock && !showGpuUsage) return;
-        int primary = showGpuUsage ? 0 : showGpuClock ? 1 : 2;
-        List<Span> value;
-        if (primary == 0) {
-            value = numUnit(pct(stats.gpuUsageKnown, stats.gpuUsage), "%", valPx, unitPx);
-        } else if (primary == 1) {
-            value = valueUnit(stats.gpuHz > 0 ? PerfOverlayView.fmtHz(stats.gpuHz) : "\u2014",
-                    valPx, unitPx);
+        List<Span> topRight = showGpuTemp && stats.gpuTempC > 0f
+                ? tempSpans(stats.gpuTempC, subPx, subPx * 0.85f) : null;
+        List<Span> primary;
+        List<Span> secondary = null;
+        if (showGpuUsage) {
+            primary = listOf(span(stats.gpuUsageKnown ? stats.gpuUsage + "%" : "\u2014", COL_VALUE, valPx));
+            if (showGpuClock && stats.gpuHz > 0) {
+                secondary = listOf(span(PerfOverlayView.fmtHz(stats.gpuHz), COL_SUB, subPx));
+            }
+        } else if (showGpuClock) {
+            primary = listOf(span(stats.gpuHz > 0 ? PerfOverlayView.fmtHz(stats.gpuHz) : "\u2014", COL_VALUE, valPx));
         } else {
-            value = tempSpans(stats.gpuTempC, valPx, unitPx);
-            if (value.isEmpty()) value = listOf(span("\u2014", COL_DIM, valPx));
-        }
-        List<Span> detail = new ArrayList<>();
-        if (primary != 2 && showGpuTemp && stats.gpuTempC > 0f) {
-            detail.addAll(tempSpans(stats.gpuTempC, detailPx, detailPx * 0.78f));
-        }
-        if (primary != 1 && showGpuClock) {
-            if (!detail.isEmpty()) detail.add(span("  \u00b7  ", COL_DIM, detailPx));
-            detail.addAll(valueUnit(stats.gpuHz > 0 ? PerfOverlayView.fmtHz(stats.gpuHz) : "\u2014",
-                    detailPx, detailPx * 0.78f));
-        }
-        if (primary != 0 && showGpuUsage) {
-            if (!detail.isEmpty()) detail.add(span("  \u00b7  ", COL_DIM, detailPx));
-            detail.addAll(numUnit(pct(stats.gpuUsageKnown, stats.gpuUsage), "%",
-                    detailPx, detailPx * 0.78f));
+            primary = topRight != null ? tempSpans(stats.gpuTempC, valPx, valPx * 0.8f)
+                    : listOf(span("\u2014", COL_DIM, valPx));
+            topRight = null;
         }
         float level = showGpuUsage && stats.gpuUsageKnown
                 ? Math.max(0f, Math.min(1f, stats.gpuUsage / 100f)) : -1f;
-        modules.add(new Module("GPU", COL_GPU, value,
-                detail.isEmpty() ? null : detail, level));
-    }
-
-    private static List<Span> listOf(Span... spans) {
-        List<Span> out = new ArrayList<>();
-        for (Span s : spans) out.add(s);
-        return out;
+        out.add(new TileModule("GPU", COL_GPU, topRight, primary, secondary, level));
     }
 
     // ------------------------------------------------------------------
@@ -720,47 +953,101 @@ final class FusionHudRenderer {
     void draw(Canvas canvas, int viewW, int viewH) {
         if (dirty) rebuild();
         if (contentW <= 0f || contentH <= 0f) return;
-        float radius = sp(14f);
-        int alpha = Math.round(Math.max(0f, Math.min(1f, opacity)) * 255f);
-        int topAlpha = Math.round(alpha * 0.86f);
+
+        float radius = sp(horizontal ? 14f : 18f);
+        int alpha = Math.round(Math.max(0f, Math.min(1f, opacity)) * 238f);
+        int topAlpha = Math.round(alpha * 0.90f);
+        bgPaint.setAlpha(255);
         bgPaint.setShader(new LinearGradient(0f, 0f, 0f, viewH,
-                Color.argb(topAlpha, 0, 0, 0), Color.argb(alpha, 0, 0, 0),
+                Color.argb(topAlpha, 16, 22, 34),
+                Color.argb(alpha, 10, 14, 22),
                 Shader.TileMode.CLAMP));
         canvas.drawRoundRect(0f, 0f, viewW, viewH, radius, radius, bgPaint);
         bgPaint.setShader(null);
 
         if (outline) {
-            strokePaint.setStrokeWidth(sp(1.4f));
-            strokePaint.setColor(accent & 0x99FFFFFF);
-            float h = sp(0.7f);
+            strokePaint.setStrokeWidth(sp(1.1f));
+            strokePaint.setColor(Color.argb(Math.max(24, Math.round(48 * opacity)), 255, 255, 255));
+            float h = sp(0.6f);
             canvas.drawRoundRect(h, h, viewW - h, viewH - h, radius, radius, strokePaint);
         }
-        dividerPaint.setColor(Color.argb(Math.max(16, Math.min(64,
-                Math.round(28 * opacity))), 255, 255, 255));
+
+        float offX = Math.max(0f, (viewW - contentW) / 2f);
+        float offY = Math.max(0f, (viewH - contentH) / 2f);
+        int save = canvas.save();
+        canvas.translate(offX, offY);
+
+        // Sub-cards, hero box, and preset pill
+        for (RoundBox box : boxes) {
+            if ((box.fill >>> 24) != 0) {
+                bgPaint.setColor(box.fill);
+                canvas.drawRoundRect(box.rect, box.radius, box.radius, bgPaint);
+            }
+            if ((box.stroke >>> 24) != 0 && box.strokeW > 0f) {
+                strokePaint.setStrokeWidth(box.strokeW);
+                strokePaint.setColor(box.stroke);
+                canvas.drawRoundRect(box.rect, box.radius, box.radius, strokePaint);
+            }
+        }
+
+        // Vertical / horizontal hairlines
+        dividerPaint.setColor(Color.argb(Math.max(18, Math.min(56,
+                Math.round(34 * opacity))), 255, 255, 255));
         for (RectF rect : dividers) {
             canvas.drawRect(rect, dividerPaint);
         }
-        barPaint.setColor(Color.argb(Math.max(18, Math.min(64,
-                Math.round(34 * opacity))), 255, 255, 255));
+
+        // Micro load bars
+        barPaint.setColor(Color.argb(Math.max(18, Math.min(56,
+                Math.round(32 * opacity))), 255, 255, 255));
         for (RectF rect : barTracks) {
-            canvas.drawRoundRect(rect, sp(2.5f), sp(2.5f), barPaint);
+            canvas.drawRoundRect(rect, sp(2f), sp(2f), barPaint);
         }
         for (int i = 0; i < barFills.size(); i++) {
             barPaint.setColor(barColors.get(i));
             canvas.drawRoundRect(barFills.get(i), sp(2f), sp(2f), barPaint);
         }
+
+        // Glowing colored dots
+        for (Dot d : dots) {
+            int glowCol = (blend(d.color) & 0x00FFFFFF) | 0x44000000;
+            barPaint.setColor(glowCol);
+            canvas.drawCircle(d.cx, d.cy, d.r * 1.9f, barPaint);
+            barPaint.setColor(blend(d.color));
+            canvas.drawCircle(d.cx, d.cy, d.r, barPaint);
+        }
+
+        // Text glyphs
         for (Glyph g : glyphs) {
             drawPaint.setTextSize(g.size);
             drawPaint.setColor(g.color);
             canvas.drawText(g.text, g.x, g.baseline, drawPaint);
         }
+
         if (graphRect != null) drawGraph(canvas, graphRect);
+
+        canvas.restoreToCount(save);
+
+        // Lock icon or bottom-right diagonal resize grip
         if (locked) {
-            float px = sp(12f);
+            float px = sp(11f);
             drawPaint.setTextSize(px);
             drawPaint.setColor(COL_LOCK);
-            canvas.drawText("\uD83D\uDD12", Math.max(sp(4f), viewW - sp(20f)), sp(15f), drawPaint);
+            canvas.drawText("\uD83D\uDD12", Math.max(sp(4f), viewW - sp(18f)),
+                    horizontal ? viewH / 2f + px * 0.35f : sp(17f), drawPaint);
+        } else {
+            drawResizeGrip(canvas, viewW, viewH);
         }
+    }
+
+    private void drawResizeGrip(Canvas canvas, int viewW, int viewH) {
+        gripPaint.setStrokeWidth(sp(1.3f));
+        gripPaint.setColor(0x66FFFFFF);
+        float m = sp(5.5f);
+        float s1 = sp(6.5f);
+        float s2 = sp(3.2f);
+        canvas.drawLine(viewW - m - s1, viewH - m, viewW - m, viewH - m - s1, gripPaint);
+        canvas.drawLine(viewW - m - s2, viewH - m, viewW - m, viewH - m - s2, gripPaint);
     }
 
     private void drawGraph(Canvas canvas, RectF rect) {
@@ -783,7 +1070,7 @@ final class FusionHudRenderer {
         }
         if (min == Float.MAX_VALUE) return;
         float span = peak - min;
-        graphPaint.setStrokeWidth(sp(1.25f));
+        graphPaint.setStrokeWidth(sp(1.4f));
         graphPaint.setColor(blend(COL_GRAPH));
         float step = vals.length > 1 ? rect.width() / (vals.length - 1f) : rect.width();
         graphPath.reset();
@@ -811,13 +1098,9 @@ final class FusionHudRenderer {
         graphFillPath.close();
         graphFillPaint.setStyle(Paint.Style.FILL);
         graphFillPaint.setShader(new LinearGradient(0f, rect.top, 0f, rect.bottom,
-                0x245EE08A, 0x005EE08A, Shader.TileMode.CLAMP));
+                0x2A5EE08A, 0x005EE08A, Shader.TileMode.CLAMP));
         canvas.drawPath(graphFillPath, graphFillPaint);
         graphFillPaint.setShader(null);
         canvas.drawPath(graphPath, graphPaint);
-        dividerPaint.setColor(0x18FFFFFF);
-        canvas.drawRect(rect.left, rect.bottom, rect.right,
-                rect.bottom + sp(0.7f), dividerPaint);
     }
-
 }

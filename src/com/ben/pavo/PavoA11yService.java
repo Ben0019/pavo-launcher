@@ -1022,7 +1022,9 @@ public final class PavoA11yService extends AccessibilityService {
         // alive without a foreground service or a persistent notification.
         Prefs fanPrefs = new Prefs(this);
         int fanMode = fanPrefs.fanAppMode();
-        if (FanProfile.isLoopMode(fanMode)) {
+        if (fanPrefs.autoPerfEnabled()) {
+            AutoPerfService.start(this);
+        } else if (FanProfile.isLoopMode(fanMode)) {
             FanControl.start(this);
         }
         ServiceNotifications.cancelPersistent(this);

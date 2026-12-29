@@ -1652,6 +1652,19 @@ public final class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
         }
+        if (prefs.setupDone() && !prefs.defaultWallpapersMigrated()) {
+            int curMode = prefs.wallpaperMode();
+            boolean onOldAurora = curMode == Prefs.MODE_AURORA && prefs.builtinWallpaper().isEmpty();
+            boolean onOldDevice = curMode == Prefs.MODE_DEVICE
+                    && prefs.wallpaperHistoryPath().isEmpty()
+                    && prefs.videoWallpaper().isEmpty()
+                    && !shouldShowLiveWallpaper();
+            if (onOldAurora || onOldDevice) {
+                prefs.setBuiltinWallpaper(Prefs.randomBuiltinWallpaper());
+                prefs.setWallpaperMode(Prefs.MODE_AURORA);
+            }
+            prefs.setDefaultWallpapersMigrated(true);
+        }
         applyWallpaperPresentation();
         ColorTuning.set(prefs.colorSaturation(), prefs.glowStrength());
         if (prefs.panelCalibrationActive()) {
@@ -1673,29 +1686,35 @@ public final class MainActivity extends Activity {
                 DeviceProfile.refreshWithPServer(MainActivity.this);
             }
         }, "device-probe").start();
-        // The tuner services only run when their master switch is on; a fresh
-        // install leaves it off and writes no clock values at all.
-        boolean tunerOn = prefs.tunerServicesEnabled();
-        if (tunerOn && new TuneStore(this).hasOverrides()) PerAppTuneService.start(this);
-        // Keep the saved clock caps applied while HOLD is on: the vendor daemon
-        // restores stock clocks under load otherwise.
-        boolean stockProfile = false;
-        try {
-            TuneConfig globalCfg = new TuneStore(this).global();
-            stockProfile = globalCfg != null && PerfProfiles.STOCK.equals(globalCfg.profile);
-        } catch (Throwable ignored) {
-        }
-        if (tunerOn && prefs.perfHoldEnabled() && !stockProfile) PerfTuneService.start(this);
-        // Re-arm the background fan control after an update, a reboot or a
-        // process kill; otherwise the curve only comes back when Fan Control
-        // is opened by hand. With fan control off the blower stays with Odin.
-        if (prefs.fanControlEnabled()) {
-            if (new FanProfileStore(this).hasOverrides()) {
-                PerAppFanService.start(this);
-            } else if (FanProfile.isLoopMode(prefs.fanAppMode())) {
-                // Only Pavo-controlled modes (presets, HOLD, HIGH) run a loop;
-                // STOCK hands the fan to the system.
-                FanControl.start(this);
+        if (prefs.autoPerfEnabled()) {
+            // Auto performance/fan mode owns clocks and the blower instead of
+            // the manual hold and fan loops.
+            AutoPerfService.start(this);
+        } else {
+            // The tuner services only run when their master switch is on; a fresh
+            // install leaves it off and writes no clock values at all.
+            boolean tunerOn = prefs.tunerServicesEnabled();
+            if (tunerOn && new TuneStore(this).hasOverrides()) PerAppTuneService.start(this);
+            // Keep the saved clock caps applied while HOLD is on: the vendor daemon
+            // restores stock clocks under load otherwise.
+            boolean stockProfile = false;
+            try {
+                TuneConfig globalCfg = new TuneStore(this).global();
+                stockProfile = globalCfg != null && PerfProfiles.STOCK.equals(globalCfg.profile);
+            } catch (Throwable ignored) {
+            }
+            if (tunerOn && prefs.perfHoldEnabled() && !stockProfile) PerfTuneService.start(this);
+            // Re-arm the background fan control after an update, a reboot or a
+            // process kill; otherwise the curve only comes back when Fan Control
+            // is opened by hand. With fan control off the blower stays with Odin.
+            if (prefs.fanControlEnabled()) {
+                if (new FanProfileStore(this).hasOverrides()) {
+                    PerAppFanService.start(this);
+                } else if (FanProfile.isLoopMode(prefs.fanAppMode())) {
+                    // Only Pavo-controlled modes (presets, HOLD, HIGH) run a loop;
+                    // STOCK hands the fan to the system.
+                    FanControl.start(this);
+                }
             }
         }
         // The charge guard lives in a service as well; re-arm it here so an
@@ -1706,7 +1725,8 @@ public final class MainActivity extends Activity {
             // A fresh install should follow the wallpaper already on the
             // device. Do this synchronously so the home view picks it up in
             // this resume, even if Android restored an old backdrop choice.
-            if (prefs.wallpaperMode() != Prefs.MODE_DEVICE) {
+            if (!prefs.setupDone() && prefs.builtinWallpaper().isEmpty()
+                    && prefs.wallpaperMode() != Prefs.MODE_DEVICE) {
                 prefs.setWallpaperMode(Prefs.MODE_DEVICE);
                 if (wallpaper != null) wallpaper.setMode(Prefs.MODE_DEVICE);
             }
@@ -14274,6 +14294,7 @@ public final class MainActivity extends Activity {
             updateAccentFromLiveWallpaper();
         } else {
             wallpaper.setAccentTracking(true);
+            wallpaper.setMode(mode);
             wallpaper.setVisibility(View.VISIBLE);
             root.setBackgroundColor(Color.BLACK);
             window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
@@ -14316,11 +14337,61 @@ public final class MainActivity extends Activity {
     private void activateWallpaperItem(Object item) {
         if (item instanceof LiveWallpaper) {
             openLiveWallpaper(((LiveWallpaper) item).component);
+        } else if (item instanceof BuiltInWallpaper) {
+            applyBuiltinWallpaper(((BuiltInWallpaper) item).asset);
         } else if (item instanceof VideoWallpaper) {
             applyVideoWallpaper(((VideoWallpaper) item).file);
         } else if (item instanceof File) {
             applyWallpaperFile((File) item);
         }
+    }
+
+    private static final class BuiltInWallpaper {
+        final String asset;
+        final String label;
+        BuiltInWallpaper(String asset, String label) {
+            this.asset = asset;
+            this.label = label;
+        }
+    }
+
+    private List<BuiltInWallpaper> builtinWallpapers() {
+        List<BuiltInWallpaper> out = new ArrayList<>();
+        for (int i = 0; i < Prefs.BUILTIN_WALLPAPERS.length; i++) {
+            out.add(new BuiltInWallpaper(
+                    Prefs.BUILTIN_WALLPAPERS[i],
+                    Prefs.BUILTIN_WALLPAPER_LABELS[i]));
+        }
+        return out;
+    }
+
+    private Bitmap builtinWallpaperThumbnail(String asset) {
+        if (asset == null || asset.isEmpty()) return null;
+        java.io.InputStream in = null;
+        try {
+            in = getAssets().open("wallpapers/" + asset);
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = 4;
+            return BitmapFactory.decodeStream(in, null, opts);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void applyBuiltinWallpaper(String asset) {
+        if (asset == null || asset.isEmpty()) return;
+        prefs.setBuiltinWallpaper(asset);
+        prefs.setWallpaperMode(Prefs.MODE_AURORA);
+        if (wallpaper != null) {
+            wallpaper.setMode(Prefs.MODE_AURORA);
+            wallpaper.refreshWallpaper();
+        }
+        applyWallpaperPresentation();
+        LToast.makeText(this, "Wallpaper updated", Toast.LENGTH_SHORT).show();
     }
 
     private void setSystemWallpaper(Bitmap bitmap) {
@@ -14505,8 +14576,10 @@ public final class MainActivity extends Activity {
         card.setFocusable(false);
         final List<File> history = wallpaperHistory();
         final List<LiveWallpaper> live = liveWallpapers();
+        final List<BuiltInWallpaper> builtins = builtinWallpapers();
         final List<VideoWallpaper> videos = videoWallpapers();
         final List<Object> items = new ArrayList<>();
+        items.addAll(builtins);
         items.addAll(live);
         items.addAll(videos);
         items.addAll(history);
@@ -14563,6 +14636,7 @@ public final class MainActivity extends Activity {
         final Runnable refreshItems = new Runnable() {
             @Override public void run() {
                 items.clear();
+                items.addAll(builtins);
                 items.addAll(liveWallpapers());
                 items.addAll(videoWallpapers());
                 items.addAll(wallpaperHistory());
@@ -14575,13 +14649,16 @@ public final class MainActivity extends Activity {
             @Override public long getItemId(int position) { return position; }
             @Override public View getView(int position, View convertView, ViewGroup parent) {
                 Object item = items.get(position);
+                boolean isBuiltin = item instanceof BuiltInWallpaper;
                 boolean isLive = item instanceof LiveWallpaper;
                 boolean isVideo = item instanceof VideoWallpaper;
-                boolean isActive = (isLive && ((LiveWallpaper) item).active)
+                boolean isActive = (isBuiltin && prefs.wallpaperMode() == Prefs.MODE_AURORA
+                        && ((BuiltInWallpaper) item).asset.equals(prefs.builtinWallpaper()))
+                        || (isLive && ((LiveWallpaper) item).active)
                         || (isVideo && prefs.wallpaperMode() == Prefs.MODE_VIDEO
                         && ((VideoWallpaper) item).file.getAbsolutePath()
                         .equals(prefs.videoWallpaper()))
-                        || (!isLive && !isVideo && isActiveHistoryFile((File) item));
+                        || (!isBuiltin && !isLive && !isVideo && isActiveHistoryFile((File) item));
 
                 LinearLayout tile = new LinearLayout(MainActivity.this);
                 tile.setOrientation(LinearLayout.VERTICAL);
@@ -14616,7 +14693,10 @@ public final class MainActivity extends Activity {
                     }
                 });
                 image.setClipToOutline(true);
-                if (isLive) {
+                if (isBuiltin) {
+                    Bitmap thumb = builtinWallpaperThumbnail(((BuiltInWallpaper) item).asset);
+                    if (thumb != null) image.setImageBitmap(thumb);
+                } else if (isLive) {
                     LiveWallpaper liveItem = (LiveWallpaper) item;
                     if (liveItem.thumbnail != null) {
                         image.setImageDrawable(liveItem.thumbnail);
@@ -14640,9 +14720,10 @@ public final class MainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
 
-                if (isLive || isVideo) {
+                if (isBuiltin || isLive || isVideo) {
                     TextView badge = new LTextView(MainActivity.this);
-                    badge.setText(isLive ? "LIVE" : "VIDEO");
+                    badge.setText(isBuiltin ? "Default" : isLive ? "LIVE" : "VIDEO");
+                    if (isBuiltin) badge.setAllCaps(true);
                     badge.setTextColor(0xFF071015);
                     badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f);
                     badge.setLetterSpacing(0.12f);
@@ -14708,7 +14789,7 @@ public final class MainActivity extends Activity {
                 final Runnable longPress = new Runnable() {
                     @Override public void run() {
                         longFired[0] = true;
-                        if (isLive) return;
+                        if (isLive || isBuiltin) return;
                         if (deleteButton[0] != null) {
                             ViewGroup oldParent = (ViewGroup) deleteButton[0].getParent();
                             if (oldParent != null) oldParent.removeView(deleteButton[0]);
@@ -14739,6 +14820,7 @@ public final class MainActivity extends Activity {
                                 if (deleteButton[0] == remove) deleteButton[0] = null;
                                 removeWallpaperItem(selectedItem);
                                 items.clear();
+                                items.addAll(builtins);
                                 items.addAll(live);
                                 items.addAll(videoWallpapers());
                                 items.addAll(wallpaperHistory());

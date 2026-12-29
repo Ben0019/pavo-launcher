@@ -178,9 +178,10 @@ final class ScreenStream {
                 if (colors == null || !running) continue;
                 delivering = true;
                 painted++;
-                if (!RgbActivity.isVisible()) {
-                    listener.onColors(colors[0], colors[1]);
-                }
+                // Keep feeding colours while the RGB app is in front too: the
+                // SCREEN mode is meant to be live in the app, and stopping
+                // updates there left the LEDs dark until the app closed.
+                listener.onColors(colors[0], colors[1]);
             }
         } catch (Throwable ignored) {
         } finally {

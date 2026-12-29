@@ -30,6 +30,7 @@ public final class FanCurveService extends Service {
     private HandlerThread thread;
     private Handler handler;
     private volatile boolean running;
+    private boolean loopStarted;
     private int lastDuty = -1;
     private String lastCurve = "";
     private final FanCurveController controller = new FanCurveController();
@@ -100,6 +101,7 @@ public final class FanCurveService extends Service {
         startForeground(NOTIFICATION_ID, notification(prefs));
         ServiceNotifications.hideLaterIfHosted(this, NOTIFICATION_ID, 7000L);
         if (ACTION_STOP.equals(action)) {
+            loopStarted = false;
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -108,13 +110,15 @@ public final class FanCurveService extends Service {
             // A real off switch: Smart is itself a managed mode that this
             // service drives, so selecting it would just restart the loop on the
             // next launch. Turn Pavo fan control off and hand the fan back.
+            loopStarted = false;
             prefs.setFanControlEnabled(false);
             FanControl.release(this);
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (!prefs.fanControlEnabled()) {
+        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()) {
+            loopStarted = false;
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -123,10 +127,17 @@ public final class FanCurveService extends Service {
         if (!FanProfile.isLoopMode(appMode)) {
             // STOCK (FAN_SMART) hands the fan to the system; retired CURVE
             // migrates to STOCK and never starts this service.
+            loopStarted = false;
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (loopStarted && running) {
+            // A repeated start/update while the service is already driving the
+            // fan must not reset the controller or its warm-up.
+            return START_STICKY;
+        }
+        loopStarted = true;
         startedAt = SystemClock.uptimeMillis();
         FanWatchdog.arm(this);
         lastDuty = -1;
@@ -149,9 +160,19 @@ public final class FanCurveService extends Service {
         public void run() {
             if (!running) return;
             Prefs prefs = new Prefs(FanCurveService.this);
+            if (prefs.autoPerfEnabled()) {
+                running = false;
+                loopStarted = false;
+                stopForeground(true);
+                stopSelf();
+                return;
+            }
             if (!prefs.fanControlEnabled()) {
                 running = false;
-                FanWatchdog.disarm(FanCurveService.this);
+                loopStarted = false;
+                if (!FanEngine.isRunning() && !PerAppFanService.isRunning()) {
+                    FanWatchdog.disarm(FanCurveService.this);
+                }
                 try { stopForeground(true); } catch (Throwable ignored) {}
                 stopSelf();
                 return;
@@ -270,27 +291,35 @@ public final class FanCurveService extends Service {
     public void onDestroy() {
         active = false;
         running = false;
+        loopStarted = false;
         // Hand the blower back to the firmware curve on the way out, unless the
         // accessibility engine took over the loop or the user picked a mode
         // (OFF/LOW/MANUAL) that is applied separately.
         final Context app = getApplicationContext();
-        // The watchdog stays armed when the accessibility engine took over.
-        if (!FanEngine.isRunning()) FanWatchdog.disarm(app);
+        // The watchdog stays armed when another Pavo loop took over.
+        if (!FanEngine.isRunning() && !PerAppFanService.isRunning()
+                && !new Prefs(app).autoPerfEnabled()) {
+            FanWatchdog.disarm(app);
+        }
         Prefs prefs = new Prefs(app);
         int selected = prefs.fanAppMode();
         boolean managed = FanProfile.isLoopMode(selected);
-        if (managed && prefs.fanControlEnabled() && !FanEngine.isRunning()) {
+        if (managed && prefs.fanControlEnabled() && !FanEngine.isRunning()
+                && !PerAppFanService.isRunning()) {
             new Thread(new Runnable() {
                 @Override
                 public void run() {
                     try {
-                        Thread.sleep(250L);
+                        Thread.sleep(500L);
                     } catch (InterruptedException ignored) {
                         Thread.currentThread().interrupt();
                         return;
                     }
                     // A new host may have taken over; don't clobber its duty.
-                    if (FanEngine.isRunning() || PerAppFanService.isRunning()) return;
+                    if (FanEngine.isRunning() || FanCurveService.isActive()
+                            || PerAppFanService.isRunning()
+                            || new Prefs(app).autoPerfEnabled()
+                            || ExternalTuner.ownsFan(app)) return;
                     PerfTuner.releaseFanToFirmware(app);
                 }
             }, "PavoFanRelease").start();

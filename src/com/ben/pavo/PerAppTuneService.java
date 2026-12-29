@@ -105,7 +105,7 @@ public final class PerAppTuneService extends Service {
             stopAndRestoreGlobal();
             return START_NOT_STICKY;
         }
-        if (!prefs.tunerServicesEnabled()) {
+        if (!prefs.tunerServicesEnabled() || prefs.autoPerfEnabled()) {
             if (ServiceNotifications.needsForeground(intent)) {
                 startForeground(NOTIFICATION_ID, notification("Tuner services are off"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
@@ -176,7 +176,7 @@ public final class PerAppTuneService extends Service {
 
     /** @return true when the service should stop. */
     private boolean processOnce() {
-        if (!prefs.tunerServicesEnabled()) return true;
+        if (!prefs.tunerServicesEnabled() || prefs.autoPerfEnabled()) return true;
         if (!store.hasOverrides()) {
             applyGlobalOnce();
             return true;
@@ -258,7 +258,21 @@ public final class PerAppTuneService extends Service {
             if (!stockReleased) {
                 stockReleased = true;
                 if (!nodesPrepared && PerfTuner.prepare()) nodesPrepared = true;
-                PerfTuner.releaseClocksToSystem(this);
+                // Stop the clock hold before releasing, otherwise its next tick
+                // immediately re-applies the previous caps over the stock state.
+                prefs.clearTuneTargets();
+                PerfTuneService.disable(this);
+                for (int i = 0; i < 20 && PerfTuneService.isRunning(); i++) {
+                    try {
+                        Thread.sleep(25L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        return true;
+                    }
+                }
+                if (!ExternalTuner.ownsClocks(this)) {
+                    PerfTuner.releaseClocksToSystem(this);
+                }
             }
             return true;
         }

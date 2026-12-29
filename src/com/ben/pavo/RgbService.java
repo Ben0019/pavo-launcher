@@ -65,6 +65,8 @@ public final class RgbService extends Service {
     private long lastStreamAttempt;
     private int panelBrightness = 255;
     private long lastPanelBrightnessAt;
+    private int lastOutLeft;
+    private int lastOutRight;
     private final AmbientSpring leftSpring = new AmbientSpring();
     private final AmbientSpring rightSpring = new AmbientSpring();
     private final ScreenStream.Listener streamListener =
@@ -84,6 +86,7 @@ public final class RgbService extends Service {
                 }
             };
     private volatile boolean ambientSampling;
+    private volatile boolean streamStarting;
     private int brightness = 50;
     private int speed = 100;
     private long leftStart;
@@ -339,6 +342,8 @@ public final class RgbService extends Service {
 
         if (!leftOn && !rightOn) {
             ScreenStream.stop();
+            lastOutLeft = 0;
+            lastOutRight = 0;
             RgbControl.off();
             previewActive = false;
             previewColor = 0;
@@ -350,6 +355,8 @@ public final class RgbService extends Service {
         }
         if (!isAnimated(leftMode) && !isAnimated(rightMode)) {
             ScreenStream.stop();
+            lastOutLeft = leftOn ? leftColor : 0;
+            lastOutRight = rightOn ? rightColor : 0;
             RgbControl.applyStaticLR(leftColor, rightColor, brightness, leftOn, rightOn);
             previewActive = false;
             previewColor = RgbControl.scaledColor(leftColor, 1f, brightness);
@@ -369,16 +376,19 @@ public final class RgbService extends Service {
         if ((leftMode == RgbControl.MODE_SCREEN || rightMode == RgbControl.MODE_SCREEN)
                 && (anyChanged || !started)) {
             if (leftMode == RgbControl.MODE_SCREEN) {
-                // Fade in from the previous screen colour rather than from
-                // the unrelated static colour chosen for the stick.
-                ambientLeft = 0xFF000000;
+                // Start from the colour already on the ring instead of
+                // black. The first screen sample takes ~130 ms, and blanking
+                // the LEDs while waiting made SCREEN start with a blink.
+                int seed = lastOutLeft;
+                ambientLeft = seed != 0 ? (0xFF000000 | seed) : 0xFF000000;
                 ambientTargetLeft = 0;
-                leftSpring.snap(0xFF000000);
+                leftSpring.snap(ambientLeft);
             }
             if (rightMode == RgbControl.MODE_SCREEN) {
-                ambientRight = 0xFF000000;
+                int seed = lastOutRight;
+                ambientRight = seed != 0 ? (0xFF000000 | seed) : 0xFF000000;
                 ambientTargetRight = 0;
-                rightSpring.snap(0xFF000000);
+                rightSpring.snap(ambientRight);
             }
             lastAmbientSample = 0L;
             lastAmbientTick = 0L;
@@ -459,11 +469,31 @@ public final class RgbService extends Service {
 
             if (leftMode == RgbControl.MODE_SCREEN
                     || rightMode == RgbControl.MODE_SCREEN) {
-                if (!ScreenStream.isActive()
+                if (!ScreenStream.isActive() && !streamStarting
                         && now - lastStreamAttempt >= 5000L) {
                     lastStreamAttempt = now;
-                    ScreenStream.start(
-                            getApplicationContext(), streamListener);
+                    streamStarting = true;
+                    // PServer.exec() can block for a moment while the
+                    // screenrecord helper starts. Never do that on the control
+                    // loop: it delayed the first duty write and left the LEDs
+                    // showing the previous colour for about a second.
+                    final Context app = getApplicationContext();
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            ScreenStream.start(app, streamListener);
+                            if (handler != null) {
+                                handler.post(new Runnable() {
+                                    @Override public void run() {
+                                        streamStarting = false;
+                                        if (!running || (leftMode != RgbControl.MODE_SCREEN
+                                                && rightMode != RgbControl.MODE_SCREEN)) {
+                                            ScreenStream.stop();
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }, "rgb-stream-start").start();
                 }
                 sampleAmbient(now);
                 blendAmbient();
@@ -526,6 +556,8 @@ public final class RgbService extends Service {
             previewColor = litLeft;
             previewColorRight = litRight;
             previewActive = true;
+            lastOutLeft = leftMode == RgbControl.MODE_OFF ? 0 : outLeft;
+            lastOutRight = rightMode == RgbControl.MODE_OFF ? 0 : outRight;
             boolean leftOn = leftMode != RgbControl.MODE_OFF;
             boolean rightOn = rightMode != RgbControl.MODE_OFF;
             // Re-assert the enable with every frame: the panel/vendor wake
@@ -654,7 +686,7 @@ public final class RgbService extends Service {
     }
 
     private void sampleAmbient(long now) {
-        if (ScreenStream.isActive() || RgbActivity.isVisible()
+        if (ScreenStream.isActive()
                 || ambientSampling || now < ambientSettleUntil
                 || now - lastAmbientSample < 200L) return;
         lastAmbientSample = now;

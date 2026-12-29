@@ -151,6 +151,15 @@ final class PerfTuner {
         return s;
     }
 
+    /** Clock-only state for the Auto controller (temperatures are read separately). */
+    static State readStateClocks() {
+        State s = new State();
+        readCpus(s);
+        s.gpu = readGpu();
+        s.root = Root.isReady();
+        return s;
+    }
+
     static float[] temperatures() {
         State s = new State();
         readTemps(s);
@@ -705,22 +714,40 @@ final class PerfTuner {
     static boolean applyModeClocks(Context context, int mode) {
         if (context == null) return false;
         Context app = context.getApplicationContext();
+        Prefs prefs = new Prefs(app);
+        // Presets are underclocks that belong to the user, not to the firmware
+        // mode. Re-assert the targets currently held (per-app targets win over
+        // the global config) so a mode switch neither undoes the cap nor
+        // replaces an active per-app profile with the global one.
+        int p0Max = prefs.tuneP0Max();
+        int p0Min = prefs.tuneP0Min();
+        int p6Max = prefs.tuneP6Max();
+        int p6Min = prefs.tuneP6Min();
+        int gpuMax = prefs.tuneGpuMax();
+        int gpuMin = prefs.tuneGpuMin();
+        String p0Gov = prefs.tuneP0Gov();
+        String p6Gov = prefs.tuneP6Gov();
+        if (p0Max <= 0 || p6Max <= 0 || gpuMax <= 0) {
+            TuneConfig cfg = new TuneStore(app).global();
+            if (cfg == null || cfg.p0Max <= 0 || cfg.p6Max <= 0 || cfg.gpuMax <= 0) {
+                return false;
+            }
+            p0Max = cfg.p0Max;
+            p0Min = cfg.p0Min;
+            p6Max = cfg.p6Max;
+            p6Min = cfg.p6Min;
+            gpuMax = cfg.gpuMax;
+            gpuMin = cfg.gpuMin;
+            p0Gov = cfg.p0Gov;
+            p6Gov = cfg.p6Gov;
+            prefs.setTuneTargets(p0Max, p0Min, p0Gov, p6Max, p6Min, p6Gov, gpuMax, gpuMin);
+        }
         State s = readStateForHold(app);
         if (s == null || s.efficiency == null || s.performance == null) return false;
-        // Presets are underclocks that belong to the user, not to the firmware
-        // mode. Re-assert the stored profile so a mode switch cannot undo it.
-        TuneConfig cfg = new TuneStore(app).global();
-        if (cfg == null || cfg.p0Max <= 0 || cfg.p6Max <= 0) return false;
-        setCpu(s.efficiency, cfg.p0Max, cfg.p0Min, cfg.p0Gov);
-        setCpu(s.performance, cfg.p6Max, cfg.p6Min, cfg.p6Gov);
-        if (s.gpu != null) setGpu(s.gpu, cfg.gpuMax, cfg.gpuMin);
-        Prefs prefs = new Prefs(app);
-        prefs.setTuneTargets(cfg.p0Max, cfg.p0Min, cfg.p0Gov,
-                cfg.p6Max, cfg.p6Min, cfg.p6Gov, cfg.gpuMax, cfg.gpuMin);
+        setCpu(s.efficiency, p0Max, p0Min, p0Gov);
+        setCpu(s.performance, p6Max, p6Min, p6Gov);
+        if (s.gpu != null) setGpu(s.gpu, gpuMax, gpuMin);
         prefs.setHoldMode(mode);
-        cfg.performanceMode = mode;
-        new TuneStore(app).setGlobal(cfg);
-        if (prefs.perfHoldEnabled()) PerfTuneService.start(app);
         return true;
     }
 
@@ -749,6 +776,15 @@ final class PerfTuner {
     /** Fix a fan/performance pairing the firmware tile cannot render. */
     static void repairFanMode(android.content.Context context) {
         if (context == null) return;
+        if (new Prefs(context).autoPerfEnabled()) return;
+        // Never rewrite the mode of a fan loop Pavo is actively driving. In
+        // particular the MANUAL fallback (fan_mode=6) is valid while the loop
+        // runs and rewriting it to SMART restarts the vendor curve underneath.
+        if (new Prefs(context).fanControlEnabled()
+                && (FanEngine.isRunning() || FanCurveService.isActive()
+                        || PerAppFanService.isRunning())) {
+            return;
+        }
         try {
             android.content.ContentResolver cr = context.getContentResolver();
             int performance = android.provider.Settings.System.getInt(
@@ -874,6 +910,19 @@ final class PerfTuner {
             int live = fanPercent(context);
             return live < 0 || Math.abs(live - dutyPercent) > 2;
         }
+        // The vendor provider writes the duty node directly and leaves
+        // fan_mode=4 (SMART), so a settings-mode check returned true on every
+        // steady tick and rewrote the duty every 500 ms. Compare the real duty
+        // node first; fall back to the settings pair only when it is unreadable.
+        int live = fanPercent(context);
+        if (live >= 0) {
+            if (Math.abs(live - dutyPercent) > 2) return true;
+            if (fanMode(context) == FAN_MANUAL) {
+                int speed = fanSpeed(context);
+                return speed >= 0 && speed != dutyPercent * 500;
+            }
+            return false;
+        }
         if (fanMode(context) != FAN_MANUAL) return true;
         int speed = fanSpeed(context);
         return speed >= 0 && speed != dutyPercent * 500;
@@ -942,6 +991,41 @@ final class PerfTuner {
         }
     }
 
+    private static long msmFloorReadAt;
+    private static int[] msmFloorCache;
+
+    /**
+     * Some stock kernels enforce a CPU minimum with msm_performance's freq QoS
+     * request. Writing scaling_min_freq below that floor silently loses, so
+     * treating the floor as drift made the hold loop rewrite every tick forever.
+     */
+    private static int msmMinFloor(int cpu) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (msmFloorCache == null || now - msmFloorReadAt >= 3000L) {
+            msmFloorReadAt = now;
+            int[] floors = new int[8];
+            try (BufferedReader r = new BufferedReader(new FileReader(
+                    "/sys/kernel/msm_performance/parameters/cpu_min_freq"))) {
+                String line = r.readLine();
+                if (line != null) {
+                    for (String token : line.trim().split("\\s+")) {
+                        int colon = token.indexOf(':');
+                        if (colon <= 0) continue;
+                        try {
+                            int c = Integer.parseInt(token.substring(0, colon));
+                            int v = Integer.parseInt(token.substring(colon + 1));
+                            if (c >= 0 && c < floors.length && v > 0) floors[c] = v;
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            msmFloorCache = floors;
+        }
+        return cpu >= 0 && cpu < msmFloorCache.length ? msmFloorCache[cpu] : 0;
+    }
+
     /**
      * True when the vendor (or another writer) pushed a cap or a minimum back
      * up. A static preset only needs to rewrite the nodes while they differ,
@@ -960,10 +1044,18 @@ final class PerfTuner {
             String liveGov = readWordQuiet(cpuPath(c) + "/scaling_governor");
             if (liveGov != null && !governor.equals(liveGov)) return true;
         }
+        // The vendor also lifts per-core max nodes independently of the policy.
         for (int cpu : c.cpus) {
+            int liveMaxCore = readIntQuiet("/sys/devices/system/cpu/cpu" + cpu
+                    + "/cpufreq/scaling_max_freq");
+            if (liveMaxCore > 0 && liveMaxCore > wantMax) return true;
+        }
+        for (int cpu : c.cpus) {
+            int floor = msmMinFloor(cpu);
+            int effectiveMin = Math.max(wantMin, floor);
             int liveMin = readIntQuiet("/sys/devices/system/cpu/cpu" + cpu
                     + "/cpufreq/scaling_min_freq");
-            if (liveMin > wantMin) return true;
+            if (liveMin > effectiveMin) return true;
         }
         return false;
     }
@@ -984,6 +1076,14 @@ final class PerfTuner {
         String dir = p.kgsl ? base + "/devfreq" : base;
         int liveMax = readIntQuiet(dir + "/max_freq");
         if (liveMax > 0 && liveMax > wantMax) return true;
+        if (p.kgsl) {
+            int maxGpuClk = readIntQuiet(base + "/max_gpuclk");
+            if (maxGpuClk > 0 && maxGpuClk > wantMax) return true;
+            if (new java.io.File("/sys/kernel/gpu/gpu_max_clock").exists()) {
+                int vendorMax = readIntQuiet("/sys/kernel/gpu/gpu_max_clock");
+                if (vendorMax > 0 && vendorMax * 1_000_000L > wantMax) return true;
+            }
+        }
         int liveMin = readIntQuiet(dir + "/min_freq");
         return liveMin > wantMin;
     }
@@ -1056,6 +1156,7 @@ final class PerfTuner {
         private static BufferedWriter writer;
         private static volatile boolean ready;
         private static volatile boolean checked;
+        private static volatile long checkedAt;
         private static volatile int mode; // 1 PServer, 2 root shell
         private static final Object LOCK = new Object();
 
@@ -1076,6 +1177,7 @@ final class PerfTuner {
         static void resetCheck() {
             synchronized (LOCK) {
                 checked = false;
+                checkedAt = 0L;
                 ready = false;
                 mode = 0;
                 PServer.reset();
@@ -1085,8 +1187,13 @@ final class PerfTuner {
         /** PServer is preferred; PServer falls back to a verified root shell. */
         static boolean ensure() {
             synchronized (LOCK) {
-                if (checked) return ready;
+                if (ready) return true;
+                long now = android.os.SystemClock.uptimeMillis();
+                // A transient failure at boot/process start must not disable
+                // privileged setup for the rest of the process lifetime.
+                if (checked && now - checkedAt < 5000L) return false;
                 checked = true;
+                checkedAt = now;
                 ready = PServer.available();
                 mode = ready ? 1 : 0;
                 return ready;

@@ -86,178 +86,8 @@ final class PerfOverlayView extends LinearLayout {
         setOrientation(VERTICAL);
         setWillNotDraw(false);
         setClickable(false);
-        if (!horizontal) {
-            corner = dp(22);
-            initFusion(c);
-            return;
-        }
-        stackedBox = new LinearLayout(c);
-        stackedBox.setOrientation(VERTICAL);
-        addView(stackedBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        compactBox = new WrapLayout(c, (int) dp(6f), (int) dp(4f));
-        addView(compactBox, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        compactBox.setVisibility(GONE);
-        setClipChildren(false);
-        setPadding(dp(16), dp(12), dp(16), dp(13));
-        corner = dp(22);
-        if (frostNoise == null) frostNoise = makeFrostNoise();
-        noisePaint.setAlpha(13);
-
-        LinearLayout header = new LinearLayout(c);
-        header.setOrientation(HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        titleView = label(presetName(), 11f, presetColor());
-        TextView title = titleView;
-        title.setLetterSpacing(0.10f);
-        title.setTypeface(Fonts.uiMedium());
-        title.setPadding(dp(9), dp(3), dp(9), dp(3));
-        stylePresetChip();
-        header.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        View headerSpacer = new View(c);
-        header.addView(headerSpacer, new LinearLayout.LayoutParams(
-                0, 1, 1f));
-
-        lockIcon = text("🔒", 12.5f, 0xFFFFD27F, false);
-        lockIcon.setPadding(dp(4), 0, dp(6), 0);
-        lockIcon.setContentDescription("Overlay locked");
-        lockIcon.setVisibility(View.GONE);
-        header.addView(lockIcon);
-
-        battery = text("--%", 12f, TEXT, true);
-        battery.setPadding(dp(8), dp(3), dp(8), dp(3));
-        battery.setBackground(Ui.rounded(0x22FFFFFF, dp(9)));
-        header.addView(battery);
-
-        headerRow = header;
-        stackedBox.addView(header, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        cpuRow = metricRow();
-        addMetricLabel(cpuRow, Loc.s(getContext(), "CPU"));
-        cpuTemp = metricValue(Gravity.START);
-        cpuClock = metricValue(Gravity.START);
-        cpuUsage = metricValue(Gravity.END);
-        cpuTemp.setMinWidth(dp(38));
-        cpuClock.setMinWidth(dp(62));
-        cpuUsage.setMinWidth(dp(42));
-        cpuRow.addView(cpuTemp, cell());
-        cpuRow.addView(cpuClock, cell());
-        cpuRow.addView(cpuUsage, cell());
-        stackedBox.addView(cpuRow, rowParams(10));
-
-        gpuRow = metricRow();
-        addMetricLabel(gpuRow, Loc.s(getContext(), "GPU"));
-        gpuTemp = metricValue(Gravity.START);
-        gpuClock = metricValue(Gravity.START);
-        gpuUsage = metricValue(Gravity.END);
-        gpuTemp.setMinWidth(dp(38));
-        gpuClock.setMinWidth(dp(62));
-        gpuUsage.setMinWidth(dp(42));
-        gpuRow.addView(gpuTemp, cell());
-        gpuRow.addView(gpuClock, cell());
-        gpuRow.addView(gpuUsage, cell());
-        stackedBox.addView(gpuRow, rowParams(4));
-
-        ramRow = metricRow();
-        addMetricLabel(ramRow, "RAM");
-        ramUsage = metricValue(Gravity.START);
-        ramAmount = metricValue(Gravity.END);
-        ramUsage.setMinWidth(dp(54));
-        ramAmount.setMinWidth(dp(58));
-        ramRow.addView(ramUsage, cell());
-        ramRow.addView(ramAmount, cell());
-        stackedBox.addView(ramRow, rowParams(4));
-
-        battRow = metricRow();
-        addMetricLabel(battRow, "BATT");
-        battTemp = metricValue(Gravity.START);
-        battPower = metricValue(Gravity.END);
-        battTemp.setMinWidth(dp(38));
-        battPower.setMinWidth(dp(56));
-        battRow.addView(battTemp, cell());
-        battRow.addView(battPower, cell());
-        stackedBox.addView(battRow, rowParams(4));
-
-        fanRow = metricRow();
-        addMetricLabel(fanRow, "FAN");
-        fanDuty = metricValue(Gravity.START);
-        fanDuty.setMinWidth(dp(38));
-        fanRow.addView(fanDuty, cell());
-        stackedBox.addView(fanRow, rowParams(4));
-
-        fpsBlock = new LinearLayout(c);
-        fpsBlock.setOrientation(VERTICAL);
-        fpsRow = metricRow();
-        fpsLabel = addMetricLabel(fpsRow, "FPS");
-        fpsLabel.setVisibility(View.GONE);
-        fpsValue = text("--", 22f, TEXT, true);
-        fpsValue.setGravity(Gravity.CENTER_VERTICAL);
-        fpsValue.setMinWidth(dp(56));
-        fpsRow.addView(fpsValue, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView fpsUnit = label("fps", 9.5f, MUTED);
-        fpsUnit.setPadding(dp(5), 0, 0, 0);
-        fpsRow.addView(fpsUnit);
-        fpsBlock.addView(fpsRow);
-        graph = new FpsGraphView(c);
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
-        glp.topMargin = dp(5);
-        fpsBlock.addView(graph, glp);
-        stackedBox.addView(fpsBlock, rowParams(10));
-
-        coresBox = new LinearLayout(c);
-        coresBox.setOrientation(VERTICAL);
-        TextView coresLabel = label("CORES", 9.5f, MUTED);
-        coresLabel.setLetterSpacing(0.16f);
-        coresLabel.setTypeface(Fonts.uiMedium());
-        coresBox.addView(coresLabel, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        for (int r = 0; r < 4; r++) {
-            LinearLayout row = new LinearLayout(c);
-            row.setOrientation(HORIZONTAL);
-            for (int col = 0; col < 2; col++) {
-                int index = r * 2 + col;
-                CoreView cv = new CoreView(c, index);
-                cores[index] = cv;
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        0, dp(22), 1f);
-                if (col == 0) lp.rightMargin = dp(8);
-                row.addView(cv, lp);
-            }
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.topMargin = dp(3);
-            coresBox.addView(row, rlp);
-        }
-        stackedBox.addView(coresBox, rowParams(10));
-        coresBox.setVisibility(View.GONE);
-
-        editDoneBar = text("DONE", 11f, 0xFF061015, false);
-        editDoneBar.setGravity(Gravity.CENTER);
-        editDoneBar.setSingleLine(true);
-        editDoneBar.setTypeface(Fonts.uiMedium());
-        editDoneBar.setPadding(dp(8), dp(7), dp(8), dp(7));
-        editDoneBar.setBackground(Ui.rounded(accent, dp(9)));
-        editDoneBar.setContentDescription("Finish moving and resizing the overlay");
-        editDoneBar.setVisibility(View.GONE);
-        editDoneBar.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (editDoneAction != null) editDoneAction.run();
-            }
-        });
-        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        doneLp.topMargin = dp(6);
-        addView(editDoneBar, doneLp);
-
-        if (!horizontal) buildCompactChips();
-        if (horizontal) buildHorizontalStrip(c);
+        corner = dp(horizontal ? 16 : 20);
+        initFusion(c, horizontal);
     }
 
     /** One row of text: measured as a single line, so it always fits and resizes. */
@@ -405,7 +235,9 @@ final class PerfOverlayView extends LinearLayout {
         if (p.perfFan()) {
             if (any) stripSep(b);
             appendLocked(b, "FAN ", MUTED);
-            String mode = FanProfile.activeLabel(getContext());
+            String mode = p.autoPerfEnabled()
+                    ? AutoPerfMode.fanBiasLabel(getContext(), p.autoPerfFanBias())
+                    : FanProfile.activeLabel(getContext());
             if (mode != null && !mode.isEmpty()) appendLocked(b, mode + " ", TEXT);
             int duty = PerfTuner.fanPercent(getContext());
             appendLocked(b, duty >= 0 ? duty + "%" : "\u2014",
@@ -460,7 +292,13 @@ final class PerfOverlayView extends LinearLayout {
     /** Current tuner preset shown in place of the static PERFORMANCE label. */
     private String presetName() {
         long now = android.os.SystemClock.uptimeMillis();
-        if (presetLabel == null || now - presetReadAt >= 1000L) {
+        if (new Prefs(getContext()).autoPerfEnabled()) {
+            presetLabel = "AUTO";
+            presetReadAt = now;
+            return presetLabel;
+        }
+        if (presetLabel == null || "AUTO".equals(presetLabel)
+                || now - presetReadAt >= 1000L) {
             presetReadAt = now;
             TuneConfig config = new TuneStore(getContext()).global();
             String name = config == null || config.profile == null || config.profile.isEmpty()
@@ -488,9 +326,9 @@ final class PerfOverlayView extends LinearLayout {
         }
     }
 
-    /** True when a panel-local point lands on the preset title. */
+    /** True when a panel-local point lands on the preset title or pill. */
     boolean hitPresetLabel(float x, float y) {
-        if (fusion != null) return false;
+        if (fusion != null) return fusion.hitPresetChip(x, y);
         if (x < 0f || y < 0f || x > getWidth() || y > getHeight()) return false;
         if (titleView == null) return false;
         float tx = titleView.getLeft();
@@ -506,6 +344,10 @@ final class PerfOverlayView extends LinearLayout {
     void invalidatePreset() {
         presetLabel = null;
         presetReadAt = 0L;
+        if (fusion != null) {
+            fusion.invalidatePreset();
+            invalidate();
+        }
     }
 
     /** The tuner's own per-preset colour, so the title matches the mode. */
@@ -535,9 +377,10 @@ final class PerfOverlayView extends LinearLayout {
         }
     }
 
-    /** Bannerlator Fusion HUD: canvas-drawn, five size modes, hugging card. */
-    private void initFusion(Context c) {
+    /** Unified canvas Fusion HUD for both Square Tiles and Horizontal Pill modes. */
+    private void initFusion(Context c, boolean isHorizontal) {
         fusion = new FusionHudRenderer(c);
+        fusion.setHorizontal(isHorizontal);
         lastPrefs = new Prefs(c);
         setClipChildren(false);
         editDoneBar = text("DONE", 11f, 0xFF061015, false);

@@ -69,6 +69,22 @@ final class FeatureToggles {
                 } else {
                     PerfTuneService.disable(app);
                     PerAppTuneService.disable(app);
+                    final Context appCtx = app;
+                    new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                Thread.sleep(300L);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                            if (!PerfTuneService.isRunning()
+                                    && !ExternalTuner.ownsClocks(appCtx)) {
+                                PerfTuner.releaseClocksToSystem(appCtx);
+                            }
+                        }
+                    }, "pavo-untune").start();
                 }
                 if (onComplete != null) onComplete.run();
                 break;
@@ -171,6 +187,11 @@ final class FeatureToggles {
             public void run() {
                 Defaults.applyTuning(app);
                 Prefs prefs = new Prefs(app);
+                TuneConfig cfg = new TuneStore(app).global();
+                if (cfg != null && !PerfProfiles.STOCK.equals(cfg.profile)) {
+                    prefs.setTuneTargets(cfg.p0Max, cfg.p0Min, cfg.p0Gov,
+                            cfg.p6Max, cfg.p6Min, cfg.p6Gov, cfg.gpuMax, cfg.gpuMin);
+                }
                 if (prefs.perfHoldEnabled()) PerfTuneService.start(app);
                 if (new TuneStore(app).hasOverrides()) PerAppTuneService.start(app);
             }

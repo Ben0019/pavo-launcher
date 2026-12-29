@@ -59,18 +59,18 @@ final class ReadableText {
         float luminance = (0.299f * red + 0.587f * green + 0.114f * blue) / 255f;
 
         // Lift low-opacity light text and gently lighten colored captions.
-        if (luminance > 0.25f && luminance < 0.9f && target < 14f) {
-            float lift = 0.18f;
+        if (luminance > 0.25f && luminance < 0.92f && target < 15f) {
+            float lift = 0.24f;
             red += Math.round((255 - red) * lift);
             green += Math.round((255 - green) * lift);
             blue += Math.round((255 - blue) * lift);
-            int newAlpha = Math.max(alpha, 0xC0);
+            int newAlpha = Math.max(alpha, 0xDE);
             int newColor = (newAlpha << 24) | (red << 16) | (green << 8) | blue;
             if (newColor != color) v.setTextColor(newColor);
         }
 
-        if (luminance > 0.35f && target < 16f) {
-            v.setShadowLayer(dp(density, 1.4f), 0f, dp(density, 0.7f), 0x8C000000);
+        if (luminance > 0.30f && target < 17f) {
+            v.setShadowLayer(dp(density, 1.6f), 0f, dp(density, 0.8f), 0xAA000000);
         }
     }
 
