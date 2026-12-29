@@ -2,6 +2,40 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.59 — 29 Dec 2026
+
+### Auto performance mode
+
+- New Auto mode shared by Performance Tuner, Fan Control and Quick Controls. It adjusts CPU/GPU limits and fan speed from real FPS, load, temperature, battery and screen state, targets the display's 60/90/120 Hz refresh rate, and settles to low-power limits when idle or the screen is off.
+- Auto includes Winplay's three fan modes: Silent, Auto and Cool. Turning Auto on replaces the manual fan presets in Fan Control and Quick Controls with these three choices; turning Auto off restores your saved manual setup.
+- Auto steps aside automatically while Winplay or another tuner is managing clocks or the fan.
+
+### Performance overlay
+
+- The overlay now shows AUTO and the active Auto fan mode, and updates live when either changes.
+- Added the Fusion Pill strip and Fusion Tiles square layouts, with instant double-tap switching, a corner resize grip, consistent square opacity and a centred strip.
+- Hiding the overlay with the controller shortcut now stays hidden across app updates, restarts and force-stops. The next shortcut press or Show Overlay brings it back.
+
+### Performance Tuner
+
+- New frosted-glass bento layout.
+- Turning Performance Tuner off now releases clocks back to the system. HOLD, per-app tuning and CPU/GPU limits recover cleanly after mode changes, PServer retries and drift.
+- Manual controls lock while Auto is on.
+
+### Fan Control
+
+- Manual controls lock while Auto is on, with Silent / Auto / Cool shown instead of the manual presets.
+- Per-app fan overrides and the background controller now hand over cleanly, fixing stuck fan speeds and watchdog or mode-change races.
+
+### RGB lighting
+
+- Screen mode now follows the screen live while the RGB Lighting app is open, starts without the black blink and keeps working after leaving and reopening the app.
+
+### Built-in apps and wallpapers
+
+- Improved glass readability across built-in apps.
+- Added four bundled OLED wallpapers — Aurora Prism, Obsidian Glass, Ember Horizon and Liquid Emerald — randomly assigned after first setup, with a one-time migration from the old default.
+
 ## 1.0.58 — 28 Dec 2026
 
 ### Charging safety
