@@ -2,6 +2,21 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.60 — 29 Dec 2026
+
+### Auto performance mode
+
+- Upgraded Auto to the Adaptive Engine v15 controller. It reads live display FPS and real CPU/GPU load, tracks 30/40/60/90/120 FPS targets, boosts only capped components, and backs off if a boost does not improve FPS.
+- Static screens drop to ultra-low standby after 2 seconds; turning the screen off parks clocks and fan for pocket sleep.
+- Thermal control now trims one frequency step at a time instead of jumping between thermal tiers, keeping performance steadier without sawtooth throttling.
+- Fan and thermal decisions follow the SoC package temperature. The fan reacts faster to heat, adds a charging battery cushion, cools back to 0% quickly, and is handed back to the firmware cleanly when Auto is turned off.
+- Frame pacing and memory bus boost are applied only while a game needs them and restored when Auto stops.
+
+### Home screen
+
+- Drawer button now uses the new Aurora Dot Matrix design: a smoked-glass tile with a 3×3 dot grid and a glowing theme-accent centre, following the chosen icon shape.
+- The launcher no longer appears in the recent apps list.
+
 ## 1.0.59 — 29 Dec 2026
 
 ### Auto performance mode
