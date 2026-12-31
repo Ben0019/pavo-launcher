@@ -2,6 +2,20 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.61 — 31 Dec 2026
+
+### Fan Control
+
+- Added an editable CUSTOM preset to Fan Control and Quick Controls.
+- STOCK curve is now editable: Pavo reads your Odin fan curve, marks edits as MODIFIED, and long-pressing STOCK resets it back to firmware control.
+
+### Screen Recorder
+
+- “Hide controls in video” now removes the floating recording bar from recordings while keeping it visible on screen.
+- Recordings are automatically compacted after saving in every quality preset: EFFICIENT, BALANCED and HIGH QUALITY.
+- Compaction uses bundled FFmpeg + x264 (CRF 18, yuv420p, AAC copy, fast start) for smaller, visually near-lossless MP4 files, with progress shown in the notification. The original file is kept if compaction fails.
+- Added the arm64 FFmpeg/x264 binary and license notices; APK size grows by about 1.9 MB.
+
 ## 1.0.60 — 29 Dec 2026
 
 ### Auto performance mode
