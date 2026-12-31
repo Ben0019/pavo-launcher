@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ben.pavo"
-    android:versionCode="258"
-    android:versionName="1.0.61">
+    android:versionCode="260"
+    android:versionName="1.0.63">
 
     <uses-sdk
         android:minSdkVersion="31"
@@ -42,6 +42,18 @@
         </intent>
         <intent>
             <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+        </intent>
+        <intent>
+            <action android:name="android.service.wallpaper.WallpaperService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_WALLPAPER" />
+        </intent>
+        <intent>
+            <action android:name="android.service.wallpaper.CHANGE_LIVE_WALLPAPER" />
+        </intent>
+        <intent>
+            <action android:name="android.service.wallpaper.LIVE_WALLPAPER_CHOOSER" />
         </intent>
     </queries>
 
@@ -449,7 +461,7 @@
         <service
             android:name=".ScreenRecorderService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection|microphone"
+            android:foregroundServiceType="mediaProjection|microphone|dataSync"
             android:stopWithTask="false" />
 
         <activity

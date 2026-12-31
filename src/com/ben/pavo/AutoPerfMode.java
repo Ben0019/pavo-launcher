@@ -10,6 +10,8 @@ import android.os.SystemClock;
  */
 final class AutoPerfMode {
     private AutoPerfMode() {}
+    private static final java.util.concurrent.atomic.AtomicLong RESTORE_GEN =
+            new java.util.concurrent.atomic.AtomicLong();
 
     static boolean isEnabled(Context c) {
         return c != null && new Prefs(c).autoPerfEnabled();
@@ -51,16 +53,19 @@ final class AutoPerfMode {
         }
         prefs.setAutoPerfEnabled(on);
         if (on) {
+            RESTORE_GEN.incrementAndGet();
             PerfTuneService.disable(app);
             PerAppTuneService.disable(app);
             FanControl.stopForAuto(app);
             AutoPerfService.start(app);
         } else {
+            final long gen = RESTORE_GEN.incrementAndGet();
             AutoPerfService.disable(app);
             new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    waitForAutoStop();
+                    if (!waitForAutoStop()) return;
+                    if (gen != RESTORE_GEN.get() || new Prefs(app).autoPerfEnabled()) return;
                     restoreManual(app);
                 }
             }, "PavoAutoRestore").start();
@@ -77,9 +82,11 @@ final class AutoPerfMode {
         Context app = context.getApplicationContext();
         Prefs prefs = new Prefs(app);
         if (!prefs.autoPerfEnabled()) return;
+        final long gen = RESTORE_GEN.incrementAndGet();
         prefs.setAutoPerfEnabled(false);
         AutoPerfService.disable(app);
-        waitForAutoStop();
+        if (!waitForAutoStop()) return;
+        if (gen != RESTORE_GEN.get() || new Prefs(app).autoPerfEnabled()) return;
         restoreManualFan(app);
     }
 
@@ -93,9 +100,11 @@ final class AutoPerfMode {
         Context app = context.getApplicationContext();
         Prefs prefs = new Prefs(app);
         if (!prefs.autoPerfEnabled()) return;
+        final long gen = RESTORE_GEN.incrementAndGet();
         prefs.setAutoPerfEnabled(false);
         AutoPerfService.disable(app);
-        waitForAutoStop();
+        if (!waitForAutoStop()) return;
+        if (gen != RESTORE_GEN.get() || new Prefs(app).autoPerfEnabled()) return;
         restoreManualClocks(app);
     }
 
@@ -103,21 +112,17 @@ final class AutoPerfMode {
         stopForManualClocks(context);
     }
 
-    private static void waitForAutoStop() {
-        long deadline = SystemClock.uptimeMillis() + 1500L;
+    private static boolean waitForAutoStop() {
+        long deadline = SystemClock.uptimeMillis() + 15000L;
         while (AutoPerfService.isRunning() && SystemClock.uptimeMillis() < deadline) {
             try {
-                Thread.sleep(25L);
+                Thread.sleep(20L);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
-                return;
+                return false;
             }
         }
-        try {
-            Thread.sleep(80L);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
+        return !AutoPerfService.isRunning();
     }
 
     /** Re-applies the user's saved Tuner and Fan Control configuration. */
@@ -129,28 +134,8 @@ final class AutoPerfMode {
     private static void restoreManualClocks(Context context) {
         if (context == null) return;
         Context app = context.getApplicationContext();
-        Prefs prefs = new Prefs(app);
-        if (prefs.autoPerfEnabled()) return;
-
-        // Clocks: restart the manual hold when it was active, otherwise apply
-        // the saved static preset once or hand clocks back to the system.
-        TuneConfig global = new TuneStore(app).global();
-        boolean stock = global == null || PerfProfiles.STOCK.equals(global.profile);
-        if (prefs.tunerServicesEnabled() && !stock) {
-            if (prefs.tuneP0Max() <= 0 || prefs.tuneP6Max() <= 0
-                    || prefs.tuneGpuMax() <= 0) {
-                prefs.setTuneTargets(global.p0Max, global.p0Min, global.p0Gov,
-                        global.p6Max, global.p6Min, global.p6Gov,
-                        global.gpuMax, global.gpuMin);
-            }
-            if (prefs.perfHoldEnabled()) {
-                PerfTuneService.start(app);
-            } else if (!ExternalTuner.ownsClocks(app)) {
-                PerfTuner.applyModeClocks(app, PerfTuner.currentMode(app));
-            }
-        } else if (!ExternalTuner.ownsClocks(app)) {
-            PerfTuner.releaseClocksToSystem(app);
-        }
+        if (new Prefs(app).autoPerfEnabled()) return;
+        TuneControl.restoreManualClocks(app);
     }
 
     private static void restoreManualFan(Context context) {
@@ -160,30 +145,11 @@ final class AutoPerfMode {
         if (prefs.autoPerfEnabled()) return;
 
         // Fan: resume the saved mode/profile, or hand back to firmware.
-        if (prefs.fanControlEnabled()) {
-            if (new FanProfileStore(app).hasOverrides()) {
-                PerAppFanService.start(app);
-            } else {
-                int mode = prefs.fanAppMode();
-                if (FanProfile.isLoopMode(prefs, mode)) {
-                    FanControl.start(app);
-                } else if (!ExternalTuner.ownsFan(app)) {
-                    FanWatchdog.disarm(app);
-                    if (mode == PerfTuner.FAN_SMART) {
-                        PerfTuner.releaseFanToFirmware(app);
-                    } else if (mode == PerfTuner.FAN_OFF) {
-                        PerfTuner.setFanOff(app);
-                    } else if (mode == PerfTuner.FAN_MANUAL) {
-                        int pct = prefs.fanManualPercent();
-                        if (!VendorFan.setPercent(pct)) PerfTuner.setFanManual(pct);
-                    } else {
-                        PerfTuner.setFanMode(app, mode);
-                    }
-                }
-            }
-        } else if (!ExternalTuner.ownsFan(app)) {
-            FanWatchdog.disarm(app);
-            PerfTuner.releaseFanToFirmware(app);
+        if (!prefs.fanControlEnabled()) {
+            if (prefs.fanPavoTouched()) FanControl.release(app);
+            else FanWatchdog.disarm(app);
+            return;
         }
+        FanControl.reconcile(app);
     }
 }

@@ -36,12 +36,12 @@ import java.util.List;
 public final class OverlayActivity extends PavoGlassActivity {
 
     private static final int TEXT = 0xF2FFFFFF;
-    private static final int MUTED = 0x88FFFFFF;
+    private static final int MUTED = 0xB8FFFFFF;
     private static final int GREEN = 0xFF69D98B;
     private static final int CARD_FILL = 0x12FFFFFF;
     private static final int CARD_BORDER = 0x22FFFFFF;
     private static final int CARD_RADIUS = 18;
-    private static final int CARD_PADDING = 14;
+    private static final int CARD_PADDING = 10;
 
     private static final String[] METRICS = {
             "CPU TEMP", "CPU CLOCK", "CPU LOAD", "GPU TEMP", "GPU CLOCK",
@@ -75,22 +75,34 @@ public final class OverlayActivity extends PavoGlassActivity {
     private final android.os.Handler handler = new android.os.Handler(
             android.os.Looper.getMainLooper());
     private final long[] lastScrollAt = {0L};
-    private final long[] lastSliderAt = {0L};
+    private ControllerNav nav;
+    private ControllerNav.RootLayout rootLayout;
+    private boolean resumed;
+    private ScrollView overlayPageScroll;
+    private LinearLayout[] overlayGridRows;
+    private int gridRowHeight;
+    private final Runnable focusFirstRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!resumed || isFinishing() || isDestroyed() || nav == null) return;
+            nav.decorateFocusables();
+            if (getCurrentFocus() == null) nav.focusFirst();
+        }
+    };
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (nav != null && nav.dispatchGenericMotionEvent(event)) return true;
         if (SliderStick.isGamepad(event)
                 && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
             View focus = getCurrentFocus();
-            float rx = SliderStick.rightX(event);
-            if (focus instanceof SeekBar && SliderStick.active(rx)) {
-                SliderStick.adjust((SeekBar) focus, rx, lastSliderAt, focus);
-                return true;
-            }
             float ry = StickScroll.rightY(event);
             if (StickScroll.active(ry)) {
-                StickScroll.scroll(StickScroll.scrollParent(focus), ry, lastScrollAt);
-                return true;
+                View target = StickScroll.scrollParent(focus);
+                if (target != null) {
+                    StickScroll.scroll(target, ry, lastScrollAt);
+                    return true;
+                }
             }
         }
         return super.dispatchGenericMotionEvent(event);
@@ -98,9 +110,12 @@ public final class OverlayActivity extends PavoGlassActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (PavoInputService.isSystemFallbackButton(this, event)) return true;
+        if (nav != null && nav.dispatchKeyEvent(event)) return true;
         if (event.getAction() == KeyEvent.ACTION_DOWN
                 && event.getRepeatCount() == 0
-                && event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B) {
+                && (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B
+                || event.getKeyCode() == KeyEvent.KEYCODE_BACK)) {
             finishAnimated();
             return true;
         }
@@ -110,8 +125,9 @@ public final class OverlayActivity extends PavoGlassActivity {
     private final Runnable visibilityPoll = new Runnable() {
         @Override
         public void run() {
+            if (!resumed || isFinishing() || isDestroyed()) return;
             refreshState();
-            handler.postDelayed(this, 350L);
+            handler.postDelayed(this, 900L);
         }
     };
 
@@ -123,23 +139,30 @@ public final class OverlayActivity extends PavoGlassActivity {
         prefs = new Prefs(this);
         compact = Ui.layoutHeightDp(this) < 660;
         buildUi();
+        nav = new ControllerNav(this, rootLayout);
+        rootLayout.setNavigator(nav);
+        nav.setInitialFocus(overlayChip);
         hideBars();
         refreshState();
     }
 
     @Override
     protected void onPause() {
+        resumed = false;
+        handler.removeCallbacks(visibilityPoll);
+        handler.removeCallbacks(focusFirstRunnable);
+        if (nav != null) nav.cancel();
         if (prefListener != null) {
             prefs.shared().unregisterOnSharedPreferenceChangeListener(prefListener);
             prefListener = null;
         }
-        handler.removeCallbacks(visibilityPoll);
         super.onPause();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         hideBars();
         QuickPanelEdgeHandle.attach(this);
         // Keep the HUD off this configuration screen, but the status stays LIVE
@@ -150,34 +173,36 @@ public final class OverlayActivity extends PavoGlassActivity {
         prefListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
             @Override
             public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
-                if (key != null && !key.startsWith("perf_") && !key.startsWith("drawer_")) {
+                if (key == null || !(key.startsWith("perf_") || key.startsWith("drawer_")
+                        || key.startsWith("quick_") || key.startsWith("recents_"))) {
                     return;
                 }
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        refreshState();
+                        if (resumed && !isFinishing() && !isDestroyed()) refreshState();
                     }
                 });
             }
         };
         prefs.shared().registerOnSharedPreferenceChangeListener(prefListener);
         handler.removeCallbacks(visibilityPoll);
-        handler.post(visibilityPoll);
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (getCurrentFocus() == null && overlayChip != null) {
-                    overlayChip.requestFocus();
-                }
-            }
-        }, 160L);
+        handler.postDelayed(visibilityPoll, 900L);
+        handler.removeCallbacks(focusFirstRunnable);
+        handler.postDelayed(focusFirstRunnable, 120L);
         if (pendingOverlay && Settings.canDrawOverlays(this)) {
             pendingOverlay = false;
             prefs.setPerfOverlay(true);
             PerfOverlayService.start(this);
         }
         refreshState();
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        if (nav != null) nav.release();
+        super.onDestroy();
     }
 
     private void hideBars() {
@@ -196,16 +221,17 @@ public final class OverlayActivity extends PavoGlassActivity {
     // ------------------------------------------------------------------ shell
 
     private void buildUi() {
-        FrameLayout root = new FrameLayout(this);
+        ControllerNav.RootLayout root = new ControllerNav.RootLayout(this);
+        rootLayout = root;
         GlassPanel card = new GlassPanel(this, null, accent, 0x4D0B0E14, 26, true);
         card.setClearGlass(true);
         card.setClearBodyAlpha(0);
         card.setSurfaceAlpha(prefs.builtinTransparency() / 100f);
-        card.setPadding(dp(compact ? 16 : 22), dp(compact ? 8 : 12),
-                dp(compact ? 16 : 22), dp(compact ? 6 : 12));
+        card.setPadding(dp(compact ? 14 : 16), dp(compact ? 5 : 6),
+                dp(compact ? 14 : 16), dp(compact ? 4 : 6));
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        cardLp.setMargins(dp(14), dp(12), dp(14), dp(12));
+        cardLp.setMargins(dp(12), dp(8), dp(12), dp(8));
         root.addView(card, cardLp);
 
         LinearLayout column = new LinearLayout(this);
@@ -220,47 +246,52 @@ public final class OverlayActivity extends PavoGlassActivity {
         divider.setBackgroundColor(0x22FFFFFF);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
-        dlp.topMargin = dp(7);
+        dlp.topMargin = dp(2);
         column.addView(divider, dlp);
 
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.HORIZONTAL);
-        content.setGravity(Gravity.TOP);
-        LinearLayout.LayoutParams contentLp = new LinearLayout.LayoutParams(
+        ScrollView pageScroll = new ScrollView(this);
+        pageScroll.setFillViewport(true);
+        pageScroll.setVerticalScrollBarEnabled(false);
+        pageScroll.setClipToPadding(false);
+        pageScroll.setPadding(0, 0, 0, dp(18));
+        LinearLayout.LayoutParams pageLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        contentLp.topMargin = dp(8);
-        column.addView(content, contentLp);
+        pageLp.topMargin = dp(2);
+        column.addView(pageScroll, pageLp);
+        overlayPageScroll = pageScroll;
 
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.05f);
-        leftLp.rightMargin = dp(6);
-        content.addView(wrapScroll(left), leftLp);
-
-        LinearLayout middle = new LinearLayout(this);
-        middle.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 0.9f);
-        midLp.rightMargin = dp(6);
-        content.addView(wrapScroll(middle), midLp);
-
-        LinearLayout right = new LinearLayout(this);
-        right.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.05f);
-        content.addView(wrapScroll(right), rightLp);
-
-        buildOverlaySection(left);
-        buildMetricsSection(left);
-        buildShortcutsSection(middle);
-        buildQuickControlsSection(middle);
-        buildDrawerSection(right);
-        buildRecentsSection(right);
-        // Short 4:3 panels keep the 3x2 grid too: equal cards with no scrolling.
-        reflowColumns(content, left, middle, right,
-                compact ? 3 : Ui.columns(this, 3));
-
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        pageScroll.addView(grid, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        overlayGridRows = new LinearLayout[3];
+        for (int i = 0; i < 3; i++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setBaselineAligned(false);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) rlp.topMargin = dp(4);
+            grid.addView(row, rlp);
+            overlayGridRows[i] = row;
+        }
+        buildOverlaySection(overlayGridRows[0]);
+        buildMetricsSection(overlayGridRows[0]);
+        buildQuickControlsSection(overlayGridRows[1]);
+        buildDrawerSection(overlayGridRows[1]);
+        buildShortcutsSection(overlayGridRows[2]);
+        buildRecentsSection(overlayGridRows[2]);
+        pageScroll.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int l, int t, int r, int b,
+                    int ol, int ot, int or, int ob) {
+                if (r - l != or - ol || b - t != ob - ot) fitOverlayGrid();
+            }
+        });
+        pageScroll.post(new Runnable() {
+            @Override public void run() { fitOverlayGrid(); }
+        });
         setContentView(root);
     }
 
@@ -302,7 +333,7 @@ public final class OverlayActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         int columns = Math.max(1, Math.min(3, cols));
-        int gap = dp(6);
+        int gap = dp(5);
         final List<LinearLayout> rows = new ArrayList<>();
         LinearLayout row = null;
         for (int i = 0; i < ordered.size(); i++) {
@@ -313,7 +344,7 @@ public final class OverlayActivity extends PavoGlassActivity {
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-                if (i > 0) rlp.topMargin = dp(compact ? 6 : 9);
+                if (i > 0) rlp.topMargin = dp(compact ? 3 : 4);
                 grid.addView(row, rlp);
                 rows.add(row);
             }
@@ -324,16 +355,8 @@ public final class OverlayActivity extends PavoGlassActivity {
             row.addView(card, lp);
         }
 
-        if (columns > 1) {
-            final int columnCount = columns;
-            final int gapPx = gap;
-            grid.post(new Runnable() {
-                @Override
-                public void run() {
-                    equalizeRows(rows, columnCount, gapPx);
-                }
-            });
-        }
+        // Keep each card at its natural height instead of stretching shorter
+        // cards (such as METRICS) to the tallest card and spreading their rows.
     }
 
     /** Makes every card in a row as tall as the tallest card in that row. */
@@ -401,6 +424,41 @@ public final class OverlayActivity extends PavoGlassActivity {
         return scroll;
     }
 
+    /** Keep the six cards in a symmetrical equal-width, equal-height 2×3 grid. */
+    private void fitOverlayGrid() {
+        if (overlayPageScroll == null || overlayGridRows == null) return;
+        int width = overlayPageScroll.getWidth() - overlayPageScroll.getPaddingLeft()
+                - overlayPageScroll.getPaddingRight();
+        int avail = overlayPageScroll.getHeight() - overlayPageScroll.getPaddingTop()
+                - overlayPageScroll.getPaddingBottom();
+        if (width <= 0 || avail <= 0) return;
+        int colGap = dp(5);
+        int rowGap = dp(4);
+        int cardW = (width - colGap) / 2;
+        if (cardW <= 0) return;
+        int maxNatural = 0;
+        for (LinearLayout row : overlayGridRows) {
+            for (int i = 0; i < row.getChildCount(); i++) {
+                View card = row.getChildAt(i);
+                card.measure(View.MeasureSpec.makeMeasureSpec(cardW,
+                                View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0,
+                                View.MeasureSpec.UNSPECIFIED));
+                maxNatural = Math.max(maxNatural, card.getMeasuredHeight());
+            }
+        }
+        int target = Math.max(maxNatural, (avail - rowGap * 2) / 3);
+        if (target == gridRowHeight) return;
+        gridRowHeight = target;
+        for (int i = 0; i < overlayGridRows.length; i++) {
+            LinearLayout row = overlayGridRows[i];
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) row.getLayoutParams();
+            lp.height = target;
+            lp.topMargin = i == 0 ? 0 : rowGap;
+            row.setLayoutParams(lp);
+        }
+    }
+
     private View buildHeader() {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
@@ -408,67 +466,72 @@ public final class OverlayActivity extends PavoGlassActivity {
 
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("OVERLAY & DRAWER", compact ? 15f : 19f, TEXT, false);
+        TextView title = text("OVERLAY & DRAWER", compact ? 14f : 16.5f, TEXT, false);
         title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.04f);
         if (compact) title.setPadding(0, 0, 0, 0);
         titles.addView(title);
         TextView subtitle = text(String.format(Loc.s(this, "%s  ·  LIVE OVERLAY"),
-                DeviceProfile.get(this).name.toUpperCase()), 10f, MUTED, false);
+                DeviceProfile.get(this).name.toUpperCase()), compact ? 9f : 10f, MUTED, false);
         subtitle.setPadding(0, dp(3), 0, 0);
         titles.addView(subtitle);
         header.addView(titles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        status = text("OFF", 10f, MUTED, true);
+        status = text("OFF", compact ? 9.5f : 11f, MUTED, true);
         status.setGravity(Gravity.CENTER);
-        status.setPadding(dp(12), dp(6), dp(12), dp(6));
+        status.setPadding(dp(10), dp(4), dp(10), dp(4));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.rightMargin = dp(10);
         header.addView(status, slp);
 
-        TextView close = text("×", 24f, 0xCCFFFFFF, false);
+        TextView close = text("×", 25f, 0xE6FFFFFF, false);
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
-        close.setFocusable(false);
-        close.setDefaultFocusHighlightEnabled(false);
-        close.setPadding(dp(10), 0, dp(2), 0);
+        close.setMinWidth(dp(40));
+        close.setMinHeight(dp(40));
+        close.setPadding(dp(4), 0, dp(4), 0);
+        close.setContentDescription("Close");
+        attachFocus(close);
         close.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                haptic(v);
                 finishAnimated();
             }
         });
-        header.addView(close);
+        header.addView(close, new LinearLayout.LayoutParams(dp(40), dp(40)));
         return header;
     }
 
     private LinearLayout sectionBox(String title, String hint) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        int cp = Ui.widthDp(this) < 700 ? 11 : CARD_PADDING;
-        int vp = compact ? 5 : 8;
+        int cp = Ui.widthDp(this) < 700 ? 9 : CARD_PADDING;
+        int vp = 1;
         box.setPadding(dp(cp), dp(vp), dp(cp), dp(vp));
         box.setBackground(Ui.rounded(CARD_FILL, dp(CARD_RADIUS), CARD_BORDER, dp(1)));
 
-        TextView t = text(title, compact ? 9.5f : 10.5f, accent, true);
-        t.setLetterSpacing(0.12f);
+        TextView t = text(title, compact ? 9f : 9.5f, accent, true);
+        t.setLetterSpacing(0.1f);
+        t.setSingleLine(true);
         t.setPadding(dp(2), 0, dp(2), 0);
         box.addView(t);
-        if (hint != null && !hint.isEmpty() && !compact) {
-            TextView h = text(hint, 9f, MUTED, false);
-            h.setPadding(dp(2), dp(2), dp(2), 0);
-            box.addView(h);
-        }
         return box;
     }
 
     private LinearLayout section(LinearLayout parent, String title, String hint) {
         LinearLayout box = sectionBox(title, hint);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(9);
+        LinearLayout.LayoutParams lp;
+        if (parent.getOrientation() == LinearLayout.HORIZONTAL) {
+            lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (parent.getChildCount() > 0) lp.leftMargin = dp(5);
+        } else {
+            lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(3);
+        }
         parent.addView(box, lp);
         return box;
     }
@@ -481,11 +544,42 @@ public final class OverlayActivity extends PavoGlassActivity {
     private LinearLayout sectionWeighted(LinearLayout parent, String title, String hint,
                                          float weight) {
         LinearLayout box = sectionBox(title, hint);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, weight);
-        lp.topMargin = dp(9);
+        LinearLayout.LayoutParams lp;
+        if (parent.getOrientation() == LinearLayout.HORIZONTAL) {
+            lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (parent.getChildCount() > 0) lp.leftMargin = dp(5);
+        } else {
+            lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(3);
+        }
         parent.addView(box, lp);
         return box;
+    }
+
+    private LinearLayout.LayoutParams wrapParams() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private LinearLayout horizontalGroup() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.TOP);
+        return row;
+    }
+
+    private LinearLayout verticalGroup() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        return col;
+    }
+
+    private void addColumn(LinearLayout parent, LinearLayout child, float weight, int leftMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+        if (leftMarginDp > 0) lp.leftMargin = dp(leftMarginDp);
+        parent.addView(child, lp);
     }
 
     // ------------------------------------------------------------- overlay UI
@@ -493,14 +587,21 @@ public final class OverlayActivity extends PavoGlassActivity {
     private void buildOverlaySection(LinearLayout parent) {
         LinearLayout box = sectionWeighted(parent, "PERFORMANCE OVERLAY",
                 "Pinch to resize, long-press for the menu.");
-        overlayChip = toggle(box, "SHOW OVERLAY", prefs.perfOverlay(),
+        LinearLayout top = horizontalGroup();
+        box.addView(top, wrapParams());
+        LinearLayout left = verticalGroup();
+        LinearLayout right = verticalGroup();
+        addColumn(top, left, 1f, 0);
+        addColumn(top, right, 1f, 7);
+
+        overlayChip = toggle(left, "SHOW OVERLAY", prefs.perfOverlay(),
                 new Toggle() {
                     @Override
                     public void onChanged(boolean value) {
                         setOverlayEnabled(value);
                     }
                 });
-        slider(box, "Opacity", 25, 100, prefs.perfOverlayAlpha(), "%",
+        slider(left, "Opacity", 25, 100, prefs.perfOverlayAlpha(), "%",
                 new IntValue() {
                     @Override
                     public void onValue(int value) {
@@ -509,7 +610,7 @@ public final class OverlayActivity extends PavoGlassActivity {
                     }
                 });
 
-        slider(box, Loc.s(this, "Size"), 55, 180,
+        slider(right, Loc.s(this, "Size"), 55, 180,
                 Math.round(prefs.perfOverlayScale() * 100f), "%",
                 new IntValue() {
                     @Override
@@ -518,20 +619,35 @@ public final class OverlayActivity extends PavoGlassActivity {
                         PerfOverlayService.setOverlayScale(value / 100f);
                     }
                 });
+        stripChip = toggle(right, Loc.s(this, "STRIP MODE"), prefs.perfOverlayHorizontal(),
+                new Toggle() {
+                    @Override
+                    public void onChanged(boolean value) {
+                        prefs.setPerfOverlayHorizontal(value);
+                        PerfOverlayService.refreshIfRunning();
+                        refreshState();
+                    }
+                });
 
-        TextView refreshLabel = text("UPDATE RATE", 8.5f, MUTED, true);
-        refreshLabel.setLetterSpacing(0.08f);
-        refreshLabel.setPadding(dp(2), dp(7), 0, 0);
-        box.addView(refreshLabel);
         LinearLayout refreshRow = new LinearLayout(this);
         refreshRow.setOrientation(LinearLayout.HORIZONTAL);
-        refreshRow.setPadding(0, dp(4), 0, 0);
-        box.addView(refreshRow);
+        refreshRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(4);
+        box.addView(refreshRow, rlp);
+        TextView refreshLabel = text("UPDATE RATE", 8.5f, MUTED, true);
+        refreshLabel.setLetterSpacing(0.08f);
+        refreshLabel.setPadding(dp(2), 0, dp(4), 0);
+        refreshRow.addView(refreshLabel);
         int[] rates = {250, 500, 1000, 2000, 5000};
         for (int i = 0; i < rates.length; i++) {
             final int ms = rates[i];
             TextView chip = modeChip(rates[i] < 1000 ? rates[i] / 1000f + "s"
                     : rates[i] / 1000 + "s");
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f);
+            chip.setMinHeight(dp(26));
+            chip.setPadding(dp(1), dp(1), dp(1), dp(1));
             refreshChips.add(chip);
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -544,26 +660,19 @@ public final class OverlayActivity extends PavoGlassActivity {
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.rightMargin = i < rates.length - 1 ? dp(5) : 0;
+            lp.leftMargin = i == 0 ? dp(2) : dp(2);
             refreshRow.addView(chip, lp);
         }
-
-        stripChip = toggle(box, Loc.s(this, "STRIP MODE"), prefs.perfOverlayHorizontal(),
-                new Toggle() {
-                    @Override
-                    public void onChanged(boolean value) {
-                        prefs.setPerfOverlayHorizontal(value);
-                        PerfOverlayService.refreshIfRunning();
-                        refreshState();
-                    }
-                });
     }
 
     private void buildShortcutsSection(LinearLayout parent) {
         LinearLayout shortcuts = sectionWeighted(parent, Loc.s(this, "PERFORMANCE OVERLAY SHORTCUTS"), null);
 
         perfShortcutRow = text("", 10f, TEXT, false);
-        perfShortcutRow.setPadding(dp(10), dp(8), dp(10), dp(8));
+        perfShortcutRow.setSingleLine(true);
+        perfShortcutRow.setGravity(Gravity.CENTER_VERTICAL);
+        perfShortcutRow.setMinHeight(dp(26));
+        perfShortcutRow.setPadding(dp(8), dp(2), dp(8), dp(2));
         perfShortcutRow.setBackground(Ui.rounded(0x18FFFFFF, dp(11), 0x22FFFFFF, dp(1)));
         attachFocus(perfShortcutRow);
         perfShortcutRow.setOnClickListener(new View.OnClickListener() {
@@ -588,18 +697,27 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         LinearLayout.LayoutParams pslp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        pslp.topMargin = dp(7);
+        pslp.topMargin = dp(3);
         shortcuts.addView(perfShortcutRow, pslp);
 
         perfComboRow = comboRow(shortcuts, true);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        shortcuts.addView(new View(this), clp);
         clearRow(shortcuts, true);
     }
 
     private void buildRecentsSection(LinearLayout parent) {
         LinearLayout box = sectionWeighted(parent, Loc.s(this, "RECENTS"),
                 "Bottom app switcher sheet.");
+        LinearLayout cols = horizontalGroup();
+        box.addView(cols, wrapParams());
+        LinearLayout left = verticalGroup();
+        LinearLayout right = verticalGroup();
+        addColumn(cols, left, 1f, 0);
+        addColumn(cols, right, 1f, 7);
 
-        recentsChip = toggle(box, "SHOW RECENTS", prefs.recentsOverlayEnabled(),
+        recentsChip = toggle(left, "SHOW RECENTS", prefs.recentsOverlayEnabled(),
                 new Toggle() {
                     @Override
                     public void onChanged(boolean value) {
@@ -609,7 +727,7 @@ public final class OverlayActivity extends PavoGlassActivity {
                     }
                 });
 
-        slider(box, "Size", 60, 170, prefs.recentsHeightPercent(), "%",
+        slider(left, "Size", 60, 170, prefs.recentsHeightPercent(), "%",
                 new IntValue() {
                     @Override
                     public void onValue(int value) {
@@ -617,13 +735,16 @@ public final class OverlayActivity extends PavoGlassActivity {
                     }
                 });
 
-        recentsLongRow = recentsCaptureRow(box, true);
-        recentsShortRow = recentsCaptureRow(box, false);
+        recentsLongRow = recentsCaptureRow(right, true);
+        recentsShortRow = recentsCaptureRow(right, false);
 
         LinearLayout clearRow = new LinearLayout(this);
         clearRow.setOrientation(LinearLayout.HORIZONTAL);
-        clearRow.setPadding(dp(2), dp(7), 0, 0);
-        TextView clearHold = text("CLEAR HOLD", 8.5f, 0x99FFFFFF, true);
+        clearRow.setPadding(dp(2), dp(1), 0, 0);
+        TextView clearHold = text("CLEAR HOLD", 9f, 0xCCFFFFFF, true);
+        clearHold.setGravity(Gravity.CENTER);
+        clearHold.setMinHeight(dp(20));
+        clearHold.setContentDescription("CLEAR HOLD");
         clearHold.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -634,8 +755,10 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         clearRow.addView(clearHold, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView clearTap = text("CLEAR TAP", 8.5f, 0x99FFFFFF, true);
-        clearTap.setGravity(Gravity.END);
+        TextView clearTap = text("CLEAR TAP", 9f, 0xCCFFFFFF, true);
+        clearTap.setGravity(Gravity.CENTER);
+        clearTap.setMinHeight(dp(20));
+        clearTap.setContentDescription("CLEAR TAP");
         clearTap.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -651,7 +774,10 @@ public final class OverlayActivity extends PavoGlassActivity {
     /** "Hold" and "tap" bindings for the recents sheet. */
     private TextView recentsCaptureRow(LinearLayout box, final boolean hold) {
         TextView row = text("", 10f, TEXT, false);
-        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+        row.setSingleLine(true);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinHeight(dp(24));
+        row.setPadding(dp(8), dp(2), dp(8), dp(2));
         row.setBackground(Ui.rounded(0x18FFFFFF, dp(11), 0x22FFFFFF, dp(1)));
         attachFocus(row);
         row.setOnClickListener(new View.OnClickListener() {
@@ -680,7 +806,7 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(7);
+        lp.topMargin = dp(3);
         box.addView(row, lp);
         return row;
     }
@@ -695,13 +821,14 @@ public final class OverlayActivity extends PavoGlassActivity {
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-                rlp.topMargin = i == 0 ? 0 : dp(compact ? 5 : 7);
+                rlp.topMargin = i == 0 ? 0 : dp(2);
                 box.addView(row, rlp);
             }
             final int index = i;
             TextView chip = modeChip(METRICS[i]);
-            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 8f : 9f);
-            chip.setPadding(dp(4), dp(compact ? 5 : 7), dp(4), dp(compact ? 5 : 7));
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, compact ? 8f : 8.5f);
+            chip.setMinHeight(dp(23));
+            chip.setPadding(dp(2), dp(1), dp(2), dp(1));
             metricChips.add(chip);
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -712,27 +839,25 @@ public final class OverlayActivity extends PavoGlassActivity {
                     PerfOverlayService.refreshIfRunning();
                 }
             });
+            boolean lastPair = i >= METRICS.length - 2;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.rightMargin = (i % 3 != 2) ? dp(4) : 0;
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, lastPair ? 1.5f : 1f);
+            lp.leftMargin = (i % 3 != 0) ? dp(3) : 0;
             row.addView(chip, lp);
-            if (i == METRICS.length - 1) {
-                // Keep the final chip the same width as the rest of the grid.
-                for (int k = i % 3; k < 2; k++) {
-                    View spacer = new View(this);
-                    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, 1, 1f);
-                    slp.rightMargin = dp(4);
-                    row.addView(spacer, slp);
-                }
-            }
         }
-
     }
 
     /** Right-edge grab handle: size, opacity and visibility. */
     private void buildQuickControlsSection(LinearLayout parent) {
         LinearLayout box = sectionWeighted(parent, "QUICK CONTROLS", null, 1.4f);
-        handleChip = toggle(box, "SHOW HANDLE", prefs.quickHandleVisible(),
+        LinearLayout cols = horizontalGroup();
+        box.addView(cols, wrapParams());
+        LinearLayout left = verticalGroup();
+        LinearLayout right = verticalGroup();
+        addColumn(cols, left, 1.08f, 0);
+        addColumn(cols, right, 1f, 7);
+
+        handleChip = toggle(left, "SHOW HANDLE", prefs.quickHandleVisible(),
                 new Toggle() {
                     @Override
                     public void onChanged(boolean value) {
@@ -743,11 +868,9 @@ public final class OverlayActivity extends PavoGlassActivity {
                 });
         LinearLayout handleSizes = new LinearLayout(this);
         handleSizes.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout widthCol = new LinearLayout(this);
-        widthCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout heightCol = new LinearLayout(this);
-        heightCol.setOrientation(LinearLayout.VERTICAL);
-        slider(widthCol, "Handle width", 2, 16, prefs.quickHandleWidth(), "dp",
+        LinearLayout widthCol = verticalGroup();
+        LinearLayout heightCol = verticalGroup();
+        slider(widthCol, "Width", 2, 16, prefs.quickHandleWidth(), "dp",
                 new IntValue() {
                     @Override
                     public void onValue(int value) {
@@ -755,7 +878,7 @@ public final class OverlayActivity extends PavoGlassActivity {
                         QuickPanelEdgeHandle.refresh();
                     }
                 });
-        slider(heightCol, "Handle height", 40, 400, prefs.quickHandleHeight(), "dp",
+        slider(heightCol, "Height", 40, 400, prefs.quickHandleHeight(), "dp",
                 new IntValue() {
                     @Override
                     public void onValue(int value) {
@@ -769,8 +892,8 @@ public final class OverlayActivity extends PavoGlassActivity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         heightColLp.leftMargin = dp(6);
         handleSizes.addView(heightCol, heightColLp);
-        box.addView(handleSizes);
-        slider(box, "Opacity", 10, 100, prefs.quickHandleAlpha(), "%",
+        left.addView(handleSizes);
+        slider(left, "Opacity", 10, 100, prefs.quickHandleAlpha(), "%",
                 new IntValue() {
                     @Override
                     public void onValue(int value) {
@@ -779,7 +902,8 @@ public final class OverlayActivity extends PavoGlassActivity {
                     }
                 });
 
-        quickShortcutRow = shortcutRow(box, "begin quick");
+        right.setPadding(0, dp(3), 0, 0);
+        quickShortcutRow = shortcutRow(right, "begin quick");
         quickShortcutRow.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -801,7 +925,7 @@ public final class OverlayActivity extends PavoGlassActivity {
             }
         });
 
-        quickComboRow = shortcutRow(box, "begin combo");
+        quickComboRow = shortcutRow(right, "begin combo");
         quickComboRow.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -825,8 +949,11 @@ public final class OverlayActivity extends PavoGlassActivity {
 
         LinearLayout clear = new LinearLayout(this);
         clear.setOrientation(LinearLayout.HORIZONTAL);
-        clear.setPadding(dp(2), dp(7), 0, 0);
-        TextView clearKey = text("CLEAR SHORTCUT", 8.5f, 0x99FFFFFF, true);
+        clear.setPadding(dp(2), dp(2), 0, 0);
+        TextView clearKey = text("CLEAR SHORTCUT", 9f, 0xCCFFFFFF, true);
+        clearKey.setGravity(Gravity.CENTER);
+        clearKey.setMinHeight(dp(20));
+        clearKey.setContentDescription("CLEAR SHORTCUT");
         clearKey.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -836,8 +963,10 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         clear.addView(clearKey, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView clearCombo = text("CLEAR COMBO", 8.5f, 0x99FFFFFF, true);
-        clearCombo.setGravity(Gravity.END);
+        TextView clearCombo = text("CLEAR COMBO", 9f, 0xCCFFFFFF, true);
+        clearCombo.setGravity(Gravity.CENTER);
+        clearCombo.setMinHeight(dp(20));
+        clearCombo.setContentDescription("CLEAR COMBO");
         clearCombo.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -846,20 +975,22 @@ public final class OverlayActivity extends PavoGlassActivity {
             }
         });
         clear.addView(clearCombo);
-        box.addView(clear);
+        right.addView(clear);
     }
 
     /** Empty tappable row used by the quick-controls shortcut fields. */
     private TextView shortcutRow(LinearLayout parent, String tag) {
         TextView row = text("", 10f, TEXT, false);
         row.setSingleLine(true);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinHeight(dp(24));
         row.setEllipsize(TextUtils.TruncateAt.END);
-        row.setPadding(dp(10), dp(7), dp(10), dp(7));
+        row.setPadding(dp(8), dp(2), dp(8), dp(2));
         row.setBackground(Ui.rounded(0x18FFFFFF, dp(11), 0x22FFFFFF, dp(1)));
         attachFocus(row);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(5);
+        lp.topMargin = dp(3);
         parent.addView(row, lp);
         return row;
     }
@@ -867,10 +998,16 @@ public final class OverlayActivity extends PavoGlassActivity {
     // -------------------------------------------------------------- drawer UI
 
     private void buildDrawerSection(LinearLayout parent) {
-        LinearLayout box = sectionWeighted(parent, Loc.s(this, "SIDEVIEW DRAWER SHORTCUTS"),
+        LinearLayout box = sectionWeighted(parent, Loc.s(this, "SIDEVIEW DRAWER"),
                 "Floating app drawer above any app.");
+        LinearLayout cols = horizontalGroup();
+        box.addView(cols, wrapParams());
+        LinearLayout left = verticalGroup();
+        LinearLayout right = verticalGroup();
+        addColumn(cols, left, 1.02f, 0);
+        addColumn(cols, right, 1f, 7);
 
-        action(box, "OPEN DRAWER", new Runnable() {
+        action(left, "OPEN DRAWER", new Runnable() {
             @Override
             public void run() {
                 PavoInputService.toggleFloatingDrawerFromShortcut(OverlayActivity.this);
@@ -878,7 +1015,11 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
 
         shortcutRow = text("", 10f, TEXT, false);
-        shortcutRow.setPadding(dp(10), dp(8), dp(10), dp(8));
+        shortcutRow.setSingleLine(true);
+        shortcutRow.setGravity(Gravity.CENTER_VERTICAL);
+        shortcutRow.setMinHeight(dp(26));
+        shortcutRow.setEllipsize(TextUtils.TruncateAt.END);
+        shortcutRow.setPadding(dp(8), dp(2), dp(8), dp(2));
         shortcutRow.setBackground(Ui.rounded(0x18FFFFFF, dp(11), 0x22FFFFFF, dp(1)));
         attachFocus(shortcutRow);
         shortcutRow.setOnClickListener(new View.OnClickListener() {
@@ -897,25 +1038,26 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(7);
-        box.addView(shortcutRow, slp);
+        slp.topMargin = dp(2);
+        left.addView(shortcutRow, slp);
 
-        drawerComboRow = comboRow(box, false);
-        clearRow(box, false);
-
-        LinearLayout style = sectionWeighted(parent, "DRAWER STYLE", null);
+        drawerComboRow = comboRow(left, false);
+        clearRow(left, false);
 
         TextView colLabel = text("COLUMNS", 8.5f, MUTED, true);
         colLabel.setLetterSpacing(0.08f);
-        colLabel.setPadding(dp(2), dp(5), 0, 0);
-        style.addView(colLabel);
+        colLabel.setPadding(dp(2), 0, 0, 0);
+        right.addView(colLabel);
         LinearLayout colRow = new LinearLayout(this);
         colRow.setOrientation(LinearLayout.HORIZONTAL);
-        colRow.setPadding(0, dp(4), 0, 0);
-        style.addView(colRow);
+        colRow.setPadding(0, dp(1), 0, 0);
+        right.addView(colRow);
         for (int i = 0; i < 2; i++) {
             final int columns = i + 1;
             TextView chip = modeChip(columns == 1 ? "1 COLUMN" : "2 COLUMNS");
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f);
+            chip.setMinHeight(dp(25));
+            chip.setPadding(dp(2), dp(1), dp(2), dp(1));
             columnChips.add(chip);
             chip.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -927,18 +1069,18 @@ public final class OverlayActivity extends PavoGlassActivity {
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.rightMargin = i == 0 ? dp(5) : 0;
+            lp.leftMargin = i == 0 ? 0 : dp(4);
             colRow.addView(chip, lp);
         }
 
-        slider(style, "Drawer opacity", 20, 100, prefs.drawerOverlayAlpha(), "%",
+        slider(right, "Drawer opacity", 20, 100, prefs.drawerOverlayAlpha(), "%",
                 new IntValue() {
                     @Override
                     public void onValue(int value) {
                         prefs.setDrawerOverlayAlpha(value);
                     }
                 });
-        slider(style, "Icon size", 34, 76, prefs.drawerOverlayIconDp(), " dp",
+        slider(right, "Icon size", 34, 76, prefs.drawerOverlayIconDp(), " dp",
                 new IntValue() {
                     @Override
                     public void onValue(int value) {
@@ -977,6 +1119,7 @@ public final class OverlayActivity extends PavoGlassActivity {
                     PavoA11yService.drawerControllerLabel(prefs));
             shortcutRow.setText(String.format(
                     Loc.s(this, "Shortcut: %s  ·  tap to map"), mapped));
+            shortcutRow.setContentDescription(shortcutRow.getText());
         }
         if (recentsChip != null) {
             setChipSelected(recentsChip, prefs.recentsOverlayEnabled());
@@ -985,32 +1128,39 @@ public final class OverlayActivity extends PavoGlassActivity {
             String mapped = controllerShortcut(PavoA11yService.recentsLongLabel(prefs));
             recentsLongRow.setText(String.format(
                     Loc.s(this, "Hold: %s  ·  tap to map"), mapped));
+            recentsLongRow.setContentDescription(recentsLongRow.getText());
         }
         if (recentsShortRow != null) {
             String mapped = controllerShortcut(PavoA11yService.recentsShortLabel(prefs));
             recentsShortRow.setText(String.format(
                     Loc.s(this, "Tap: %s  ·  tap to map"), mapped));
+            recentsShortRow.setContentDescription(recentsShortRow.getText());
         }
         if (perfShortcutRow != null) {
             String mapped = controllerShortcut(
                     PavoA11yService.controllerLabel(prefs));
             perfShortcutRow.setText(String.format(
                     Loc.s(this, "Shortcut: %s  ·  tap to map"), mapped));
+            perfShortcutRow.setContentDescription(perfShortcutRow.getText());
         }
         if (quickShortcutRow != null) {
             String mapped = controllerShortcut(
                     PavoA11yService.quickControllerLabel(prefs));
             quickShortcutRow.setText(String.format(
                     Loc.s(this, "Shortcut: %s  ·  tap to map"), mapped));
+            quickShortcutRow.setContentDescription(quickShortcutRow.getText());
         }
         if (quickComboRow != null) {
             quickComboRow.setText(comboLabel(prefs.quickCombo()));
+            quickComboRow.setContentDescription(quickComboRow.getText());
         }
         if (perfComboRow != null) {
             perfComboRow.setText(comboLabel(prefs.perfCombo()));
+            perfComboRow.setContentDescription(perfComboRow.getText());
         }
         if (drawerComboRow != null) {
             drawerComboRow.setText(comboLabel(prefs.drawerCombo()));
+            drawerComboRow.setContentDescription(drawerComboRow.getText());
         }
         if (status != null) {
             boolean on = panelShown;
@@ -1018,6 +1168,7 @@ public final class OverlayActivity extends PavoGlassActivity {
             status.setTextColor(on ? GREEN : MUTED);
             status.setBackground(Ui.rounded(on ? 0x1816C784 : 0x18FFFFFF, dp(12),
                     on ? 0x4469D98B : 0x33FFFFFF, dp(1)));
+            status.setContentDescription(status.getText());
         }
     }
 
@@ -1086,8 +1237,10 @@ public final class OverlayActivity extends PavoGlassActivity {
     private TextView comboRow(LinearLayout parent, final boolean overlay) {
         TextView row = text("", 10f, TEXT, false);
         row.setSingleLine(true);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinHeight(dp(24));
         row.setEllipsize(TextUtils.TruncateAt.END);
-        row.setPadding(dp(10), dp(7), dp(10), dp(7));
+        row.setPadding(dp(8), dp(2), dp(8), dp(2));
         row.setBackground(Ui.rounded(0x18FFFFFF, dp(11), 0x22FFFFFF, dp(1)));
         attachFocus(row);
         row.setOnClickListener(new View.OnClickListener() {
@@ -1112,7 +1265,7 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(7);
+        lp.topMargin = dp(3);
         parent.addView(row, lp);
         return row;
     }
@@ -1121,9 +1274,12 @@ public final class OverlayActivity extends PavoGlassActivity {
     private void clearRow(LinearLayout parent, final boolean overlay) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(dp(2), dp(7), 0, 0);
+        row.setPadding(dp(2), dp(1), 0, 0);
 
-        TextView shortcut = text("CLEAR SHORTCUT", 8.5f, 0x99FFFFFF, true);
+        TextView shortcut = text("CLEAR SHORTCUT", 9f, 0xCCFFFFFF, true);
+        shortcut.setGravity(Gravity.CENTER);
+        shortcut.setMinHeight(dp(20));
+        shortcut.setContentDescription("CLEAR SHORTCUT");
         shortcut.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1135,8 +1291,10 @@ public final class OverlayActivity extends PavoGlassActivity {
         row.addView(shortcut, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView combo = text("CLEAR COMBO", 8.5f, 0x99FFFFFF, true);
-        combo.setGravity(Gravity.END);
+        TextView combo = text("CLEAR COMBO", 9f, 0xCCFFFFFF, true);
+        combo.setGravity(Gravity.CENTER);
+        combo.setMinHeight(dp(20));
+        combo.setContentDescription("CLEAR COMBO");
         combo.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1183,10 +1341,11 @@ public final class OverlayActivity extends PavoGlassActivity {
 
     private TextView toggle(LinearLayout parent, String label, boolean on,
                             final Toggle callback) {
-        final TextView chip = text(label, compact ? 8.5f : 9.5f, TEXT, true);
+        final TextView chip = text(label, compact ? 9.5f : 10.5f, TEXT, true);
         chip.setGravity(Gravity.CENTER);
-        chip.setPadding(dp(compact ? 8 : 10), dp(compact ? 3 : 6),
-                dp(compact ? 8 : 10), dp(compact ? 3 : 6));
+        chip.setMinHeight(dp(28));
+        chip.setPadding(dp(compact ? 6 : 8), dp(2), dp(compact ? 6 : 8), dp(2));
+        chip.setContentDescription(label);
         attachFocus(chip);
         setChipSelected(chip, on);
         chip.setOnClickListener(new View.OnClickListener() {
@@ -1200,7 +1359,7 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(compact ? 3 : 5);
+        lp.topMargin = dp(3);
         parent.addView(chip, lp);
         return chip;
     }
@@ -1208,25 +1367,33 @@ public final class OverlayActivity extends PavoGlassActivity {
     private void setChipSelected(TextView chip, boolean selected) {
         if (chip == null) return;
         chip.setTag(selected);
+        chip.setSelected(selected);
         chip.setTextColor(selected ? 0xFF071018 : TEXT);
         chip.setBackground(Ui.rounded(selected ? accent : 0x1AFFFFFF, dp(10),
                 selected ? accent : 0x33FFFFFF, dp(1)));
+        try {
+            chip.setStateDescription(Loc.s(this, selected ? "On" : "Off"));
+        } catch (Throwable ignored) {
+        }
     }
 
     private TextView modeChip(String label) {
-        TextView chip = text(label, compact ? 7.5f : 8.5f, TEXT, true);
+        TextView chip = text(label, compact ? 9f : 10f, TEXT, true);
         chip.setGravity(Gravity.CENTER);
-        chip.setPadding(dp(compact ? 2 : 6), dp(compact ? 2 : 5),
-                dp(compact ? 2 : 6), dp(compact ? 2 : 5));
+        chip.setMinHeight(dp(28));
+        chip.setPadding(dp(compact ? 3 : 5), dp(2), dp(compact ? 3 : 5), dp(2));
+        chip.setContentDescription(label);
         attachFocus(chip);
         chip.setBackground(Ui.rounded(0x1AFFFFFF, dp(10), 0x33FFFFFF, dp(1)));
         return chip;
     }
 
     private void action(LinearLayout parent, String label, final Runnable run) {
-        TextView row = text(label, 9.5f, TEXT, true);
+        TextView row = text(label, 10f, TEXT, true);
         row.setGravity(Gravity.CENTER);
-        row.setPadding(dp(10), dp(6), dp(10), dp(6));
+        row.setMinHeight(dp(30));
+        row.setPadding(dp(8), dp(2), dp(8), dp(2));
+        row.setContentDescription(label);
         attachFocus(row);
         row.setBackground(actionBackground());
         row.setOnClickListener(new View.OnClickListener() {
@@ -1239,7 +1406,7 @@ public final class OverlayActivity extends PavoGlassActivity {
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(5);
+        lp.topMargin = dp(2);
         parent.addView(row, lp);
     }
 
@@ -1250,14 +1417,14 @@ public final class OverlayActivity extends PavoGlassActivity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hlp.topMargin = dp(4);
+        hlp.topMargin = dp(1);
         parent.addView(header, hlp);
 
-        TextView name = text(label, 9f, MUTED, false);
+        TextView name = text(label, 9.5f, MUTED, false);
         header.addView(name, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         final String shownSuffix = Loc.s(this, suffix);
-        final TextView valueView = text(value + shownSuffix, 9.5f, accent, true);
+        final TextView valueView = text(value + shownSuffix, 10f, accent, true);
         header.addView(valueView);
 
         SeekBar bar = new SeekBar(this);
@@ -1267,17 +1434,20 @@ public final class OverlayActivity extends PavoGlassActivity {
         GradientDrawable thumb = new GradientDrawable();
         thumb.setShape(GradientDrawable.OVAL);
         thumb.setColor(accent);
-        thumb.setSize(dp(16), dp(16));
+        thumb.setSize(dp(15), dp(15));
         bar.setThumb(thumb);
         bar.setThumbOffset(0);
         bar.setSplitTrack(false);
+        bar.setContentDescription(Loc.s(this, label));
         attachFocus(bar);
-        bar.setPadding(dp(10), dp(compact ? 0 : 2), dp(10), dp(compact ? 0 : 2));
+        bar.setPadding(dp(8), dp(1), dp(8), dp(1));
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 int v = min + progress;
                 valueView.setText(v + shownSuffix);
+                seekBar.setContentDescription(Loc.s(OverlayActivity.this, label)
+                        + ", " + v + shownSuffix);
                 if (!suppress) {
                     callback.onValue(v);
                     if (fromUser) haptic(seekBar);
@@ -1293,8 +1463,7 @@ public final class OverlayActivity extends PavoGlassActivity {
             }
         });
         parent.addView(bar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                compact ? dp(16) : ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
     }
 
     /** Controller focus ring drawn as a foreground so states stay intact. */

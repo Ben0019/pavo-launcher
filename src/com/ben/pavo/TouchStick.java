@@ -4,14 +4,20 @@ import java.util.Locale;
 
 /** Optional analog touch-stick region for games that need free movement. */
 final class TouchStick {
+    static final float MIN_RADIUS = 0.06f;
+    static final float MAX_RADIUS = 0.24f;
+    static final float DEFAULT_RADIUS = 0.16f;
+    static final float MIN_POS = 0.04f;
+    static final float MAX_POS = 0.96f;
+
     float x;
     float y;
     float radius;
 
     TouchStick(float x, float y, float radius) {
-        this.x = clamp(x, 0.04f, 0.96f);
-        this.y = clamp(y, 0.04f, 0.96f);
-        this.radius = clamp(radius, 0.08f, 0.24f);
+        this.x = clampPos(x);
+        this.y = clampPos(y);
+        this.radius = clampRadius(radius);
     }
 
     TouchStick copy() {
@@ -19,12 +25,13 @@ final class TouchStick {
     }
 
     void set(float nx, float ny) {
-        x = clamp(nx, 0.04f, 0.96f);
-        y = clamp(ny, 0.04f, 0.96f);
+        x = clampPos(nx);
+        y = clampPos(ny);
     }
 
     String encode() {
-        return String.format(Locale.US, "%.4f:%.4f:%.4f", x, y, radius);
+        return String.format(Locale.US, "%.4f:%.4f:%.4f",
+                clampPos(x), clampPos(y), clampRadius(radius));
     }
 
     static TouchStick decode(String raw) {
@@ -32,8 +39,12 @@ final class TouchStick {
             String[] f = raw.split(":");
             if (f.length == 3) {
                 try {
-                    return new TouchStick(Float.parseFloat(f[0]),
-                            Float.parseFloat(f[1]), Float.parseFloat(f[2]));
+                    float x = Float.parseFloat(f[0]);
+                    float y = Float.parseFloat(f[1]);
+                    float r = Float.parseFloat(f[2]);
+                    if (Float.isFinite(x) && Float.isFinite(y) && Float.isFinite(r)) {
+                        return new TouchStick(x, y, r);
+                    }
                 } catch (Throwable ignored) {
                 }
             }
@@ -42,10 +53,16 @@ final class TouchStick {
     }
 
     static TouchStick defaults() {
-        return new TouchStick(0.18f, 0.62f, 0.16f);
+        return new TouchStick(0.18f, 0.62f, DEFAULT_RADIUS);
     }
 
-    private static float clamp(float v, float min, float max) {
-        return Math.max(min, Math.min(max, v));
+    static float clampPos(float v) {
+        if (!Float.isFinite(v)) return 0.5f;
+        return Math.max(MIN_POS, Math.min(MAX_POS, v));
+    }
+
+    static float clampRadius(float v) {
+        if (!Float.isFinite(v)) return DEFAULT_RADIUS;
+        return Math.max(MIN_RADIUS, Math.min(MAX_RADIUS, v));
     }
 }

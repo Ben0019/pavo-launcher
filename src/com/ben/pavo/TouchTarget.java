@@ -9,6 +9,8 @@ final class TouchTarget {
     static final float DEFAULT_RADIUS = 0.058f;
     static final float MIN_RADIUS = 0.024f;
     static final float MAX_RADIUS = 0.13f;
+    static final float R3_DEFAULT_RADIUS = 0.16f;
+    static final int MAX_COUNT = 48;
     static final int A = 304;
     static final int B = 305;
     static final int X = 307;
@@ -55,16 +57,16 @@ final class TouchTarget {
     boolean hidden;
 
     TouchTarget(int code, String label, float x, float y) {
-        this(code, label, x, y, DEFAULT_RADIUS, 1f, false);
+        this(code, label, x, y, defaultRadiusFor(code), 1f, false);
     }
 
     TouchTarget(int code, String label, float x, float y,
                 float radius, float alpha, boolean hidden) {
         this.code = code;
-        this.label = label;
+        this.label = label == null ? labelFor(code) : label;
         this.x = clamp(x);
         this.y = clamp(y);
-        this.radius = clampRadius(radius);
+        this.radius = clampRadius(radius, code);
         this.alpha = clampAlpha(alpha);
         this.hidden = hidden;
     }
@@ -79,10 +81,10 @@ final class TouchTarget {
     }
 
     String encode() {
-        return code + ":" + String.format(Locale.US, "%.4f", x)
-                + ":" + String.format(Locale.US, "%.4f", y)
-                + ":" + String.format(Locale.US, "%.4f", radius)
-                + ":" + String.format(Locale.US, "%.4f", alpha)
+        return code + ":" + String.format(Locale.US, "%.4f", clamp(x))
+                + ":" + String.format(Locale.US, "%.4f", clamp(y))
+                + ":" + String.format(Locale.US, "%.4f", clampRadius(radius, code))
+                + ":" + String.format(Locale.US, "%.4f", clampAlpha(alpha))
                 + ":" + (hidden ? "1" : "0");
     }
 
@@ -101,42 +103,57 @@ final class TouchTarget {
 
     static List<TouchTarget> decode(String raw) {
         if (raw == null) return defaults();
+        if (raw.isEmpty()) return new ArrayList<>();
         List<TouchTarget> out = new ArrayList<>();
-        if (!raw.isEmpty()) {
-            for (String part : raw.split(";")) {
-                String[] fields = part.split(":");
-                if (fields.length < 3) continue;
-                try {
-                    int code = Integer.parseInt(fields[0]);
-                    float x = Float.parseFloat(fields[1]);
-                    float y = Float.parseFloat(fields[2]);
-                    float radius = fields.length >= 4
-                            ? Float.parseFloat(fields[3]) : DEFAULT_RADIUS;
-                    float alpha = fields.length >= 5
-                            ? Float.parseFloat(fields[4]) : 1f;
-                    boolean hidden = fields.length >= 6
-                            && "1".equals(fields[5]);
-                    boolean duplicate = false;
-                    for (TouchTarget existing : out) {
-                        if (existing.code == code) {
-                            duplicate = true;
-                            break;
-                        }
-                    }
-                    if (!duplicate) out.add(new TouchTarget(code, labelFor(code),
-                            x, y, radius, alpha, hidden));
-                } catch (Throwable ignored) {
+        for (String part : raw.split(";")) {
+            String[] fields = part.split(":");
+            if (fields.length < 3) continue;
+            try {
+                int code = Integer.parseInt(fields[0].trim());
+                float x = Float.parseFloat(fields[1]);
+                float y = Float.parseFloat(fields[2]);
+                float radius = fields.length >= 4
+                        ? Float.parseFloat(fields[3]) : defaultRadiusFor(code);
+                float alpha = fields.length >= 5
+                        ? Float.parseFloat(fields[4]) : 1f;
+                if (!Float.isFinite(x) || !Float.isFinite(y)
+                        || !Float.isFinite(radius) || !Float.isFinite(alpha)) {
+                    continue;
                 }
+                if (!isKnownCode(code)) continue;
+                // Older builds stored the R3 secondary stick with the small
+                // button radius; migrate that legacy default to the stick one.
+                if (code == R3_STICK && radius < TouchStick.MIN_RADIUS - 0.0001f) {
+                    radius = R3_DEFAULT_RADIUS;
+                }
+                boolean duplicate = false;
+                for (TouchTarget existing : out) {
+                    if (existing.code == code) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate && out.size() < MAX_COUNT) {
+                    boolean hidden = fields.length >= 6 && "1".equals(fields[5]);
+                    out.add(new TouchTarget(code, labelFor(code),
+                            x, y, radius, alpha, hidden));
+                }
+            } catch (Throwable ignored) {
             }
         }
+        // A non-empty but wholly corrupt layout falls back to usable defaults.
+        if (out.isEmpty()) return defaults();
         return out;
     }
 
     static String encode(List<TouchTarget> targets) {
         StringBuilder b = new StringBuilder();
+        int count = 0;
         for (TouchTarget t : targets) {
+            if (t == null) continue;
             if (b.length() > 0) b.append(';');
             b.append(t.encode());
+            if (++count >= MAX_COUNT) break;
         }
         return b.toString();
     }
@@ -153,6 +170,18 @@ final class TouchTarget {
 
     static boolean isFaceButton(int code) {
         return code == A || code == B || code == X || code == Y;
+    }
+
+    static boolean isKnownCode(int code) {
+        for (int c : PALETTE) {
+            if (c == code) return true;
+        }
+        return code == R3 || code == LEFT_JOY || code == RIGHT_JOY;
+    }
+
+    static float defaultRadiusFor(int code) {
+        if (code == R3_STICK) return R3_DEFAULT_RADIUS;
+        return DEFAULT_RADIUS;
     }
 
     static String labelFor(int code) {
@@ -189,14 +218,26 @@ final class TouchTarget {
     }
 
     private static float clamp(float v) {
+        if (!Float.isFinite(v)) return 0.5f;
         return Math.max(0.02f, Math.min(0.98f, v));
     }
 
     static float clampRadius(float v) {
+        return clampRadius(v, 0);
+    }
+
+    static float clampRadius(float v, int code) {
+        if (code == R3_STICK) {
+            if (!Float.isFinite(v)) return R3_DEFAULT_RADIUS;
+            return Math.max(TouchStick.MIN_RADIUS,
+                    Math.min(TouchStick.MAX_RADIUS, v));
+        }
+        if (!Float.isFinite(v)) return DEFAULT_RADIUS;
         return Math.max(MIN_RADIUS, Math.min(MAX_RADIUS, v));
     }
 
     static float clampAlpha(float v) {
+        if (!Float.isFinite(v)) return 1f;
         return Math.max(0.2f, Math.min(1f, v));
     }
 }

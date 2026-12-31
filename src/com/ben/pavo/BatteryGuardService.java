@@ -40,6 +40,9 @@ public final class BatteryGuardService extends Service {
     private int unpluggedPolls;
     private String lastStatus;
     private String lastToast = "";
+    private int lastRepairPerf = Integer.MIN_VALUE;
+    private int lastRepairFan = Integer.MIN_VALUE;
+    private long lastRepairAt;
 
     private static final class GuardOutcome {
         boolean stop;
@@ -92,10 +95,21 @@ public final class BatteryGuardService extends Service {
         }
     }
 
-    /** Idempotent safety cleanup/release through the serialized controller. */
+    /**
+     * Idempotent safety cleanup/release through the serialized controller.
+     * Without force, a manual separation request is left for the user.
+     */
     static void releaseInBackground(final Context c, final boolean force) {
         if (c == null) return;
-        DeviceHealthController.requestResetForSafety(c.getApplicationContext(), true);
+        final Context app = c.getApplicationContext();
+        try {
+            DeviceHealthStore store = new DeviceHealthStore(app);
+            if (!force && store.separated()) return;
+            if (force) store.clearSeparated();
+            if (force || store.guardSeparated()) store.setGuardSeparated(false);
+        } catch (Throwable ignored) {
+        }
+        DeviceHealthController.requestResetForSafety(app, true);
     }
 
     static void stop(Context c) {
@@ -195,8 +209,9 @@ public final class BatteryGuardService extends Service {
 
     /** Runs entirely on the guard worker thread. */
     private void runGuardTick(GuardOutcome out) {
-        // Heal a fan/performance pairing left by the charger or an older build.
-        PerfTuner.repairFanMode(this);
+        // Heal a fan/performance pairing left by the charger or an older build,
+        // but do not rewrite every poll while the pairing is already valid.
+        repairFanModeIfNeeded();
         DeviceHealthReader.Snapshot snap = DeviceHealthReader.read(this);
         int threshold = targetLevel(store);
         if (threshold < 0) {
@@ -215,13 +230,16 @@ public final class BatteryGuardService extends Service {
             out.wakeHold = false;
             return;
         }
-        out.wakeHold = snap.plugged;
+        out.wakeHold = false;
         if (snap.level < 0) return;
 
         if (snap.plugged) unpluggedPolls = 0;
         else unpluggedPolls++;
         boolean atLimit = snap.plugged && snap.level >= threshold;
         boolean release = unpluggedPolls >= 3 || snap.level <= threshold - 3;
+        // Only hold a partial wake lock while limiting/separation is actively
+        // engaged, not for the whole plugged idle/full period.
+        out.wakeHold = snap.plugged && (atLimit || snap.separated);
         boolean manual = store.separated();
         boolean owned = store.guardSeparated();
 
@@ -272,6 +290,38 @@ public final class BatteryGuardService extends Service {
                     out.toastSuffix = " · " + threshold + "%";
                 }
             }
+        }
+    }
+
+    /**
+     * Keep the firmware's fan/performance pairing legal for its tile, but only
+     * rewrite on a mismatch (and rate-limit failed repairs) instead of every poll.
+     */
+    private void repairFanModeIfNeeded() {
+        try {
+            int perf = PerfTuner.currentMode(this);
+            int fan;
+            try {
+                fan = android.provider.Settings.System.getInt(
+                        getContentResolver(), "fan_mode", PerfTuner.FAN_SMART);
+            } catch (Throwable ignored) {
+                fan = PerfTuner.FAN_SMART;
+            }
+            if (PerfTuner.fanModeFitsPerformance(fan, perf)) {
+                lastRepairPerf = perf;
+                lastRepairFan = fan;
+                return;
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            if (perf == lastRepairPerf && fan == lastRepairFan
+                    && now - lastRepairAt < 30000L) {
+                return;
+            }
+            lastRepairPerf = perf;
+            lastRepairFan = fan;
+            lastRepairAt = now;
+            PerfTuner.repairFanMode(this);
+        } catch (Throwable ignored) {
         }
     }
 

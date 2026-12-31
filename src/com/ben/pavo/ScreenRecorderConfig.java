@@ -32,6 +32,7 @@ final class ScreenRecorderConfig {
     private static final String EXTRA_MIC_AUDIO = "sr_mic_audio";
     private static final String EXTRA_TOUCHES = "sr_touches";
     private static final String EXTRA_HIDE_CONTROLS = "sr_hide_controls";
+    private static final String EXTRA_COMPACT = "sr_compact";
     private static final String EXTRA_WIDTH = "sr_width";
     private static final String EXTRA_HEIGHT = "sr_height";
     private static final String EXTRA_DENSITY = "sr_density";
@@ -46,30 +47,43 @@ final class ScreenRecorderConfig {
     final boolean micAudio;
     final boolean showTouches;
     final boolean hideControls;
+    final boolean compactAfterSave;
     final int width;
     final int height;
     final int densityDpi;
 
     ScreenRecorderConfig(int mode, int quality, int resolution, int format, int fps,
             int bitrateKbps, boolean deviceAudio, boolean micAudio, boolean showTouches,
-            boolean hideControls, int width, int height, int densityDpi) {
-        this.mode = mode;
-        this.quality = quality;
-        this.resolution = resolution;
-        this.format = format;
-        this.fps = fps;
-        this.bitrateKbps = bitrateKbps;
+            boolean hideControls, boolean compactAfterSave, int width, int height,
+            int densityDpi) {
+        // Single-app projection is only offered on Android 14+; anything else
+        // is a full-screen session even if an old extra asked for it.
+        this.mode = mode == MODE_SINGLE_APP && Build.VERSION.SDK_INT >= 34
+                ? MODE_SINGLE_APP : MODE_FULLSCREEN;
+        this.quality = clamp(quality, QUALITY_EFFICIENT, QUALITY_HIGH);
+        this.resolution = clamp(resolution, RES_480, RES_NATIVE);
+        this.format = format < FORMAT_MP4_AVC || format > FORMAT_AVI_AVC
+                ? FORMAT_MP4_AVC : format;
+        this.fps = clamp(fps, 1, 120);
+        this.bitrateKbps = clamp(bitrateKbps, 1000, 200000);
         this.deviceAudio = deviceAudio;
         this.micAudio = micAudio;
         this.showTouches = showTouches;
         this.hideControls = hideControls;
+        this.compactAfterSave = compactAfterSave;
         this.width = even(width);
         this.height = even(height);
-        this.densityDpi = Math.max(1, densityDpi);
+        this.densityDpi = clamp(densityDpi, 1, 2000);
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     private static int even(int value) {
-        return Math.max(2, value & ~1);
+        int v = Math.max(16, Math.min(8192, value));
+        v &= ~1;
+        return Math.max(16, v);
     }
 
     boolean hasAudio() {
@@ -139,6 +153,7 @@ final class ScreenRecorderConfig {
         intent.putExtra(EXTRA_MIC_AUDIO, micAudio);
         intent.putExtra(EXTRA_TOUCHES, showTouches);
         intent.putExtra(EXTRA_HIDE_CONTROLS, hideControls);
+        intent.putExtra(EXTRA_COMPACT, compactAfterSave);
         intent.putExtra(EXTRA_WIDTH, width);
         intent.putExtra(EXTRA_HEIGHT, height);
         intent.putExtra(EXTRA_DENSITY, densityDpi);
@@ -157,6 +172,7 @@ final class ScreenRecorderConfig {
                 intent.getBooleanExtra(EXTRA_MIC_AUDIO, false),
                 intent.getBooleanExtra(EXTRA_TOUCHES, true),
                 intent.getBooleanExtra(EXTRA_HIDE_CONTROLS, true),
+                intent.getBooleanExtra(EXTRA_COMPACT, true),
                 intent.getIntExtra(EXTRA_WIDTH, 1920),
                 intent.getIntExtra(EXTRA_HEIGHT, 1080),
                 intent.getIntExtra(EXTRA_DENSITY, 369));

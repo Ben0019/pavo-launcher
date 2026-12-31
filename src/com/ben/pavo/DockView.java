@@ -230,11 +230,15 @@ final class DockView extends LinearLayout {
         // localized shading and the liquid rim on top.
         // Same body as the app drawer card: one low-alpha smoky tint over the
         // live glass, with no extra readability scrim.
-        tintPaint.setColor(0x04070A12);
+        float tintScale = Math.max(0f, Math.min(2f, prefs.glassPercent() / 21f));
+        boolean lightGlass = prefs.lightGlass();
+        int darkA = Math.max(0, Math.min(255, Math.round((lightGlass ? 0x01 : 0x04) * tintScale)));
+        int lightA = Math.max(0, Math.min(255, Math.round((lightGlass ? 0x07 : 0x02) * tintScale)));
+        tintPaint.setColor((darkA << 24) | 0x00070A12);
         canvas.drawRoundRect(rect, radius, radius, tintPaint);
         // The drawer reads as a milky veil that lifts the backdrop; a faint
         // white layer gives the dock the same lift instead of a dark slab.
-        tintPaint.setColor(0x02E6EEFA);
+        tintPaint.setColor((lightA << 24) | 0x00E6EEFA);
         canvas.drawRoundRect(rect, radius, radius, tintPaint);
         // Frosted depth: lighter at the top, clearing towards the bottom, as
         // in the glass slab reference.

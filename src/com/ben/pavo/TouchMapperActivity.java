@@ -1,6 +1,7 @@
 package com.ben.pavo;
 
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -30,6 +31,8 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** Built-in Pavo app: maps the controller to on-screen touch controls. */
 public final class TouchMapperActivity extends PavoGlassActivity {
@@ -60,7 +63,6 @@ public final class TouchMapperActivity extends PavoGlassActivity {
     private TextView resetChip;
     private TextView chooseChip;
     private final List<View> nav = new ArrayList<>();
-    private long lastStickNav;
     private TextView rightHint;
     private TextView pserverChip;
     private String target = "";
@@ -69,10 +71,66 @@ public final class TouchMapperActivity extends PavoGlassActivity {
     private int rightMode = RightStick.OFF;
     private TouchStick rightZone = RightStick.defaultZone(RightStick.OFF);
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private boolean resetArmed;
+    private boolean savePending;
+    private boolean pserverChecked;
+    private boolean pserverReady;
+    private boolean pserverRoot;
+    private boolean pserverCheckInFlight;
+    private ControllerNav controllerNav;
+    private int stickDirX;
+    private int stickDirY;
+    private long stickRepeatAt;
+    private String iconTarget;
+    private String cachedTargetLabel;
+    private String cachedTargetDetail;
+    private Bitmap cachedTargetIcon;
     private final Runnable hideHud = new Runnable() {
         @Override
         public void run() {
             hidePerformanceOverlay();
+        }
+    };
+    private final Runnable disarmReset = new Runnable() {
+        @Override
+        public void run() {
+            resetArmed = false;
+            applyResetChip();
+        }
+    };
+    private final Runnable saveEditorTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!savePending) return;
+            savePending = false;
+            saveEditorNow();
+        }
+    };
+    private final Runnable refreshServiceTask = new Runnable() {
+        @Override
+        public void run() {
+            if (store != null && store.enabled()) TouchMapService.refresh(TouchMapperActivity.this);
+        }
+    };
+    private final Runnable pserverPoll = new Runnable() {
+        @Override
+        public void run() {
+            refreshPserverAsync();
+            main.postDelayed(this, 5000L);
+        }
+    };
+    private final Runnable stickRepeat = new Runnable() {
+        @Override
+        public void run() {
+            if (stickDirX == 0 && stickDirY == 0) return;
+            long now = SystemClock.uptimeMillis();
+            if (now >= stickRepeatAt) {
+                moveNav(stickDirX, stickDirY);
+                stickRepeatAt = now + 180L;
+            }
+            long delay = Math.max(16L, stickRepeatAt - SystemClock.uptimeMillis());
+            main.postDelayed(this, delay);
         }
     };
 
@@ -96,8 +154,13 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         hideBars();
         editor.setLayout(store.layout(target), stick, useStick,
                 new RightStick(rightMode, rightZone));
+        editor.setCombos(store.combos(target));
+        editor.setJoystickAppearance(store.leftJoyHidden(target),
+                store.leftJoyAlpha(target), store.rightJoyHidden(target),
+                store.rightJoyAlpha(target));
         updateTarget();
         updateStatus();
+        refreshPserverAsync();
     }
 
     @Override
@@ -107,19 +170,55 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         hidePerformanceOverlay();
         main.removeCallbacks(hideHud);
         main.postDelayed(hideHud, 700L);
+        reloadFromStore();
         if (store.enabled() && !target.isEmpty()) TouchMapService.start(this);
         updateStatus();
+        refreshPserverAsync();
+        main.removeCallbacks(pserverPoll);
+        main.postDelayed(pserverPoll, 5000L);
         main.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (appPicker == null) focusInitialControl();
+                if (appPicker == null && controllerNav != null) {
+                    controllerNav.decorateFocusables();
+                    focusInitialControl();
+                }
             }
-        }, 350L);
+        }, 250L);
+    }
+
+    private void reloadFromStore() {
+        if (store == null) return;
+        flushSaveEditor();
+        String stored = store.target();
+        if (!stored.isEmpty()) target = stored;
+        if (target.isEmpty() && !store.enabledApps().isEmpty()) {
+            target = store.enabledAppList().get(0);
+            store.setTarget(target);
+        }
+        stick = store.stick(target);
+        useStick = store.stickEnabled(target);
+        rightMode = store.rightMode(target);
+        rightZone = store.rightZone(target, rightMode);
+        if (editor != null) {
+            editor.setLayout(store.layout(target), stick, useStick,
+                    new RightStick(rightMode, rightZone));
+            editor.setCombos(store.combos(target));
+            editor.setJoystickAppearance(store.leftJoyHidden(target),
+                    store.leftJoyAlpha(target), store.rightJoyHidden(target),
+                    store.rightJoyAlpha(target));
+        }
+        resetArmed = false;
+        applyResetChip();
+        updateTarget();
     }
 
     @Override
     protected void onPause() {
         main.removeCallbacks(hideHud);
+        main.removeCallbacks(pserverPoll);
+        flushSaveEditor();
+        cancelStickNav();
         if (appPicker != null) {
             appPicker.dismiss();
             appPicker = null;
@@ -129,7 +228,21 @@ public final class TouchMapperActivity extends PavoGlassActivity {
 
     @Override
     protected void onDestroy() {
+        flushSaveEditor();
         main.removeCallbacksAndMessages(null);
+        cancelPendingSaves();
+        io.shutdownNow();
+        if (controllerNav != null) {
+            controllerNav.release();
+            controllerNav = null;
+        }
+        if (cachedTargetIcon != null && !cachedTargetIcon.isRecycled()) {
+            try {
+                cachedTargetIcon.recycle();
+            } catch (Throwable ignored) {
+            }
+        }
+        cachedTargetIcon = null;
         super.onDestroy();
     }
 
@@ -150,17 +263,29 @@ public final class TouchMapperActivity extends PavoGlassActivity {
             if (code == KeyEvent.KEYCODE_BUTTON_A
                     || code == KeyEvent.KEYCODE_DPAD_CENTER
                     || code == KeyEvent.KEYCODE_ENTER) {
-                if (event.getRepeatCount() == 0) activateNav();
+                if (event.getRepeatCount() == 0) {
+                    if (!hasValidFocus()) {
+                        focusInitialControl();
+                    } else {
+                        activateNav();
+                    }
+                }
                 return true;
             }
-            if (code == KeyEvent.KEYCODE_DPAD_DOWN
-                    || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                moveNav(1);
+            if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (event.getRepeatCount() == 0) moveNav(0, 1);
                 return true;
             }
-            if (code == KeyEvent.KEYCODE_DPAD_UP
-                    || code == KeyEvent.KEYCODE_DPAD_LEFT) {
-                moveNav(-1);
+            if (code == KeyEvent.KEYCODE_DPAD_UP) {
+                if (event.getRepeatCount() == 0) moveNav(0, -1);
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (event.getRepeatCount() == 0) moveNav(1, 0);
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                if (event.getRepeatCount() == 0) moveNav(-1, 0);
                 return true;
             }
         }
@@ -192,17 +317,34 @@ public final class TouchMapperActivity extends PavoGlassActivity {
                 x = event.getAxisValue(MotionEvent.AXIS_Z);
                 y = event.getAxisValue(MotionEvent.AXIS_RZ);
             }
-            if (Math.abs(x) > 0.60f || Math.abs(y) > 0.60f) {
-                long now = SystemClock.uptimeMillis();
-                if (ControllerNav.externalDpadRecent()) return true;
-                if (now - lastStickNav < 190L) return true;
-                lastStickNav = now;
-                if (Math.abs(y) >= Math.abs(x)) moveNav(y > 0f ? 1 : -1);
-                else moveNav(x > 0f ? 1 : -1);
+            int dx = 0;
+            int dy = 0;
+            if (Math.abs(x) >= 0.55f || Math.abs(y) >= 0.55f) {
+                if (Math.abs(y) >= Math.abs(x)) dy = y > 0f ? 1 : -1;
+                else dx = x > 0f ? 1 : -1;
+            }
+            if (dx == 0 && dy == 0) {
+                cancelStickNav();
                 return true;
             }
+            if (ControllerNav.externalDpadRecent()) return true;
+            if (dx != stickDirX || dy != stickDirY) {
+                stickDirX = dx;
+                stickDirY = dy;
+                moveNav(dx, dy);
+                stickRepeatAt = SystemClock.uptimeMillis() + 340L;
+                main.removeCallbacks(stickRepeat);
+                main.postDelayed(stickRepeat, 340L);
+            }
+            return true;
         }
         return super.onGenericMotionEvent(event);
+    }
+
+    private void cancelStickNav() {
+        stickDirX = 0;
+        stickDirY = 0;
+        main.removeCallbacks(stickRepeat);
     }
 
     private void hideBars() {
@@ -231,6 +373,12 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         cardLp.setMargins(dp(14), dp(12), dp(14), dp(12));
         root.addView(card, cardLp);
 
+        boolean portrait = getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_PORTRAIT
+                || getResources().getDisplayMetrics().heightPixels
+                > getResources().getDisplayMetrics().widthPixels;
+        boolean compact = portrait || Ui.widthDp(this) < 560;
+
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         card.addView(column, new LinearLayout.LayoutParams(
@@ -240,17 +388,19 @@ public final class TouchMapperActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.HORIZONTAL);
+        body.setOrientation(compact ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         body.setBaselineAligned(false);
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        bodyLp.topMargin = dp(10);
+        bodyLp.topMargin = dp(compact ? 6 : 10);
         column.addView(body, bodyLp);
 
         LinearLayout editorCard = section();
-        LinearLayout.LayoutParams editorLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f);
-        editorLp.rightMargin = dp(7);
+        LinearLayout.LayoutParams editorLp = compact
+                ? new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.15f)
+                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f);
+        if (!compact) editorLp.rightMargin = dp(7);
         body.addView(editorCard, editorLp);
 
         LinearLayout editorHeader = new LinearLayout(this);
@@ -263,22 +413,49 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         editorHeader.addView(editorTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         resetChip = chip("RESET", AMBER, 0x22FFC857, 0x55FFC857);
+        resetChip.setContentDescription(Loc.s(this, "Reset layout"));
         resetChip.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
+                if (target.isEmpty()) {
+                    LToast.makeText(TouchMapperActivity.this,
+                            Loc.s(TouchMapperActivity.this,
+                                    "Choose a target game first"), Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (!resetArmed) {
+                    resetArmed = true;
+                    applyResetChip();
+                    main.removeCallbacks(disarmReset);
+                    main.postDelayed(disarmReset, 3000L);
+                    return;
+                }
+                resetArmed = false;
+                main.removeCallbacks(disarmReset);
+                applyResetChip();
+                cancelPendingSaves();
                 List<TouchTarget> defaults = TouchTarget.defaults();
                 useStick = false;
                 stick = TouchStick.defaults();
                 rightMode = RightStick.OFF;
                 rightZone = RightStick.defaultZone(RightStick.OFF);
-                if (!target.isEmpty()) {
-                    store.setStickEnabled(target, false);
-                    store.setRightMode(target, RightStick.OFF);
-                }
+                store.setStickEnabled(target, false);
+                store.setRightMode(target, RightStick.OFF);
+                store.saveStick(target, stick);
+                store.saveLayout(target, defaults);
+                store.saveCombos(target, new ArrayList<>());
+                store.setButtonsHidden(target, false);
+                store.saveLeftJoyAppearance(target, false, 1f);
+                store.saveRightJoyAppearance(target, false, 1f);
                 editor.setLayout(defaults, stick, useStick,
                         new RightStick(rightMode, rightZone));
-                saveEditor();
+                editor.setCombos(new ArrayList<>());
+                saveEditorNow();
+                LToast.makeText(TouchMapperActivity.this,
+                        Loc.s(TouchMapperActivity.this, "Touch map reset"),
+                        Toast.LENGTH_SHORT).show();
+                updateTarget();
                 updateStatus();
             }
         });
@@ -286,10 +463,11 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         editorHeader.addView(resetChip);
 
         editor = new TouchMapEditorView(this);
+        editor.setContentDescription(Loc.s(this, "Touch map layout editor"));
         editor.setListener(new TouchMapEditorView.Listener() {
             @Override
             public void onLayoutMoved(boolean finished) {
-                saveEditor();
+                scheduleSaveEditor();
             }
         });
         LinearLayout.LayoutParams editorLp2 = new LinearLayout.LayoutParams(
@@ -307,9 +485,16 @@ public final class TouchMapperActivity extends PavoGlassActivity {
 
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
-        rightLp.leftMargin = dp(7);
+        LinearLayout.LayoutParams rightLp;
+        if (compact) {
+            rightLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.85f);
+            rightLp.topMargin = dp(6);
+        } else {
+            rightLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
+            rightLp.leftMargin = dp(7);
+        }
         body.addView(right, rightLp);
 
         right.addView(buildTargetCard(), new LinearLayout.LayoutParams(
@@ -331,16 +516,20 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         column.addView(footer);
 
         setupControllerNav();
+        controllerNav = new ControllerNav(this, root);
         setContentView(root);
     }
 
     private View buildHeader() {
         FrameLayout header = new FrameLayout(this);
+        boolean tight = Ui.widthDp(this) < 560
+                || getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_PORTRAIT;
 
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView title = text("TOUCH MAPPER", 19f, TEXT, true);
+        TextView title = text("TOUCH MAPPER", tight ? 16f : 19f, TEXT, true);
         title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.05f);
         title.setGravity(Gravity.CENTER);
@@ -348,7 +537,7 @@ public final class TouchMapperActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView subtitle = text(DeviceProfile.get(this).name.toUpperCase()
                 + "  ·  " + Loc.s(this, "CONTROLLER TO ON-SCREEN TOUCH"),
-                9.5f, MUTED, false);
+                tight ? 8f : 9.5f, MUTED, false);
         subtitle.setLetterSpacing(0.13f);
         subtitle.setGravity(Gravity.CENTER);
         subtitle.setPadding(0, dp(2), 0, 0);
@@ -376,6 +565,7 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         closeChip = text("\u00D7", 22f, 0xFFFF8A80, false);
         closeChip.setGravity(Gravity.CENTER);
         closeChip.setPadding(0, 0, 0, 0);
+        closeChip.setContentDescription(Loc.s(this, "Close"));
         closeChip.setBackground(navBackground(
                 new ColorDrawable(Color.TRANSPARENT)));
         closeChip.setOnClickListener(new View.OnClickListener() {
@@ -385,7 +575,7 @@ public final class TouchMapperActivity extends PavoGlassActivity {
                 finishAnimated();
             }
         });
-        controls.addView(closeChip, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        controls.addView(closeChip, new LinearLayout.LayoutParams(dp(44), dp(44)));
         return header;
     }
 
@@ -406,6 +596,7 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         boolean tight = Ui.widthDp(this) < 700;
         targetIcon = new ImageView(this);
         targetIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        targetIcon.setContentDescription(Loc.s(this, "Target game icon"));
         int iconSize = tight ? 36 : 44;
         row.addView(targetIcon, new LinearLayout.LayoutParams(dp(iconSize), dp(iconSize)));
 
@@ -600,11 +791,13 @@ public final class TouchMapperActivity extends PavoGlassActivity {
             return;
         }
         if (pkg.equals(target)) return;
+        flushSaveEditor();
         if (!target.isEmpty()) {
             store.saveLayout(target, editor.targets());
             store.saveStick(target, editor.stick());
             RightStick oldRight = editor.rightStick();
             store.saveRightZone(target, oldRight.mode, oldRight.zone);
+            store.setRightMode(target, oldRight.mode);
         }
         target = pkg;
         store.setTarget(target);
@@ -614,6 +807,13 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         rightZone = store.rightZone(target, rightMode);
         editor.setLayout(store.layout(target), stick, useStick,
                 new RightStick(rightMode, rightZone));
+        editor.setCombos(store.combos(target));
+        editor.setJoystickAppearance(store.leftJoyHidden(target),
+                store.leftJoyAlpha(target), store.rightJoyHidden(target),
+                store.rightJoyAlpha(target));
+        resetArmed = false;
+        main.removeCallbacks(disarmReset);
+        applyResetChip();
         updateTarget();
         updateStatus();
         if (store.enabled()) {
@@ -628,17 +828,18 @@ public final class TouchMapperActivity extends PavoGlassActivity {
             return;
         }
         if (!store.isAppEnabled(target)) {
-            if (!PServer.available()) {
+            if (pserverChecked && !pserverReady) {
                 LToast.makeText(this, "PServerBinder is unavailable", Toast.LENGTH_SHORT).show();
+                refreshPserverAsync();
                 return;
             }
-            saveEditor();
+            saveEditorNow();
             store.setAppEnabled(target, true);
             store.setTarget(target);
             TouchMapService.start(this);
             TouchMapService.refresh(this);
         } else {
-            saveEditor();
+            saveEditorNow();
             store.setAppEnabled(target, false);
             if (store.enabled()) TouchMapService.refresh(this);
             else TouchMapService.stop(this);
@@ -655,7 +856,7 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         store.setStickEnabled(target, useStick);
         editor.setLayout(editor.targets(), stick, useStick,
                 new RightStick(rightMode, rightZone));
-        saveEditor();
+        saveEditorNow();
         updateStatus();
     }
 
@@ -680,12 +881,30 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         store.setRightMode(target, rightMode);
         editor.setLayout(editor.targets(), stick, useStick,
                 new RightStick(rightMode, rightZone));
-        saveEditor();
+        saveEditorNow();
         updateStatus();
     }
 
-    private void saveEditor() {
-        if (target.isEmpty()) return;
+    private void scheduleSaveEditor() {
+        savePending = true;
+        main.removeCallbacks(saveEditorTask);
+        main.postDelayed(saveEditorTask, 140L);
+    }
+
+    private void cancelPendingSaves() {
+        savePending = false;
+        main.removeCallbacks(saveEditorTask);
+    }
+
+    private void flushSaveEditor() {
+        if (!savePending) return;
+        savePending = false;
+        main.removeCallbacks(saveEditorTask);
+        saveEditorNow();
+    }
+
+    private void saveEditorNow() {
+        if (target.isEmpty() || editor == null) return;
         stick = editor.stick();
         RightStick right = editor.rightStick();
         rightMode = right.mode;
@@ -693,12 +912,66 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         store.saveLayout(target, editor.targets());
         store.saveStick(target, stick);
         store.saveRightZone(target, rightMode, rightZone);
-        if (store.enabled()) TouchMapService.refresh(this);
-        updateTarget();
+        if (store.enabled()) {
+            main.removeCallbacks(refreshServiceTask);
+            main.postDelayed(refreshServiceTask, 160L);
+        }
+    }
+
+    private void applyResetChip() {
+        if (resetChip == null) return;
+        resetChip.setText(resetArmed ? "CONFIRM RESET" : "RESET");
+        resetChip.setTextColor(resetArmed ? 0xFFFF8A80 : AMBER);
+    }
+
+    private void refreshPserverAsync() {
+        if (pserverCheckInFlight) return;
+        pserverCheckInFlight = true;
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                final boolean ready = PServer.available();
+                final boolean root = PServer.isRootFallback();
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        pserverCheckInFlight = false;
+                        if (isFinishing() || isDestroyed()) return;
+                        pserverChecked = true;
+                        pserverReady = ready;
+                        pserverRoot = root;
+                        updatePserverChip();
+                        updateStatus();
+                    }
+                });
+            }
+        });
+    }
+
+    private void updatePserverChip() {
+        if (pserverChip == null) return;
+        if (!pserverChecked) {
+            pserverChip.setText("PSERVER");
+            pserverChip.setTextColor(accent);
+            pserverChip.setBackground(Ui.rounded(ThemeColors.withAlpha(0x1A),
+                    dp(10), ThemeColors.withAlpha(0x44), dp(1)));
+            return;
+        }
+        pserverChip.setText(pserverReady
+                ? (pserverRoot ? "ROOT READY" : "PSERVER READY")
+                : "PSERVER OFFLINE");
+        pserverChip.setTextColor(pserverReady ? GREEN : 0xFFFF8A80);
+        pserverChip.setBackground(Ui.rounded(pserverReady ? 0x2669D98B : 0x26FF8A80,
+                dp(10), pserverReady ? 0x5569D98B : 0x55FF8A80, dp(1)));
     }
 
     private void updateTarget() {
         if (targetIcon == null) return;
+        if (target.equals(iconTarget) && cachedTargetLabel != null) {
+            targetLabel.setText(cachedTargetLabel);
+            targetPkg.setText(cachedTargetDetail);
+            return;
+        }
         String label = "NO GAME SELECTED";
         String detail = "Choose a game without controller support";
         Bitmap icon = null;
@@ -717,20 +990,25 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         if (icon == null) {
             icon = Apps.letterTile(label, dp(88));
         }
+        Bitmap old = cachedTargetIcon;
+        cachedTargetIcon = icon;
+        iconTarget = target;
+        cachedTargetLabel = label;
+        cachedTargetDetail = detail;
         targetIcon.setImageBitmap(icon);
         targetLabel.setText(label);
         targetPkg.setText(detail);
+        if (old != null && old != icon && !old.isRecycled()) {
+            try {
+                old.recycle();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private void updateStatus() {
         if (pserverChip == null) return;
-        boolean ready = PServer.available();
-        boolean rootFallback = PServer.isRootFallback();
-        pserverChip.setText(ready ? (rootFallback ? "ROOT READY" : "PSERVER READY")
-                : "PSERVER OFFLINE");
-        pserverChip.setTextColor(ready ? GREEN : 0xFFFF8A80);
-        pserverChip.setBackground(Ui.rounded(ready ? 0x2669D98B : 0x26FF8A80,
-                dp(10), ready ? 0x5569D98B : 0x55FF8A80, dp(1)));
+        updatePserverChip();
 
         boolean enabled = store.isAppEnabled(target);
         int enabledCount = store.enabledCount();
@@ -809,6 +1087,10 @@ public final class TouchMapperActivity extends PavoGlassActivity {
     }
 
     private String appName(String pkg) {
+        if (pkg != null && pkg.equals(target) && cachedTargetLabel != null
+                && !cachedTargetLabel.startsWith("BTN")) {
+            return cachedTargetLabel;
+        }
         try {
             PackageManager pm = getPackageManager();
             return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)));
@@ -830,10 +1112,12 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         t.setLetterSpacing(0.06f);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(9), dp(6), dp(9), dp(6));
+        t.setMinHeight(dp(40));
         t.setBackground(Ui.rounded(fill, dp(10), border, dp(1)));
         t.setFocusable(true);
         t.setFocusableInTouchMode(true);
         t.setClickable(true);
+        t.setDefaultFocusHighlightEnabled(false);
         return t;
     }
 
@@ -859,45 +1143,80 @@ public final class TouchMapperActivity extends PavoGlassActivity {
         if (v == null) return;
         v.setFocusable(true);
         v.setFocusableInTouchMode(true);
+        v.setDefaultFocusHighlightEnabled(false);
         nav.add(v);
+    }
+
+    private boolean hasValidFocus() {
+        View focused = getCurrentFocus();
+        if (focused == null || !nav.contains(focused)) return false;
+        return focused.getVisibility() == View.VISIBLE && focused.isEnabled();
     }
 
     private void focusInitialControl() {
         // Match FanActivity: the app picker is the entry point, so the
         // controller starts there instead of on the enable switch.
-        View v = chooseChip != null ? chooseChip : toggle;
+        View v = chooseChip != null && chooseChip.getVisibility() == View.VISIBLE
+                ? chooseChip : toggle;
         if (v != null) v.requestFocus();
     }
 
-    private void moveNav(int direction) {
+    private void moveNav(int dx, int dy) {
         if (nav.isEmpty()) return;
         View current = getCurrentFocus();
-        int index = nav.indexOf(current);
-        if (index < 0) index = direction > 0 ? -1 : 0;
-        for (int i = 0; i < nav.size(); i++) {
-            index = (index + direction + nav.size()) % nav.size();
-            View candidate = nav.get(index);
-            if (candidate.getVisibility() == View.VISIBLE && candidate.isEnabled()
-                    && candidate.requestFocus()) {
-                return;
+        if (current == null || !nav.contains(current)
+                || current.getVisibility() != View.VISIBLE) {
+            focusInitialControl();
+            return;
+        }
+        int[] curLoc = new int[2];
+        current.getLocationOnScreen(curLoc);
+        float cx = curLoc[0] + current.getWidth() / 2f;
+        float cy = curLoc[1] + current.getHeight() / 2f;
+        View best = null;
+        float bestScore = Float.MAX_VALUE;
+        for (View v : nav) {
+            if (v == current || v.getVisibility() != View.VISIBLE || !v.isEnabled()) continue;
+            int[] loc = new int[2];
+            v.getLocationOnScreen(loc);
+            float vx = loc[0] + v.getWidth() / 2f;
+            float vy = loc[1] + v.getHeight() / 2f;
+            float vdx = vx - cx;
+            float vdy = vy - cy;
+            float projection = vdx * dx + vdy * dy;
+            if (projection < dp(8)) continue;
+            float perp = Math.abs(vdx * dy - vdy * dx);
+            float score = projection + perp * 1.8f;
+            if (score < bestScore) {
+                bestScore = score;
+                best = v;
             }
+        }
+        if (best == null) {
+            int index = nav.indexOf(current);
+            int step = (dy > 0 || dx > 0) ? 1 : -1;
+            for (int i = 1; i <= nav.size(); i++) {
+                int next = ((index + step * i) % nav.size() + nav.size()) % nav.size();
+                View candidate = nav.get(next);
+                if (candidate.getVisibility() == View.VISIBLE && candidate.isEnabled()) {
+                    best = candidate;
+                    break;
+                }
+            }
+        }
+        if (best != null && best.requestFocus()) {
+            Haptics.tick(best);
         }
     }
 
     private void activateNav() {
         View focused = getCurrentFocus();
-        if (focused == null || !nav.contains(focused)) {
-            moveNav(1);
+        if (focused == null || !nav.contains(focused)
+                || focused.getVisibility() != View.VISIBLE || !focused.isEnabled()) {
+            focusInitialControl();
             return;
         }
         focused.performClick();
-    }
-
-    private void addFocusable(View v) {
-        if (v == null) return;
-        v.setFocusable(true);
-        v.setFocusableInTouchMode(true);
-        v.setClickable(true);
     }
 
     private TextView text(String value, float size, int color, boolean medium) {

@@ -5,21 +5,24 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
-import android.util.Log;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewConfiguration;
 import android.view.WindowManager;
 
 import java.io.BufferedReader;
@@ -34,73 +37,57 @@ import java.util.concurrent.Executors;
  * non-interactive button guide while that game is in front.
  */
 public final class TouchMapService extends Service {
-    private static TouchMapService instance;
+    private static volatile TouchMapService instance;
     static final String ACTION_STOP = "com.ben.pavo.touchmap.STOP";
     static final String ACTION_REFRESH = "com.ben.pavo.touchmap.REFRESH";
 
+    private static final String TAG = "AuroraTouchMap";
     private static final String CHANNEL = "aurora_touch_mapper";
     private static final int NOTIFICATION_ID = 0x544D4150; // "TMAP"
-    private static final long POLL_MS = 1000L;
     private static final String SHORTCUT_SOCKET = "pavo-touchmap-shortcuts";
+    private static final long INACTIVE_GRACE_MS = 150L;
+    private static final long UNKNOWN_GRACE_MS = 1500L;
+    private static final long MIN_START_BACKOFF_MS = 1000L;
+    private static final long MAX_START_BACKOFF_MS = 10000L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final Object stateLock = new Object();
+    private final Object shortcutLock = new Object();
 
-    private TouchMapStore store;
+    private volatile TouchMapStore store;
     private WindowManager windowManager;
-    private TouchMapOverlayView overlay;
+    private volatile TouchMapOverlayView overlay;
     private TouchMapFabView fab;
     private WindowManager.LayoutParams fabParams;
     private boolean fabShown;
-    private TouchMapOverlayEditor mapEditor;
+    private volatile TouchMapOverlayEditor mapEditor;
     private volatile boolean editorOpen;
-    private boolean running;
-    private boolean tickInFlight;
-    private boolean reconfigure;
+    private volatile boolean running;
+    private volatile boolean stopping;
+    private volatile boolean destroyed;
+    private volatile boolean tickInFlight;
+    private volatile boolean reconfigure;
     private volatile boolean helperActive;
-    private boolean remapperStopped;
-    private String lastForegroundLog = "";
-    private boolean pausedForPerf;
-    private boolean perfOpenAtStart;
-    private long lastStartAttempt;
+    private volatile String helperTarget = "";
+    private volatile String activeTarget = "";
+    private volatile boolean screenInteractive = true;
+    private BroadcastReceiver screenReceiver;
+    private volatile boolean pausedForPerf;
+    private volatile boolean perfOpenAtStart;
+    private volatile long lastStartAttempt;
+    private volatile int startFailures;
+    private volatile long startBackoffMs = MIN_START_BACKOFF_MS;
+    private volatile int pserverFailures;
     private String notificationText = "";
-    private String shownTarget = "";
-    private String activeTarget = "";
-    private long inactiveSince;
-    private String editorTarget = "";
-    private String helperTarget = "";
+    private volatile String shownTarget = "";
+    private volatile long inactiveSince;
+    private volatile long unknownSince;
+    private volatile String editorTarget = "";
+    private volatile boolean overlayCaptureInFlight;
+    private volatile String lastOverlayKey;
     private volatile LocalServerSocket shortcutServer;
     private Thread shortcutThread;
-    private int perfShortcutCode = -1;
-    private int drawerShortcutCode = -1;
-    private boolean perfShortcutDown;
-    private boolean drawerShortcutDown;
-    private boolean perfShortcutLongFired;
-    private boolean drawerShortcutLongFired;
-    private boolean perfShortcutShownOnDown;
-    private boolean drawerShortcutShownOnDown;
-
-    private final Runnable perfShortcutLongPress = new Runnable() {
-        @Override
-        public void run() {
-            if (!perfShortcutDown) return;
-            perfShortcutLongFired = true;
-            schedule(0L);
-        }
-    };
-
-    private final Runnable drawerShortcutLongPress = new Runnable() {
-        @Override
-        public void run() {
-            if (!drawerShortcutDown) return;
-            drawerShortcutLongFired = true;
-            if (!PavoA11yService.isFloatingDrawerVisible()) {
-                pauseMapperForDrawer();
-            }
-            PavoInputService.showFloatingDrawerStyleFromShortcut(TouchMapService.this);
-            schedule(0L);
-        }
-    };
 
     static void start(Context context) {
         if (context == null) return;
@@ -121,7 +108,10 @@ public final class TouchMapService extends Service {
             intent.setAction(ACTION_STOP);
             context.startService(intent);
         } catch (Throwable ignored) {
-            context.stopService(new Intent(context, TouchMapService.class));
+            try {
+                context.stopService(new Intent(context, TouchMapService.class));
+            } catch (Throwable ignored2) {
+            }
         }
     }
 
@@ -141,7 +131,10 @@ public final class TouchMapService extends Service {
      * must protect their input from the virtual mapper.
      */
     static boolean isMapperEnabledForForeground(Context c) {
-        if (c == null || instance == null || !instance.running) return false;
+        TouchMapService s = instance;
+        if (c == null || s == null || !s.running || s.stopping) return false;
+        TouchMapStore store = s.store;
+        if (store == null) store = new TouchMapStore(c);
         String pkg = ForegroundApp.read(c);
         if (pkg == null || pkg.isEmpty()) return false;
         if (pkg.equals(c.getPackageName())
@@ -152,8 +145,13 @@ public final class TouchMapService extends Service {
                 || pkg.equals("com.odin.odinlauncher")) {
             return false;
         }
-        TouchMapStore store = new TouchMapStore(c);
         return store.enabled() && store.isAppEnabled(pkg);
+    }
+
+    /** True while the watcher service is alive and not shutting down. */
+    static boolean isActive() {
+        TouchMapService s = instance;
+        return s != null && s.running && !s.stopping;
     }
 
     /** Nudge the watcher so it pauses or resumes mapping as soon as a modal overlay changes. */
@@ -163,7 +161,7 @@ public final class TouchMapService extends Service {
         s.main.post(new Runnable() {
             @Override
             public void run() {
-                s.schedule(0L);
+                if (!s.destroyed) s.schedule(0L);
             }
         });
     }
@@ -173,43 +171,121 @@ public final class TouchMapService extends Service {
         super.onCreate();
         instance = this;
         running = true;
+        destroyed = false;
+        stopping = false;
         store = new TouchMapStore(this);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        screenInteractive = pm == null || pm.isInteractive();
+        registerScreenReceiver();
         createChannel();
         startForeground(NOTIFICATION_ID, notification("Touch Mapper ready"));
-        refreshShortcutCodes();
         startShortcutBridge();
+    }
+
+    private void registerScreenReceiver() {
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || intent.getAction() == null) return;
+                if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                    screenInteractive = false;
+                    schedule(0L);
+                } else if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                    screenInteractive = true;
+                    schedule(0L);
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenReceiver, filter);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "screen receiver unavailable", t);
+        }
+    }
+
+    private void unregisterScreenReceiver() {
+        if (screenReceiver == null) return;
+        try {
+            unregisterReceiver(screenReceiver);
+        } catch (Throwable ignored) {
+        }
+        screenReceiver = null;
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            store.disableAllApps();
-            cleanup();
-            stopSelf();
+            TouchMapStore store = this.store;
+            if (store != null) store.disableAllApps();
+            requestControlledStop();
             return START_NOT_STICKY;
         }
-        if (!store.enabled()) {
-            cleanup();
-            stopSelf();
+        TouchMapStore store = this.store;
+        if (store == null || !store.enabled()) {
+            requestControlledStop();
             return START_NOT_STICKY;
         }
         if (intent != null && ACTION_REFRESH.equals(intent.getAction())) {
             reconfigure = true;
+            lastStartAttempt = 0L;
+            startFailures = 0;
         }
         schedule(0L);
-        return START_STICKY;
+        return START_NOT_STICKY;
+    }
+
+    private void requestControlledStop() {
+        stopping = true;
+        main.removeCallbacksAndMessages(null);
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                cleanupBlocking();
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        cleanupViewsMain();
+                        if (!destroyed) stopSelf();
+                    }
+                });
+            }
+        });
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        requestControlledStop();
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        destroyed = true;
+        stopping = true;
         if (instance == this) instance = null;
         main.removeCallbacksAndMessages(null);
-        cleanup();
-        stopShortcutBridge();
-        io.shutdownNow();
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        unregisterScreenReceiver();
+        cleanupViewsMain();
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                cleanupBlocking();
+            }
+        });
+        io.shutdown();
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignored) {
+        }
         super.onDestroy();
     }
 
@@ -219,29 +295,61 @@ public final class TouchMapService extends Service {
     }
 
     private void schedule(long delay) {
-        main.removeCallbacks(tick);
-        main.postDelayed(tick, delay);
+        if (!running || destroyed || stopping) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            main.removeCallbacks(tick);
+            main.postDelayed(tick, Math.max(0L, delay));
+        } else {
+            final long when = Math.max(0L, delay);
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (running && !destroyed && !stopping) {
+                        main.removeCallbacks(tick);
+                        main.postDelayed(tick, when);
+                    }
+                }
+            });
+        }
     }
 
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            if (tickInFlight || !running) return;
+            if (!running || destroyed || stopping || tickInFlight) return;
             tickInFlight = true;
             io.execute(new Runnable() {
                 @Override
                 public void run() {
-                    boolean finish = processOnce();
+                    long delay;
+                    try {
+                        delay = processOnce();
+                    } catch (Throwable t) {
+                        Log.w(TAG, "poll failed", t);
+                        delay = 2000L;
+                    }
+                    final long nextDelay = delay;
                     main.post(new Runnable() {
                         @Override
                         public void run() {
                             tickInFlight = false;
-                            if (!running) return;
-                            if (finish) {
-                                cleanup();
-                                stopSelf();
+                            if (!running || destroyed || stopping) return;
+                            if (nextDelay < 0L) {
+                                io.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        cleanupBlocking();
+                                        main.post(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                cleanupViewsMain();
+                                                if (!destroyed && !stopping) stopSelf();
+                                            }
+                                        });
+                                    }
+                                });
                             } else {
-                                schedule(POLL_MS);
+                                schedule(nextDelay);
                             }
                         }
                     });
@@ -250,28 +358,63 @@ public final class TouchMapService extends Service {
         }
     };
 
-    /** @return true when the service should stop. */
-    private boolean processOnce() {
-        if (!store.enabled()) return true;
-        if (!PServer.available()) {
-            setNotification("PServerBinder unavailable");
+    private boolean isInteractive() {
+        if (!screenInteractive) return false;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    /** @return millis until the next poll, or negative to stop the service. */
+    private long processOnce() {
+        if (stopping || destroyed) return -1L;
+        TouchMapStore store = this.store;
+        if (store == null || !store.enabled()) return -1L;
+        if (!isInteractive()) {
+            pauseForInactive("Paused · screen off");
+            return 5000L;
+        }
+        if (!PServer.available()) {
+            long delay = Math.min(8000L, 1000L << Math.min(3, pserverFailures));
+            if (pserverFailures < 8) pserverFailures++;
+            if (!TouchMapManager.isRunning(this)) {
+                helperActive = false;
+                helperTarget = "";
+                hideOverlay();
+                hideFab();
+            }
+            setNotification("PServerBinder unavailable · retrying");
+            return delay;
+        }
+        pserverFailures = 0;
         if (shortcutServer == null) startShortcutBridge();
+        boolean canDraw = Settings.canDrawOverlays(this);
+        boolean canA11y = PavoA11yService.hasAccessibility();
+        if (!canDraw && !canA11y) {
+            if (helperActive || TouchMapManager.isRunning(this)) pauseHelper();
+            hideOverlay();
+            hideFab();
+            setNotification("Allow overlay or accessibility permission for Touch Mapper");
+            return 2000L;
+        }
         String rawPkg = foregroundPackage();
         boolean snapshotKnown = rawPkg != null && !rawPkg.isEmpty();
         if (!snapshotKnown) {
-            // No snapshot at all (PServer busy or between dumpsys writes) means
-            // "unknown", never "the game left". Keep whatever is running and wait
-            // for the next poll instead of tearing down a working controller.
-            inactiveSince = 0L;
-            return false;
+            long now = System.currentTimeMillis();
+            if (unknownSince == 0L) unknownSince = now;
+            if (now - unknownSince < UNKNOWN_GRACE_MS) return 300L;
+            pauseForInactive("Paused · foreground unknown");
+            return 700L;
         }
+        unknownSince = 0L;
         String pkg = usablePackage(rawPkg);
         boolean active = pkg != null && store.isAppEnabled(pkg);
         if (!rawPkg.equals(lastForegroundLog)) {
             lastForegroundLog = rawPkg;
-            Log.i("AuroraTouchMap", "foreground " + rawPkg + " active=" + active);
+            Log.i(TAG, "foreground " + rawPkg + " active=" + active);
         }
         if (active) {
             inactiveSince = 0L;
@@ -282,73 +425,67 @@ public final class TouchMapService extends Service {
             boolean perfPanel = PerfOverlayService.isOverlayPanelVisible();
             boolean drawerOpen = PavoA11yService.isFloatingDrawerVisible()
                     || PavoInputService.isFloatingDrawerVisible();
-            boolean modalOverlay = PerfOverlayService.isMenuOpen()
-                    || PerfOverlayService.isEditMode()
-                    || drawerOpen;
+            boolean quickOpen = QuickPanelHost.isVisible();
+            boolean regionOpen = RegionCapture.isVisible();
+            boolean perfInput = PerfOverlayService.isInputModal();
+            boolean perfMenu = PerfOverlayService.isMenuOpen()
+                    || PerfOverlayService.isEditMode();
+            boolean perfDetail = PerfOverlayService.isDetailOpen()
+                    || (PerfOverlayService.hasAnyOverlayVisible()
+                    && !PerfOverlayService.isOverlayPanelVisible()
+                    && !perfPanel);
+            boolean modalOverlay = perfMenu || perfInput || perfDetail
+                    || drawerOpen || quickOpen || regionOpen;
             if (modalOverlay) {
-                Log.i("AuroraTouchMap", "pause: menu=" + PerfOverlayService.isMenuOpen()
-                        + " edit=" + PerfOverlayService.isEditMode()
-                        + " drawer=" + drawerOpen);
+                pauseHelper();
                 hideFab();
                 hideOverlay();
-                if (helperActive || TouchMapManager.isRunning(this)) {
-                    TouchMapManager.stop(this);
-                }
-                // Every modal surface (drawer, overlay menu, edit mode) runs on
-                // the normal pass-through pipeline. Without it the controller is
-                // ungrabbed and no shortcut can close the menu again.
-                ControllerRemapManager.ensureInputDaemon(this);
-                helperActive = false;
-                helperTarget = "";
-                lastStartAttempt = 0L;
+                pausedForPerf = false;
                 setNotification("Mapping paused · overlay open");
-                return false;
+                return 500L;
             }
             showFab();
             if (editorOpen) {
                 hideOverlay();
                 setNotification("Editing " + appLabel(pkg));
-                return false;
+                return 1000L;
             }
             if (perfPanel) {
                 boolean mapping = helperActive || TouchMapManager.isRunning(this);
                 if (!pausedForPerf && mapping && !perfOpenAtStart) {
-                    // Opening the performance overlay hides the virtual controls
-                    // and hands the controller back to the normal pass-through
-                    // daemon, so the overlay can be used. Mapping resumes when it
-                    // is closed.
                     pausedForPerf = true;
                     hideFab();
                     hideOverlay();
-                    TouchMapManager.stop(this);
-                    helperActive = false;
-                    helperTarget = "";
-                    lastStartAttempt = 0L;
-                    remapperStopped = true;
-                    ControllerRemapManager.ensureInputDaemon(this);
+                    pauseHelper();
                     setNotification("Mapping paused · overlay open");
-                    return false;
+                    return 500L;
                 }
                 if (pausedForPerf) {
-                    // Still open: stay paused until it is closed again.
                     hideFab();
                     hideOverlay();
-                    return false;
+                    return 500L;
                 }
-                // The panel was already open before mapping started; keep
-                // mapping and only hide the guide so the overlay stays usable.
                 hideOverlay();
             } else {
                 pausedForPerf = false;
                 perfOpenAtStart = false;
             }
             if (!pkg.equals(helperTarget)) {
-                if (helperActive || TouchMapManager.isRunning(this)) {
-                    TouchMapManager.stop(this);
-                }
+                if (helperActive || TouchMapManager.isRunning(this)) pauseHelper();
                 helperActive = false;
                 helperTarget = "";
                 lastStartAttempt = 0L;
+                startFailures = 0;
+                startBackoffMs = MIN_START_BACKOFF_MS;
+            }
+            if (reconfigure) {
+                reconfigure = false;
+                pauseHelper();
+                helperActive = false;
+                helperTarget = "";
+                lastStartAttempt = 0L;
+                startFailures = 0;
+                startBackoffMs = MIN_START_BACKOFF_MS;
             }
             List<TouchTarget> layout = store.layout(pkg);
             boolean useStick = store.stickEnabled(pkg);
@@ -361,26 +498,29 @@ public final class TouchMapService extends Service {
             if (helperActive && !TouchMapManager.isRunning(this)) {
                 helperActive = false;
                 helperTarget = "";
-            }
-            if (reconfigure) {
-                reconfigure = false;
-                TouchMapManager.stop(this);
-                helperActive = false;
-                helperTarget = "";
                 lastStartAttempt = 0L;
             }
-            if (!helperActive
-                    && System.currentTimeMillis() - lastStartAttempt >= 1200L) {
-                lastStartAttempt = System.currentTimeMillis();
-                Log.i("AuroraTouchMap", "start helper for " + pkg);
-                // If the overlay panel is already open when mapping starts, keep
-                // mapping; only a panel opened later pauses the mapper.
+            long now = System.currentTimeMillis();
+            if (stopping || destroyed) return -1L;
+            if (!helperActive && now - lastStartAttempt >= startBackoffMs) {
+                lastStartAttempt = now;
+                Log.i(TAG, "start helper for " + pkg);
                 perfOpenAtStart = perfPanel;
                 setNotification("Starting touch map for " + appLabel(pkg) + "…");
                 helperActive = TouchMapManager.start(this, layout, stick, useStick, right,
-                        combos, rightHold, remapperStopped);
-                if (helperActive) helperTarget = pkg;
-                remapperStopped = true;
+                        combos, rightHold, false);
+                if (helperActive) {
+                    helperTarget = pkg;
+                    startFailures = 0;
+                    startBackoffMs = MIN_START_BACKOFF_MS;
+                } else {
+                    startFailures++;
+                    startBackoffMs = Math.min(MAX_START_BACKOFF_MS,
+                            MIN_START_BACKOFF_MS << Math.min(4, startFailures));
+                    // Manager restores the remapper on failure too; keep this as
+                    // a second safety net if start failed before handoff.
+                    ControllerRemapManager.ensureInputDaemon(this);
+                }
             }
             if (helperActive) {
                 if (!perfPanel) {
@@ -390,114 +530,119 @@ public final class TouchMapService extends Service {
                         + " · " + RightStick.label(right.mode));
             } else {
                 hideOverlay();
-                setNotification("Touch map unavailable · check PServer");
+                String error = TouchMapManager.lastError();
+                boolean waiting = now - lastStartAttempt < startBackoffMs;
+                if (waiting && error.isEmpty()) {
+                    setNotification("Touch map starting for " + appLabel(pkg) + "…");
+                } else {
+                    setNotification("Touch map unavailable"
+                            + (error.isEmpty() ? " · check PServer" : " · " + error));
+                }
             }
-            return false;
+            return Math.max(500L, Math.min(1000L, startBackoffMs));
         }
 
         long now = System.currentTimeMillis();
         if (inactiveSince == 0L) inactiveSince = now;
-        if (now - inactiveSince < 3000L) return false;
-        inactiveSince = 0L;
-        pausedForPerf = false;
-        hideOverlay();
-        hideFab();
-        discardEditor();
-        if (helperActive || TouchMapManager.isRunning(this)) {
-            Log.i("AuroraTouchMap", "stop helper for " + activeTarget
-                    + " (foreground " + rawPkg + ")");
-            TouchMapManager.stop(this);
-            helperActive = false;
-            helperTarget = "";
-        }
-        if (remapperStopped) {
-            remapperStopped = false;
-            ControllerRemapManager.ensureStarted(this);
-        }
+        if (now - inactiveSince < INACTIVE_GRACE_MS) return 120L;
+        pauseForInactive("Waiting for the enabled app");
         int count = store.enabledCount();
         setNotification(count == 1
                 ? "Waiting for the enabled app"
                 : "Waiting for " + count + " enabled apps");
-        shownTarget = "";
-        return false;
+        return 1000L;
     }
 
-    private void refreshShortcutCodes() {
-        Prefs prefs = new Prefs(this);
-        perfShortcutCode = RootlessUinput.rawForLabel(prefs.perfControllerRaw());
-        drawerShortcutCode = RootlessUinput.rawForLabel(prefs.drawerControllerRaw());
-        if (drawerShortcutCode == perfShortcutCode) drawerShortcutCode = -1;
+    private String lastForegroundLog = "";
+
+    private void pauseForInactive(String text) {
+        inactiveSince = 0L;
+        unknownSince = 0L;
+        pausedForPerf = false;
+        perfOpenAtStart = false;
+        hideOverlay();
+        hideFab();
+        if (editorOpen) discardEditor();
+        pauseHelper();
+        activeTarget = "";
+        helperActive = false;
+        helperTarget = "";
+        lastStartAttempt = 0L;
+        startFailures = 0;
+        startBackoffMs = MIN_START_BACKOFF_MS;
+        shownTarget = "";
+        setNotification(text);
+    }
+
+    private void pauseHelper() {
+        if (helperActive || TouchMapManager.isRunning(this)) {
+            TouchMapManager.stop(this);
+        }
+        helperActive = false;
+        helperTarget = "";
+        ControllerRemapManager.ensureInputDaemon(this);
     }
 
     private void startShortcutBridge() {
-        if (shortcutServer != null) return;
-        try {
-            shortcutServer = new LocalServerSocket(SHORTCUT_SOCKET);
-        } catch (Throwable t) {
-            // Retried from the poll loop; a name left over by a dying process
-            // must not disable the controller shortcuts for the whole session.
-            Log.w("AuroraTouchMap", "shortcut bridge unavailable", t);
-            shortcutServer = null;
-            return;
-        }
-        Log.i("AuroraTouchMap", "shortcut bridge listening");
-        shortcutThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                while (running && shortcutServer != null) {
-                    LocalSocket client = null;
-                    try {
-                        client = shortcutServer.accept();
-                        android.net.Credentials cred = client.getPeerCredentials();
-                        if (cred == null || cred.getUid() != 0) {
-                            try { client.close(); } catch (Throwable ignored) {}
-                            client = null;
-                            continue;
-                        }
-                        BufferedReader reader = new BufferedReader(new InputStreamReader(
-                                client.getInputStream(), StandardCharsets.UTF_8));
-                        String line;
-                        while (running && (line = reader.readLine()) != null) {
-                            handleShortcutLine(line);
-                        }
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (client != null) {
+        synchronized (shortcutLock) {
+            if (shortcutServer != null) return;
+            try {
+                final LocalServerSocket server = new LocalServerSocket(SHORTCUT_SOCKET);
+                shortcutServer = server;
+                Thread thread = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        while (running && !destroyed && shortcutServer == server) {
+                            LocalSocket client = null;
                             try {
-                                client.close();
+                                client = server.accept();
+                                android.net.Credentials cred = client.getPeerCredentials();
+                                if (cred == null || cred.getUid() != 0) {
+                                    try { client.close(); } catch (Throwable ignored) {}
+                                    client = null;
+                                    continue;
+                                }
+                                BufferedReader reader = new BufferedReader(new InputStreamReader(
+                                        client.getInputStream(), StandardCharsets.UTF_8));
+                                String line;
+                                while (running && (line = reader.readLine()) != null) {
+                                    handleShortcutLine(line);
+                                }
                             } catch (Throwable ignored) {
+                            } finally {
+                                if (client != null) {
+                                    try { client.close(); } catch (Throwable ignored) {}
+                                }
                             }
                         }
                     }
-                }
+                }, "touchmap-shortcuts");
+                thread.setDaemon(true);
+                thread.start();
+                shortcutThread = thread;
+                Log.i(TAG, "shortcut bridge listening");
+            } catch (Throwable t) {
+                // Retried from the poll loop; a name left over by a dying process
+                // must not disable the controller shortcuts for the whole session.
+                Log.w(TAG, "shortcut bridge unavailable", t);
+                shortcutServer = null;
             }
-        }, "touchmap-shortcuts");
-        shortcutThread.setDaemon(true);
-        shortcutThread.start();
+        }
     }
 
     private void stopShortcutBridge() {
-        LocalServerSocket server = shortcutServer;
-        shortcutServer = null;
+        LocalServerSocket server;
+        synchronized (shortcutLock) {
+            server = shortcutServer;
+            shortcutServer = null;
+            shortcutThread = null;
+        }
         if (server != null) {
             try {
                 server.close();
             } catch (Throwable ignored) {
             }
         }
-        main.removeCallbacks(perfShortcutLongPress);
-        main.removeCallbacks(drawerShortcutLongPress);
-        perfShortcutDown = false;
-        drawerShortcutDown = false;
-    }
-
-    private void pauseMapperForDrawer() {
-        if (helperActive || TouchMapManager.isRunning(this)) {
-            TouchMapManager.stop(this);
-        }
-        helperActive = false;
-        helperTarget = "";
-        lastStartAttempt = 0L;
     }
 
     private void handleShortcutLine(String line) {
@@ -510,7 +655,7 @@ public final class TouchMapService extends Service {
             main.post(new Runnable() {
                 @Override
                 public void run() {
-                    handleShortcutKey(code, value);
+                    if (!destroyed) handleShortcutKey(code, value);
                 }
             });
         } catch (Throwable ignored) {
@@ -521,7 +666,7 @@ public final class TouchMapService extends Service {
         // Route controller shortcuts through the normal pass-through handler so
         // they behave exactly as they do when Touch Mapper is not active.
         PavoInputService.handleRawKeyFromMapper(this, code, value);
-        if (value == 1) schedule(0L);
+        if (value == 1 && running && !destroyed) schedule(0L);
     }
 
     private String foregroundPackage() {
@@ -541,9 +686,6 @@ public final class TouchMapService extends Service {
         return pkg;
     }
 
-    private boolean overlayCaptureInFlight;
-    private String lastOverlayKey;
-
     private void showOverlay(final String target, final List<TouchTarget> layout,
                              final TouchStick stick, final boolean useStick,
                              final RightStick right, final List<TouchCombo> combos,
@@ -551,7 +693,8 @@ public final class TouchMapService extends Service {
         main.post(new Runnable() {
             @Override
             public void run() {
-                if (!running || editorOpen || !Settings.canDrawOverlays(TouchMapService.this)) return;
+                if (!running || destroyed || stopping || editorOpen
+                        || !Settings.canDrawOverlays(TouchMapService.this)) return;
                 if (overlay == null) {
                     if (overlayCaptureInFlight) return;
                     overlayCaptureInFlight = true;
@@ -566,9 +709,11 @@ public final class TouchMapService extends Service {
                             main.post(new Runnable() {
                                 @Override public void run() {
                                     overlayCaptureInFlight = false;
-                                    if (!running || editorOpen || overlay != null
+                                    if (!running || destroyed || stopping || editorOpen
+                                            || overlay != null
                                             || !Settings.canDrawOverlays(TouchMapService.this)) {
-                                        if (guideBackdrop != null && guideBackdrop.bitmap != null) {
+                                        if (guideBackdrop != null
+                                                && guideBackdrop.bitmap != null) {
                                             guideBackdrop.bitmap.recycle();
                                         }
                                         return;
@@ -590,9 +735,7 @@ public final class TouchMapService extends Service {
                                     try {
                                         windowManager.addView(view, lp);
                                     } catch (Throwable t) {
-                                        if (guideBackdrop != null && guideBackdrop.bitmap != null) {
-                                            guideBackdrop.bitmap.recycle();
-                                        }
+                                        view.releaseBackdrop();
                                         return;
                                     }
                                     overlay = view;
@@ -613,7 +756,10 @@ public final class TouchMapService extends Service {
     private void applyOverlayState(String target, List<TouchTarget> layout, TouchStick stick,
                                    boolean useStick, RightStick right, List<TouchCombo> combos,
                                    boolean buttonsHidden) {
-        if (overlay == null) return;
+        TouchMapOverlayView view = overlay;
+        if (view == null) return;
+        TouchMapStore store = this.store;
+        if (store == null) return;
         boolean leftHidden = store.leftJoyHidden(target);
         float leftAlpha = store.leftJoyAlpha(target);
         boolean rightHidden = store.rightJoyHidden(target);
@@ -653,36 +799,51 @@ public final class TouchMapService extends Service {
         String nextKey = key.toString();
         if (nextKey.equals(lastOverlayKey)) {
             if (!target.equals(shownTarget)) {
-                overlay.bringToFront();
+                view.bringToFront();
                 shownTarget = target;
             }
             return;
         }
         lastOverlayKey = nextKey;
-        overlay.setLayout(layout, stick, useStick, right, combos);
-        overlay.setButtonsHidden(buttonsHidden);
-        overlay.setJoystickAppearance(leftHidden, leftAlpha, rightHidden, rightAlpha);
-        overlay.bringToFront();
+        view.setLayout(layout, stick, useStick, right, combos);
+        view.setButtonsHidden(buttonsHidden);
+        view.setJoystickAppearance(leftHidden, leftAlpha, rightHidden, rightAlpha);
+        view.bringToFront();
         shownTarget = target;
+    }
+
+    private int[] screenSize() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30 && windowManager != null) {
+                Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return new int[]{bounds.width(), bounds.height()};
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        return new int[]{Math.max(1, dm.widthPixels), Math.max(1, dm.heightPixels)};
     }
 
     private void showFab() {
         main.post(new Runnable() {
             @Override
             public void run() {
-                if (!running || editorOpen
+                if (!running || destroyed || stopping || editorOpen
                         || !Settings.canDrawOverlays(TouchMapService.this)) return;
-                final int size = Ui.dp(TouchMapService.this, 44);
-                final android.util.DisplayMetrics dm =
-                        getResources().getDisplayMetrics();
+                final int[] screen = screenSize();
+                final int width = screen[0];
+                final int height = screen[1];
+                final int size = Ui.dp(TouchMapService.this, 48);
                 if (fab == null) {
                     fab = new TouchMapFabView(TouchMapService.this);
                     int fx = store.fabX();
                     int fy = store.fabY();
-                    if (fx == Integer.MIN_VALUE) fx = (dm.widthPixels - size) / 2;
+                    if (fx == Integer.MIN_VALUE) fx = (width - size) / 2;
                     if (fy == Integer.MIN_VALUE) fy = Ui.dp(TouchMapService.this, 10);
-                    fx = Math.max(0, Math.min(dm.widthPixels - size, fx));
-                    fy = Math.max(0, Math.min(dm.heightPixels - size, fy));
+                    fx = Math.max(0, Math.min(Math.max(0, width - size), fx));
+                    fy = Math.max(0, Math.min(Math.max(0, height - size), fy));
                     fabParams = new WindowManager.LayoutParams(
                             size, size,
                             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -695,6 +856,7 @@ public final class TouchMapService extends Service {
                     fabParams.y = fy;
                     fabParams.setTitle("Pavo touch map handle");
                     fab.setOnTouchListener(new View.OnTouchListener() {
+                        private int activePointer = MotionEvent.INVALID_POINTER_ID;
                         private float downRawX;
                         private float downRawY;
                         private int startX;
@@ -705,6 +867,7 @@ public final class TouchMapService extends Service {
                         public boolean onTouch(View v, MotionEvent e) {
                             switch (e.getActionMasked()) {
                                 case MotionEvent.ACTION_DOWN:
+                                    activePointer = e.getPointerId(0);
                                     downRawX = e.getRawX();
                                     downRawY = e.getRawY();
                                     startX = fabParams.x;
@@ -713,14 +876,20 @@ public final class TouchMapService extends Service {
                                     Haptics.tick(v);
                                     return true;
                                 case MotionEvent.ACTION_MOVE: {
+                                    if (activePointer == MotionEvent.INVALID_POINTER_ID) {
+                                        return true;
+                                    }
+                                    int index = e.findPointerIndex(activePointer);
+                                    if (index < 0) return true;
                                     float dx = e.getRawX() - downRawX;
                                     float dy = e.getRawY() - downRawY;
                                     if (Math.abs(dx) > Ui.dp(TouchMapService.this, 4)
                                             || Math.abs(dy) > Ui.dp(TouchMapService.this, 4)) {
                                         moved = true;
                                     }
-                                    int maxX = Math.max(0, dm.widthPixels - size);
-                                    int maxY = Math.max(0, dm.heightPixels - size);
+                                    int[] bounds = screenSize();
+                                    int maxX = Math.max(0, bounds[0] - size);
+                                    int maxY = Math.max(0, bounds[1] - size);
                                     fabParams.x = Math.max(0, Math.min(maxX,
                                             Math.round(startX + dx)));
                                     fabParams.y = Math.max(0, Math.min(maxY,
@@ -729,19 +898,39 @@ public final class TouchMapService extends Service {
                                         windowManager.updateViewLayout(fab, fabParams);
                                     } catch (Throwable ignored) {
                                     }
-                                    store.saveFabPosition(fabParams.x, fabParams.y);
                                     return true;
                                 }
+                                case MotionEvent.ACTION_POINTER_UP:
+                                    if (e.getPointerId(e.getActionIndex()) != activePointer) {
+                                        return true;
+                                    }
+                                    // fall through to finish the active pointer
                                 case MotionEvent.ACTION_UP:
-                                case MotionEvent.ACTION_CANCEL:
+                                case MotionEvent.ACTION_CANCEL: {
+                                    int pointerIndex = e.getActionIndex();
+                                    if (e.getActionMasked() == MotionEvent.ACTION_POINTER_UP
+                                            && e.getPointerId(pointerIndex) != activePointer) {
+                                        return true;
+                                    }
+                                    activePointer = MotionEvent.INVALID_POINTER_ID;
+                                    if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                                        fabParams.x = startX;
+                                        fabParams.y = startY;
+                                        try {
+                                            windowManager.updateViewLayout(fab, fabParams);
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
                                     store.saveFabPosition(fabParams.x, fabParams.y);
-                                    if (!moved) {
+                                    if (!moved && e.getActionMasked() == MotionEvent.ACTION_UP) {
                                         Haptics.click(fab);
                                         toggleEditor();
                                     }
                                     return true;
+                                }
+                                default:
+                                    return false;
                             }
-                            return false;
                         }
                     });
                 }
@@ -749,15 +938,27 @@ public final class TouchMapService extends Service {
                     int sx = store.fabX();
                     int sy = store.fabY();
                     if (sx != Integer.MIN_VALUE && sy != Integer.MIN_VALUE) {
-                        int maxX = Math.max(0, dm.widthPixels - size);
-                        int maxY = Math.max(0, dm.heightPixels - size);
-                        fabParams.x = Math.max(0, Math.min(maxX, sx));
-                        fabParams.y = Math.max(0, Math.min(maxY, sy));
-                        if (fabShown) {
-                            try {
-                                windowManager.updateViewLayout(fab, fabParams);
-                            } catch (Throwable ignored) {
-                            }
+                        int maxX = Math.max(0, width - size);
+                        int maxY = Math.max(0, height - size);
+                        int cx = Math.max(0, Math.min(maxX, sx));
+                        int cy = Math.max(0, Math.min(maxY, sy));
+                        if (cx != sx || cy != sy) {
+                            store.saveFabPosition(cx, cy);
+                        }
+                        fabParams.x = cx;
+                        fabParams.y = cy;
+                    } else {
+                        fabParams.x = Math.max(0, Math.min(Math.max(0, width - size),
+                                fabParams.x));
+                        fabParams.y = Math.max(0, Math.min(Math.max(0, height - size),
+                                fabParams.y));
+                    }
+                    fabParams.width = size;
+                    fabParams.height = size;
+                    if (fabShown) {
+                        try {
+                            windowManager.updateViewLayout(fab, fabParams);
+                        } catch (Throwable ignored) {
                         }
                     }
                 }
@@ -787,7 +988,6 @@ public final class TouchMapService extends Service {
         });
     }
 
-
     private void toggleEditor() {
         if (fabParams != null && fab != null) {
             store.saveFabPosition(fabParams.x, fabParams.y);
@@ -797,7 +997,7 @@ public final class TouchMapService extends Service {
     }
 
     private void openEditor() {
-        if (editorOpen || !Settings.canDrawOverlays(this)) return;
+        if (editorOpen || destroyed || stopping || !Settings.canDrawOverlays(this)) return;
         String target = !activeTarget.isEmpty() ? activeTarget : store.target();
         if (target.isEmpty() || !store.isAppEnabled(target)) return;
         editorOpen = true;
@@ -807,11 +1007,11 @@ public final class TouchMapService extends Service {
         io.execute(new Runnable() {
             @Override
             public void run() {
-                if (TouchMapManager.isRunning(TouchMapService.this)) {
-                    TouchMapManager.stop(TouchMapService.this);
-                }
+                TouchMapManager.stop(TouchMapService.this);
                 helperActive = false;
-                remapperStopped = true;
+                helperTarget = "";
+                lastStartAttempt = 0L;
+                ControllerRemapManager.ensureInputDaemon(TouchMapService.this);
             }
         });
         mapEditor = new TouchMapOverlayEditor(this, target, appLabel(target), store,
@@ -836,6 +1036,7 @@ public final class TouchMapService extends Service {
         } catch (Throwable t) {
             mapEditor = null;
             editorOpen = false;
+            editorTarget = "";
             return;
         }
         setNotification("Editing " + appLabel(target));
@@ -845,18 +1046,23 @@ public final class TouchMapService extends Service {
         if (!editorOpen) return;
         editorOpen = false;
         editorTarget = "";
-        if (mapEditor != null) {
-            mapEditor.save(false);
+        TouchMapOverlayEditor editor = mapEditor;
+        mapEditor = null;
+        if (editor != null) {
+            editor.save(false);
             try {
-                windowManager.removeView(mapEditor);
+                windowManager.removeView(editor);
             } catch (Throwable ignored) {
             }
-            mapEditor = null;
+            editor.releaseBackdrop();
         }
         if (fab != null) fab.setEditing(false);
         showFab();
         helperActive = false;
+        helperTarget = "";
         lastStartAttempt = 0L;
+        startFailures = 0;
+        startBackoffMs = MIN_START_BACKOFF_MS;
         setNotification("Applying touch map…");
         schedule(0L);
     }
@@ -865,20 +1071,21 @@ public final class TouchMapService extends Service {
         if (!editorOpen && mapEditor == null) return;
         editorOpen = false;
         editorTarget = "";
-        final TouchMapOverlayEditor e = mapEditor;
-        mapEditor = null;
         main.post(new Runnable() {
             @Override
             public void run() {
-                if (e != null) {
-                    e.save(false);
+                TouchMapOverlayEditor editor = mapEditor;
+                mapEditor = null;
+                if (editor != null) {
+                    editor.save(false);
                     try {
-                        windowManager.removeView(e);
+                        windowManager.removeView(editor);
                     } catch (Throwable ignored) {
                     }
+                    editor.releaseBackdrop();
                 }
-                if (fab != null) fab.setEditing(false);
-                showFab();
+                if (fab != null && !destroyed) fab.setEditing(false);
+                if (!destroyed && running && !stopping) showFab();
             }
         });
     }
@@ -887,31 +1094,68 @@ public final class TouchMapService extends Service {
         main.post(new Runnable() {
             @Override
             public void run() {
-                if (overlay == null) return;
-                try {
-                    windowManager.removeView(overlay);
-                } catch (Throwable ignored) {
-                }
+                TouchMapOverlayView view = overlay;
                 overlay = null;
                 lastOverlayKey = null;
+                if (view == null) return;
+                try {
+                    windowManager.removeView(view);
+                } catch (Throwable ignored) {
+                }
+                view.releaseBackdrop();
             }
         });
     }
 
-    private void cleanup() {
-        hideOverlay();
-        hideFab();
-        discardEditor();
-        if (helperActive || TouchMapManager.isRunning(this)) {
-            TouchMapManager.stop(this);
+    /** Main-thread view cleanup, safe to call from onDestroy and before stopSelf. */
+    private void cleanupViewsMain() {
+        TouchMapOverlayView view = overlay;
+        overlay = null;
+        lastOverlayKey = null;
+        if (view != null) {
+            try {
+                windowManager.removeView(view);
+            } catch (Throwable ignored) {
+            }
+            view.releaseBackdrop();
         }
+        if (fab != null && fabShown) {
+            try {
+                windowManager.removeView(fab);
+            } catch (Throwable ignored) {
+            }
+            fabShown = false;
+        }
+        TouchMapOverlayEditor editor = mapEditor;
+        mapEditor = null;
+        editorOpen = false;
+        editorTarget = "";
+        if (editor != null) {
+            try {
+                windowManager.removeView(editor);
+            } catch (Throwable ignored) {
+            }
+            editor.releaseBackdrop();
+        }
+    }
+
+    /** Worker-thread cleanup: controller daemon, remapper handoff and socket. */
+    private void cleanupBlocking() {
+        stopShortcutBridge();
+        TouchMapManager.stop(this);
         helperActive = false;
         helperTarget = "";
         activeTarget = "";
-        if (remapperStopped) {
-            remapperStopped = false;
-            ControllerRemapManager.ensureStarted(this);
-        }
+        editorOpen = false;
+        editorTarget = "";
+        pausedForPerf = false;
+        perfOpenAtStart = false;
+        inactiveSince = 0L;
+        unknownSince = 0L;
+        lastStartAttempt = 0L;
+        startFailures = 0;
+        startBackoffMs = MIN_START_BACKOFF_MS;
+        ControllerRemapManager.ensureInputDaemon(this);
     }
 
     private String appLabel(String pkg) {
@@ -924,10 +1168,18 @@ public final class TouchMapService extends Service {
     }
 
     private void setNotification(String text) {
-        if (text == null || text.equals(notificationText)) return;
-        notificationText = text;
+        String next = text == null ? "" : text;
+        synchronized (stateLock) {
+            if (next.equals(notificationText)) return;
+            notificationText = next;
+        }
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null) nm.notify(NOTIFICATION_ID, notification(text));
+        if (nm != null) {
+            try {
+                nm.notify(NOTIFICATION_ID, notification(next));
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private Notification notification(String text) {

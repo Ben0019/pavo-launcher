@@ -36,6 +36,14 @@ final class PerfOverlayView extends LinearLayout {
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint tintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint noisePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private RadialGradient accentHalo;
+    private LinearGradient sheenTop;
+    private LinearGradient shadeBottom;
+    private int legacyGradW = -1;
+    private int legacyGradH = -1;
+    private BitmapShader noiseShader;
+    private final Matrix noiseMatrix = new Matrix();
     private static Bitmap frostNoise;
     private final RectF rect = new RectF();
     private final int corner;
@@ -77,6 +85,7 @@ final class PerfOverlayView extends LinearLayout {
     private boolean compactMode;
     private TextView chipFps, chipCpu, chipGpu, chipBatt, chipRam, chipFan;
     private FusionHudRenderer fusion;
+    private boolean contentSizeChanged = true;
 
     PerfOverlayView(Context c) {
         super(c);
@@ -110,6 +119,7 @@ final class PerfOverlayView extends LinearLayout {
         stripText = new LTextView(c);
         stripText.setSingleLine(false);
         stripText.setMaxLines(2);
+        stripText.setEllipsize(android.text.TextUtils.TruncateAt.END);
         stripText.setHorizontallyScrolling(false);
         stripText.setIncludeFontPadding(false);
         String lang = Loc.languageCode(c);
@@ -132,7 +142,7 @@ final class PerfOverlayView extends LinearLayout {
             stripText.setText(b);
             return;
         }
-        Prefs p = new Prefs(getContext());
+        Prefs p = lastPrefs != null ? lastPrefs : new Prefs(getContext());
         boolean any = false;
         if (p.perfCpuTemp() || p.perfCpuClock() || p.perfCpuUsage()) {
             if (any) stripSep(b);
@@ -207,7 +217,7 @@ final class PerfOverlayView extends LinearLayout {
             if (any) stripSep(b);
             appendLocked(b, "PWR ", MUTED);
             appendLocked(b, String.format(Locale.US, "%.1fW", s.powerW),
-                    heat(s.powerW / 25f));
+                    powerHeat(s.powerW));
             any = true;
         }
         if (p.perfFps()) {
@@ -234,18 +244,28 @@ final class PerfOverlayView extends LinearLayout {
         }
         if (p.perfFan()) {
             if (any) stripSep(b);
-            appendLocked(b, "FAN ", MUTED);
-            String mode = p.autoPerfEnabled()
-                    ? AutoPerfMode.fanBiasLabel(getContext(), p.autoPerfFanBias())
-                    : FanProfile.activeLabel(getContext());
-            if (mode != null && !mode.isEmpty()) appendLocked(b, mode + " ", TEXT);
-            int duty = PerfTuner.fanPercent(getContext());
+            Context c = getContext();
+            appendLocked(b, Loc.s(c, "FAN") + " ", MUTED);
+            String mode = s.fanModeLabel;
+            if (mode == null || mode.trim().isEmpty()) mode = Loc.s(c, "STOCK");
+            appendLocked(b, mode + " ", TEXT);
+            int duty = s.fanPercent;
             appendLocked(b, duty >= 0 ? duty + "%" : "\u2014",
                     duty >= 0 ? heat(duty / 100f) : 0xFF8792A3);
+            String rpm = fanRpmText(c, s);
+            if (rpm != null) appendLocked(b, " \u00b7 " + rpm, MUTED);
             any = true;
         }
         if (!any) appendLocked(b, "no metrics selected", 0xFFC4CBD6);
         stripText.setText(b);
+    }
+
+    private static String fanRpmText(Context c, PerfStats s) {
+        if (s == null) return null;
+        int rpm = PerfSampler.fanRpm(s);
+        if (rpm < 0) return null;
+        String value = String.format(Loc.displayLocale(c), Loc.s(c, "%,d RPM"), rpm);
+        return PerfSampler.fanRpmEstimated(s) ? "~" + value : value;
     }
 
     private void appendLocked(android.text.SpannableStringBuilder b, String text, int color) {
@@ -292,7 +312,8 @@ final class PerfOverlayView extends LinearLayout {
     /** Current tuner preset shown in place of the static PERFORMANCE label. */
     private String presetName() {
         long now = android.os.SystemClock.uptimeMillis();
-        if (new Prefs(getContext()).autoPerfEnabled()) {
+        Prefs p = lastPrefs != null ? lastPrefs : new Prefs(getContext());
+        if (p.autoPerfEnabled()) {
             presetLabel = "AUTO";
             presetReadAt = now;
             return presetLabel;
@@ -328,7 +349,7 @@ final class PerfOverlayView extends LinearLayout {
 
     /** True when a panel-local point lands on the preset title or pill. */
     boolean hitPresetLabel(float x, float y) {
-        if (fusion != null) return fusion.hitPresetChip(x, y);
+        if (fusion != null) return fusion.hitPresetChip(x, y, getWidth(), getHeight());
         if (x < 0f || y < 0f || x > getWidth() || y > getHeight()) return false;
         if (titleView == null) return false;
         float tx = titleView.getLeft();
@@ -374,6 +395,8 @@ final class PerfOverlayView extends LinearLayout {
         editDoneAction = doneAction;
         if (editDoneBar != null) {
             editDoneBar.setVisibility(editing ? View.VISIBLE : View.GONE);
+            contentSizeChanged = true;
+            requestLayout();
         }
     }
 
@@ -383,13 +406,14 @@ final class PerfOverlayView extends LinearLayout {
         fusion.setHorizontal(isHorizontal);
         lastPrefs = new Prefs(c);
         setClipChildren(false);
-        editDoneBar = text("DONE", 11f, 0xFF061015, false);
+        editDoneBar = text(Loc.s(c, "DONE"), 11f, 0xFF061015, false);
         editDoneBar.setGravity(Gravity.CENTER);
         editDoneBar.setSingleLine(true);
         editDoneBar.setTypeface(Fonts.uiMedium());
         editDoneBar.setPadding(dp(8), dp(7), dp(8), dp(7));
         editDoneBar.setBackground(Ui.rounded(accent, dp(9)));
-        editDoneBar.setContentDescription("Finish moving and resizing the overlay");
+        editDoneBar.setContentDescription(
+                Loc.s(c, "Finish moving and resizing the overlay"));
         editDoneBar.setVisibility(View.GONE);
         editDoneBar.setOnClickListener(new OnClickListener() {
             @Override
@@ -400,6 +424,8 @@ final class PerfOverlayView extends LinearLayout {
         addView(editDoneBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         fusion.applyPrefs(lastPrefs);
+        setContentDescription(Loc.s(c, "Pinch to resize, long-press for the menu."));
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
     }
 
     private void buildCompactChips() {
@@ -408,7 +434,7 @@ final class PerfOverlayView extends LinearLayout {
         chipGpu = compactChip("GPU", 0xFFEF5350);
         chipBatt = compactChip("BATT", 0xFFBDBDBD);
         chipRam = compactChip("RAM", 0xFFFFEE58);
-        chipFan = compactChip("FAN", 0xFF4DD0E1);
+        chipFan = compactChip(Loc.s(getContext(), "FAN"), 0xFF4DD0E1);
         for (TextView chip : new TextView[]{chipFps, chipCpu, chipGpu, chipBatt, chipRam,
                 chipFan}) {
             compactBox.addView(chip);
@@ -480,7 +506,7 @@ final class PerfOverlayView extends LinearLayout {
         chipRam.setText("RAM " + textOf(ramAmount));
         chipRam.setVisibility(f >= 3 && p.perfRam() ? VISIBLE : GONE);
 
-        chipFan.setText("FAN " + textOf(fanDuty));
+        chipFan.setText(Loc.s(getContext(), "FAN") + " " + textOf(fanDuty));
         chipFan.setVisibility(f >= 3 && p.perfFan() ? VISIBLE : GONE);
     }
 
@@ -488,7 +514,12 @@ final class PerfOverlayView extends LinearLayout {
         lastPrefs = p;
         setPanelAlpha(p.perfOverlayAlpha());
         if (fusion != null) {
+            int oldW = (int) Math.ceil(fusion.width());
+            int oldH = (int) Math.ceil(fusion.height());
             fusion.applyPrefs(p);
+            int newW = (int) Math.ceil(fusion.width());
+            int newH = (int) Math.ceil(fusion.height());
+            if (oldW != newW || oldH != newH) contentSizeChanged = true;
             requestLayout();
             invalidate();
             return;
@@ -560,8 +591,12 @@ final class PerfOverlayView extends LinearLayout {
     void update(PerfStats s) {
         if (fusion != null) {
             lastStats = s;
+            int oldW = (int) Math.ceil(fusion.width());
+            int oldH = (int) Math.ceil(fusion.height());
             fusion.update(s);
-            requestLayout();
+            int newW = (int) Math.ceil(fusion.width());
+            int newH = (int) Math.ceil(fusion.height());
+            if (oldW != newW || oldH != newH) contentSizeChanged = true;
             invalidate();
             return;
         }
@@ -604,7 +639,7 @@ final class PerfOverlayView extends LinearLayout {
             setValue(ramAmount, "\u2014", 0xFF8792A3);
         }
 
-        int fanDutyPct = PerfTuner.fanPercent(getContext());
+        int fanDutyPct = s.fanPercent;
         setValue(fanDuty, fanDutyPct >= 0 ? fanDutyPct + "%" : "\u2014",
                 fanDutyPct >= 0 ? heat(fanDutyPct / 100f) : 0xFF8792A3);
 
@@ -614,7 +649,7 @@ final class PerfOverlayView extends LinearLayout {
         boolean powerKnown = s.powerW > 0f;
         setValue(battPower, powerKnown
                 ? String.format(Locale.US, "%.1fW", s.powerW) : "\u2014",
-                powerKnown ? heat(s.powerW / 25f) : 0xFF8792A3);
+                powerKnown ? powerHeat(s.powerW) : 0xFF8792A3);
 
         if (s.battery >= 0) {
             battery.setText(s.battery + "%");
@@ -646,6 +681,13 @@ final class PerfOverlayView extends LinearLayout {
                 cv.setVisibility(GONE);
             }
         }
+    }
+
+    /** True once after the rendered content size changed (needs a window measure). */
+    boolean consumeContentSizeChanged() {
+        boolean changed = contentSizeChanged;
+        contentSizeChanged = false;
+        return changed;
     }
 
     private LinearLayout metricRow() {
@@ -781,12 +823,21 @@ final class PerfOverlayView extends LinearLayout {
     @Override
     protected void onMeasure(int widthSpec, int heightSpec) {
         if (fusion != null) {
+            int widthMode = View.MeasureSpec.getMode(widthSpec);
+            int widthSize = View.MeasureSpec.getSize(widthSpec);
+            if (fusion.isHorizontal()) {
+                int avail = widthMode == View.MeasureSpec.UNSPECIFIED ? 0
+                        : Math.max(0, widthSize - getPaddingLeft() - getPaddingRight());
+                fusion.setMaxWidth(avail);
+            }
             int extra = 0;
             if (editDoneBar != null && editDoneBar.getVisibility() == View.VISIBLE) {
-                editDoneBar.measure(View.MeasureSpec.makeMeasureSpec(
-                                View.MeasureSpec.getSize(widthSpec),
-                                View.MeasureSpec.getMode(widthSpec) == View.MeasureSpec.UNSPECIFIED
-                                        ? View.MeasureSpec.UNSPECIFIED : View.MeasureSpec.AT_MOST),
+                int barWidth = widthMode == View.MeasureSpec.UNSPECIFIED
+                        ? View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                        : View.MeasureSpec.makeMeasureSpec(
+                                Math.max(0, widthSize - getPaddingLeft() - getPaddingRight()),
+                                View.MeasureSpec.AT_MOST);
+                editDoneBar.measure(barWidth,
                         View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
                 extra = editDoneBar.getMeasuredHeight() + dp(6);
             }
@@ -816,7 +867,11 @@ final class PerfOverlayView extends LinearLayout {
     @Override
     protected void onDraw(Canvas canvas) {
         if (fusion != null) {
-            fusion.draw(canvas, getWidth(), getHeight());
+            int inset = 0;
+            if (editDoneBar != null && editDoneBar.getVisibility() == View.VISIBLE) {
+                inset = editDoneBar.getHeight() + dp(5);
+            }
+            fusion.draw(canvas, getWidth(), getHeight(), inset);
             return;
         }
         float w = getWidth();
@@ -832,35 +887,41 @@ final class PerfOverlayView extends LinearLayout {
         canvas.drawRoundRect(rect, corner, corner, bgPaint);
 
         // Accent halo in the top corner gives the surface a lit, glassy depth.
-        tintPaint.setShader(new RadialGradient(w * 0.26f, h * 0.02f, w * 0.85f,
-                ThemeColors.withAlpha(0x1A), 0x00000000, Shader.TileMode.CLAMP));
+        if (legacyGradW != (int) w || legacyGradH != (int) h) {
+            legacyGradW = (int) w;
+            legacyGradH = (int) h;
+            accentHalo = new RadialGradient(w * 0.26f, h * 0.02f, w * 0.85f,
+                    ThemeColors.withAlpha(0x1A), 0x00000000, Shader.TileMode.CLAMP);
+            sheenTop = new LinearGradient(0, 0, 0, h * 0.30f,
+                    0x12FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP);
+            shadeBottom = new LinearGradient(0, h * 0.72f, 0, h,
+                    0x00000000, 0x30000000, Shader.TileMode.CLAMP);
+        }
+        tintPaint.setShader(accentHalo);
         canvas.drawRoundRect(rect, corner, corner, tintPaint);
-
-        tintPaint.setShader(new LinearGradient(0, 0, 0, h * 0.30f,
-                0x12FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        tintPaint.setShader(sheenTop);
         canvas.drawRoundRect(rect, corner, corner, tintPaint);
-        tintPaint.setShader(new LinearGradient(0, h * 0.72f, 0, h,
-                0x00000000, 0x30000000, Shader.TileMode.CLAMP));
+        tintPaint.setShader(shadeBottom);
         canvas.drawRoundRect(rect, corner, corner, tintPaint);
         tintPaint.setShader(null);
 
         if (frostNoise != null) {
-            BitmapShader noise = new BitmapShader(frostNoise,
-                    Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
-            Matrix nm = new Matrix();
-            nm.setScale(2f, 2f);
-            noise.setLocalMatrix(nm);
+            if (noiseShader == null) {
+                noiseShader = new BitmapShader(frostNoise,
+                        Shader.TileMode.REPEAT, Shader.TileMode.REPEAT);
+                noiseMatrix.setScale(2f, 2f);
+                noiseShader.setLocalMatrix(noiseMatrix);
+            }
             noisePaint.setAlpha(20);
-            noisePaint.setShader(noise);
+            noisePaint.setShader(noiseShader);
             canvas.drawRoundRect(rect, corner, corner, noisePaint);
             noisePaint.setShader(null);
         }
 
-        Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
-        border.setStyle(Paint.Style.STROKE);
-        border.setStrokeWidth(dp(1));
-        border.setColor(ThemeColors.withAlpha(0x66));
-        canvas.drawRoundRect(rect, corner, corner, border);
+        borderPaint.setStyle(Paint.Style.STROKE);
+        borderPaint.setStrokeWidth(dp(1));
+        borderPaint.setColor(ThemeColors.withAlpha(0x66));
+        canvas.drawRoundRect(rect, corner, corner, borderPaint);
     }
 
     static int heat(float t) {
@@ -885,6 +946,11 @@ final class PerfOverlayView extends LinearLayout {
     /** Same green-to-red ramp for any 0..1 level, ignoring the lowest quarter. */
     static int levelHeat(float ratio) {
         return heat((ratio - 0.25f) / 0.75f);
+    }
+
+    /** Shared power-draw heat scale (0..15 W) for every overlay/log surface. */
+    static int powerHeat(float watts) {
+        return heat(Math.max(0f, watts) / 15f);
     }
 
     static int fpsColor(int fps) {
@@ -926,6 +992,9 @@ final class PerfOverlayView extends LinearLayout {
         private final RectF box = new RectF();
         private boolean primed;
         private final float density;
+        private LinearGradient fillGradient;
+        private int fillGradientColor;
+        private float fillGradientH;
 
         FpsGraphView(Context c) {
             super(c);
@@ -1004,10 +1073,16 @@ final class PerfOverlayView extends LinearLayout {
             }
             fillPath.lineTo(w, h);
             fillPath.close();
-            fill.setShader(new LinearGradient(0, 0, 0, h,
-                    (color & 0x00FFFFFF) | 0x55000000,
-                    (color & 0x00FFFFFF) | 0x05000000,
-                    Shader.TileMode.CLAMP));
+            if (fillGradient == null || fillGradientColor != color
+                    || fillGradientH != h) {
+                fillGradient = new LinearGradient(0, 0, 0, h,
+                        (color & 0x00FFFFFF) | 0x55000000,
+                        (color & 0x00FFFFFF) | 0x05000000,
+                        Shader.TileMode.CLAMP);
+                fillGradientColor = color;
+                fillGradientH = h;
+            }
+            fill.setShader(fillGradient);
             canvas.drawPath(fillPath, fill);
             fill.setShader(null);
             line.setColor(color);

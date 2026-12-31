@@ -14,7 +14,7 @@ final class PerfStats {
     long gpuCapHz;
     int cpuUsage;
     int gpuUsage;
-    int battery;
+    int battery = -1;
     long memTotalKb;
     long memAvailKb;
     int memPercent;
@@ -27,6 +27,8 @@ final class PerfStats {
 
     String targetPkg;
     String targetCls;
+    /** Guest game title when the foreground app is a Windows/console emulator. */
+    String gameLabel;
     long appRamKb;
     float powerW;
     float batteryTempC;
@@ -40,6 +42,12 @@ final class PerfStats {
     boolean coreStatsKnown;
     boolean thermalHot;
     String throttle = "NONE";
+
+    /** Fan duty sampled off the main thread (-1 when unavailable). */
+    int fanPercent = -1;
+    String fanModeLabel;
+    /** Active tuner preset read off the main thread. */
+    String presetLabel;
 
     final float[] coreUsage = new float[MAX_CORES];
     final long[] coreHz = new long[MAX_CORES];

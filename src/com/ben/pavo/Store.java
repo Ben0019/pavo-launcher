@@ -322,9 +322,25 @@ final class Store {
     }
 
     boolean contains(String key) {
+        if (key == null) return false;
         for (List<Item> p : pages) {
             for (Item it : p) {
-                if (it != null && it.key().equals(key)) return true;
+                if (it == null) continue;
+                if (it.key().equals(key)) return true;
+                if (it.type == Item.TYPE_FOLDER) {
+                    for (Item child : it.children) {
+                        if (child != null && child.key().equals(key)) return true;
+                    }
+                }
+            }
+        }
+        for (Item it : dock) {
+            if (it == null) continue;
+            if (it.key().equals(key)) return true;
+            if (it.type == Item.TYPE_FOLDER) {
+                for (Item child : it.children) {
+                    if (child != null && child.key().equals(key)) return true;
+                }
             }
         }
         return false;

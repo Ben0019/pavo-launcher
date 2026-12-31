@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -47,6 +48,13 @@ public final class BenchmarkActivity extends PavoGlassActivity {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final AtomicLong fanRequestGen = new AtomicLong();
+    private volatile boolean fanTouched;
+    private volatile boolean fanBlocked;
+    private final AtomicLong clockRequestGen = new AtomicLong();
+    private volatile boolean clockBlocked;
+    private volatile boolean clockTouched;
+    private long lastOwnerCheckMs;
     private final AtomicBoolean cpuRun = new AtomicBoolean(false);
     private final AtomicLong cpuOps = new AtomicLong();
     private final List<Thread> cpuThreads = new ArrayList<>();
@@ -115,8 +123,8 @@ public final class BenchmarkActivity extends PavoGlassActivity {
     private Runnable fanHoldTask;
     private long startMs;
     private long durationMs;
-    private PerfTuner.State original;
-    private boolean tuned;
+    private volatile PerfTuner.State original;
+    private volatile boolean tuned;
     private final Object tuningLock = new Object();
     private PerfSampler sampler;
     private int lastCpuUsage;
@@ -172,6 +180,13 @@ public final class BenchmarkActivity extends PavoGlassActivity {
             lastGpuTemp = gpuTemp;
             recordSample(cpuTemp, gpuTemp, lastCpuUsage, lastGpuUsage, gpuFps);
             recordThrottle(stats);
+            long now = SystemClock.uptimeMillis();
+            if (!clockBlocked && now - lastOwnerCheckMs >= 1000L) {
+                lastOwnerCheckMs = now;
+                // Latch an owner that appears mid-run even if it is gone again
+                // before the final snapshot restore.
+                if (clockOwnedByOther(BenchmarkActivity.this)) clockBlocked = true;
+            }
             float[] temps = new float[]{cpuTemp, gpuTemp};
             if (stage != null) {
                 stage.setState(progress, cpuTemp, gpuTemp, lastCpuUsage,
@@ -317,7 +332,9 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         if (running) finishRun(false);
         dismissResultDialog();
         restoreTuning();
-        worker.shutdownNow();
+        // Let the queued fan hand-back finish on the worker instead of
+        // interrupting it mid-command; no new tasks are accepted.
+        worker.shutdown();
         super.onDestroy();
     }
 
@@ -855,8 +872,21 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         tunerHoldTask = new Runnable() {
             @Override public void run() {
                 if (!running) return;
-                applyTunerClocks(tunerConfig);
-                main.postDelayed(this, 1000L);
+                final TuneConfig cfg = tunerConfig;
+                if (cfg != null && !clockBlocked) {
+                    final long gen = clockRequestGen.incrementAndGet();
+                    try {
+                        worker.execute(new Runnable() {
+                            @Override public void run() {
+                                if (!running || clockBlocked
+                                        || gen != clockRequestGen.get()) return;
+                                applyTunerClocks(cfg);
+                            }
+                        });
+                    } catch (RejectedExecutionException ignored) {
+                    }
+                }
+                if (running) main.postDelayed(this, 1000L);
             }
         };
         main.postDelayed(tunerHoldTask, 1000L);
@@ -867,16 +897,166 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         tunerHoldTask = null;
     }
 
+    /** True while Auto, a tuner service, external tuner or HOLD owns clocks. */
+    private boolean clockOwnedByOther(Context app) {
+        if (app == null) return true;
+        try {
+            Prefs p = new Prefs(app);
+            if (p.autoPerfEnabled() || AutoPerfService.isRunning()) return true;
+            if (PerfTuneService.isRunning() || PerAppTuneService.isRunning()) return true;
+            if (ExternalTuner.ownsClocks(app)) return true;
+            // Active HOLD preference with the tuner master switch on.
+            if (p.tunerServicesEnabled() && p.perfHoldEnabled()) return true;
+        } catch (Throwable ignored) {
+            return true;
+        }
+        return false;
+    }
+
+    /** Re-checked on the worker immediately before every clock write/restore. */
+    private boolean canTouchFirmwareClocks() {
+        if (clockBlocked) return false;
+        if (clockOwnedByOther(getApplicationContext())) {
+            clockBlocked = true;
+            return false;
+        }
+        return true;
+    }
+
+    private boolean writeCpuClocks(PerfTuner.Cpu c, int max, int min,
+                                   String governor) {
+        if (c == null || c.freqs == null || c.freqs.length == 0 || max <= 0) {
+            return false;
+        }
+        if (!canTouchFirmwareClocks()) return false;
+        int wantMax = PerfTuner.snapMax(c.freqs, max);
+        if (wantMax <= 0) return false;
+        int floor = Math.max(c.floorMin, c.freqs[0]);
+        int wantMin = Math.max(floor, Math.max(0, min));
+        wantMin = Math.min(wantMax, PerfTuner.snapMin(c.freqs, wantMin));
+        String gov = PerfTuner.resolveGovernor(c, governor);
+        clockTouched = true;
+        return PerfTuner.setCpuPServer(c, wantMax, wantMin, gov);
+    }
+
+    private boolean writeGpuClocks(PerfTuner.Gpu g, int max, int min) {
+        if (g == null || g.freqs == null || g.freqs.length == 0 || max <= 0) {
+            return false;
+        }
+        if (!canTouchFirmwareClocks()) return false;
+        int wantMax = PerfTuner.snapMax(g.freqs, max);
+        if (wantMax <= 0) return false;
+        int wantMin = Math.max(g.freqs[0], Math.max(0, min));
+        wantMin = Math.min(wantMax, PerfTuner.snapMin(g.freqs, wantMin));
+        clockTouched = true;
+        return PerfTuner.setGpuPServer(g, wantMax, wantMin);
+    }
+
+    private void writeGpuPct(PerfTuner.Gpu g, int pct) {
+        if (g == null || g.freqs == null || g.freqs.length == 0) return;
+        int clock = frequencyForPct(g.freqs, pct);
+        if (clock <= 0) return;
+        writeGpuClocks(g, clock, clock);
+    }
+
     private void applyTunerClocks(TuneConfig cfg) {
-        if (cfg == null || original == null) return;
-        if (original.efficiency != null && cfg.p0Max > 0) {
-            PerfTuner.setCpuPServer(original.efficiency, cfg.p0Max, cfg.p0Min, cfg.p0Gov);
+        PerfTuner.State state = original;
+        if (cfg == null || state == null) return;
+        if (!canTouchFirmwareClocks()) return;
+        TuneConfig c = cfg.copy();
+        if (!c.normalizeForState(state) || !c.isUsable()) return;
+        if (state.efficiency != null) {
+            writeCpuClocks(state.efficiency, c.p0Max, c.p0Min, c.p0Gov);
         }
-        if (original.performance != null && cfg.p6Max > 0) {
-            PerfTuner.setCpuPServer(original.performance, cfg.p6Max, cfg.p6Min, cfg.p6Gov);
+        if (state.performance != null) {
+            writeCpuClocks(state.performance, c.p6Max, c.p6Min, c.p6Gov);
         }
-        if (original.gpu != null && original.gpu.freqs.length > 0 && cfg.gpuMax > 0) {
-            PerfTuner.setGpuPServer(original.gpu, cfg.gpuMax, cfg.gpuMin);
+        if (state.gpu != null) {
+            writeGpuClocks(state.gpu, c.gpuMax, c.gpuMin);
+        }
+    }
+
+    /** True while Pavo, Auto or another tuner owns the blower. */
+    private boolean fanOwnedByOther(Context app) {
+        Prefs p = new Prefs(app);
+        return p.fanControlEnabled() || p.autoPerfEnabled()
+                || ExternalTuner.ownsFan(app);
+    }
+
+    /** Re-checked on the worker immediately before every fan write. */
+    private boolean canTouchFirmwareFan() {
+        if (fanBlocked) return false;
+        if (fanOwnedByOther(getApplicationContext())) {
+            fanBlocked = true;
+            return false;
+        }
+        return true;
+    }
+
+    private static PerfTuner.Fan copyFan(PerfTuner.Fan f) {
+        if (f == null) return null;
+        PerfTuner.Fan c = new PerfTuner.Fan();
+        c.mode = f.mode;
+        c.speedPref = f.speedPref;
+        c.state = f.state;
+        c.enable = f.enable;
+        c.duty = f.duty;
+        c.period = f.period;
+        c.rpm = f.rpm;
+        return c;
+    }
+
+    private void queueFanWrite(final int mode, final int percent) {
+        if (fanBlocked || worker.isShutdown()) return;
+        final long gen = fanRequestGen.incrementAndGet();
+        try {
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    if (gen != fanRequestGen.get()) return;
+                    if (!running) return;
+                    if (!canTouchFirmwareFan()) return;
+                    if (mode == PerfTuner.FAN_MANUAL) {
+                        PerfTuner.setFanManualPServer(percent);
+                    } else {
+                        PerfTuner.setFanMode(BenchmarkActivity.this, mode);
+                    }
+                    fanTouched = true;
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private void queueFanWriteForCurrent() {
+        if (fanManual) {
+            if (fanPct > 0) queueFanWrite(PerfTuner.FAN_MANUAL, fanPct);
+        } else if (fanModeIndex == 0) {
+            queueFanWrite(PerfTuner.FAN_LOW, 0);
+        } else if (fanModeIndex == 2) {
+            queueFanWrite(PerfTuner.FAN_HIGH, 0);
+        }
+        // STOCK: leave the active/system fan policy alone.
+    }
+
+    private void restoreOriginalFan(PerfTuner.Fan snapshot) {
+        if (snapshot == null) return;
+        if (fanBlocked) return;
+        if (!fanTouched) return;
+        if (!canTouchFirmwareFan()) return;
+        PerfTuner.restoreFanSnapshot(BenchmarkActivity.this, snapshot);
+        fanTouched = false;
+    }
+
+    private void queueFanRestore(final PerfTuner.Fan snapshot) {
+        if (snapshot == null || worker.isShutdown()) return;
+        final PerfTuner.Fan copy = copyFan(snapshot);
+        try {
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    restoreOriginalFan(copy);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
         }
     }
 
@@ -888,14 +1068,16 @@ public final class BenchmarkActivity extends PavoGlassActivity {
             // the firmware's own low/high curves instead of the old hardcoded
             // step table that fought the user's Fan Control setup.
             if (fanModeIndex == 1) return;
-            PerfTuner.setFanMode(this, fanModeIndex == 0
-                    ? PerfTuner.FAN_LOW : PerfTuner.FAN_HIGH);
+            queueFanWrite(fanModeIndex == 0 ? PerfTuner.FAN_LOW : PerfTuner.FAN_HIGH, 0);
             return;
         }
+        if (fanBlocked) return;
+        if (fanPct > 0) queueFanWrite(PerfTuner.FAN_MANUAL, fanPct);
         fanHoldTask = new Runnable() {
             @Override public void run() {
                 if (!running) return;
-                PerfTuner.setFanManualPServer(fanPct);
+                if (fanBlocked) return;
+                if (fanPct > 0) queueFanWrite(PerfTuner.FAN_MANUAL, fanPct);
                 main.postDelayed(this, 2000L);
             }
         };
@@ -959,23 +1141,24 @@ public final class BenchmarkActivity extends PavoGlassActivity {
 
     private void applyLiveTuning() {
         if (!running || !tuned || original == null) return;
-        if (!useTunerClocks) {
-            if (cpuEffPct > 0) stressCpu(original.efficiency, cpuEffPct, cpuEffGovernor);
-            if (cpuPerfPct > 0) stressCpu(original.performance, cpuPerfPct, cpuPerfGovernor);
-            if (gpuPct > 0 && original.gpu != null
-                    && original.gpu.freqs.length > 0) {
-                int clock = frequencyForPct(original.gpu.freqs, gpuPct);
-                PerfTuner.setGpuPServer(original.gpu, clock, clock);
-            }
+        final TuneConfig cfg = useTunerClocks ? tunerConfig : null;
+        final PerfTuner.State state = original;
+        final long gen = clockRequestGen.incrementAndGet();
+        try {
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    if (!running || clockBlocked || gen != clockRequestGen.get()) return;
+                    if (useTunerClocks) {
+                        if (cfg != null) applyTunerClocks(cfg);
+                    } else if (state != null) {
+                        applyTuning(state);
+                    } else {
+                        queueFanWriteForCurrent();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
         }
-        if (fanManual) {
-            if (fanPct > 0) PerfTuner.setFanManualPServer(fanPct);
-        } else if (fanModeIndex == 0) {
-            PerfTuner.setFanMode(this, PerfTuner.FAN_LOW);
-        } else if (fanModeIndex == 2) {
-            PerfTuner.setFanMode(this, PerfTuner.FAN_HIGH);
-        }
-        // STOCK: leave the active/system fan policy alone.
     }
 
     private void stopFanHold() {
@@ -983,6 +1166,9 @@ public final class BenchmarkActivity extends PavoGlassActivity {
             main.removeCallbacks(fanHoldTask);
             fanHoldTask = null;
         }
+        // Invalidate queued fan writes so a stopped run cannot write after
+        // its restore task.
+        fanRequestGen.incrementAndGet();
     }
 
     private int lengthToProgress(int seconds) {
@@ -1258,8 +1444,15 @@ public final class BenchmarkActivity extends PavoGlassActivity {
                 final boolean pserver = PerfTuner.preparePServer();
                 pserverActive = pserver;
                 original = PerfTuner.readStateLocal(BenchmarkActivity.this);
+                fanRequestGen.incrementAndGet();
+                fanTouched = false;
+                fanBlocked = false;
+                clockRequestGen.incrementAndGet();
+                clockBlocked = false;
+                clockTouched = false;
+                lastOwnerCheckMs = 0L;
                 if (!running) return;
-                if (pserver && original != null) {
+                if (pserver && original != null && canTouchFirmwareClocks()) {
                     if (useTunerClocks) {
                         // Run at the clocks saved in the Performance Tuner and
                         // keep re-asserting them: the vendor perf daemon raises
@@ -1272,7 +1465,7 @@ public final class BenchmarkActivity extends PavoGlassActivity {
                     tuned = true;
                 }
                 if (!running) {
-                    restoreTuning();
+                    restoreTuningOnWorker();
                     return;
                 }
                 main.post(new Runnable() {
@@ -1339,31 +1532,22 @@ public final class BenchmarkActivity extends PavoGlassActivity {
     private void applyTuning(PerfTuner.State s) {
         synchronized (tuningLock) {
             if (s == null) return;
-        if (!useTunerClocks) {
-            if (cpuEffPct > 0) stressCpu(s.efficiency, cpuEffPct, cpuEffGovernor);
-            if (cpuPerfPct > 0) stressCpu(s.performance, cpuPerfPct, cpuPerfGovernor);
-            if (gpuPct > 0 && s.gpu != null && s.gpu.freqs.length > 0) {
-                int clock = frequencyForPct(s.gpu.freqs, gpuPct);
-                PerfTuner.setGpuPServer(s.gpu, clock, clock);
+            if (!useTunerClocks) {
+                if (cpuEffPct > 0) stressCpu(s.efficiency, cpuEffPct, cpuEffGovernor);
+                if (cpuPerfPct > 0) stressCpu(s.performance, cpuPerfPct, cpuPerfGovernor);
+                if (gpuPct > 0 && s.gpu != null) writeGpuPct(s.gpu, gpuPct);
             }
-        }
-        if (fanManual) {
-            if (fanPct > 0) PerfTuner.setFanManualPServer(fanPct);
-        } else if (fanModeIndex == 0) {
-            PerfTuner.setFanMode(this, PerfTuner.FAN_LOW);
-        } else if (fanModeIndex == 2) {
-            PerfTuner.setFanMode(this, PerfTuner.FAN_HIGH);
-        }
-        // STOCK: leave the active/system fan policy alone.
+            queueFanWriteForCurrent();
         }
     }
 
     private void stressCpu(PerfTuner.Cpu c, int pct, String governor) {
-        if (c == null || c.freqs.length == 0) return;
+        if (c == null || c.freqs == null || c.freqs.length == 0) return;
         int clock = frequencyForPct(c.freqs, pct);
+        if (clock <= 0) return;
         String gov = governor;
         boolean available = false;
-        if (gov != null) {
+        if (gov != null && c.governors != null) {
             for (String g : c.governors) {
                 if (gov.equals(g)) {
                     available = true;
@@ -1372,34 +1556,87 @@ public final class BenchmarkActivity extends PavoGlassActivity {
             }
         }
         if (!available) gov = c.governor;
-        PerfTuner.setCpuPServer(c, clock, clock, gov);
+        writeCpuClocks(c, clock, clock, gov);
     }
 
+    private static boolean validCpuSnapshot(PerfTuner.Cpu c) {
+        return c != null && c.freqs != null && c.freqs.length > 0
+                && c.max > 0 && c.min >= 0 && c.min <= c.max;
+    }
+
+    private static boolean validGpuSnapshot(PerfTuner.Gpu g) {
+        return g != null && g.freqs != null && g.freqs.length > 0
+                && g.max > 0 && g.min >= 0 && g.min <= g.max;
+    }
+
+    /**
+     * Main-thread restore requests run on the worker so privileged clock writes
+     * and the pending-generation check are serialized with live writes.
+     */
     private void restoreTuning() {
         stopTunerHold();
-        tunerConfig = null;
+        clockRequestGen.incrementAndGet();
+        final PerfTuner.State snap = takeOriginalForRestore();
+        if (snap == null) return;
+        if (worker.isShutdown()) {
+            restoreTuningSnapshot(snap);
+            return;
+        }
+        try {
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    restoreTuningSnapshot(snap);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            restoreTuningSnapshot(snap);
+        }
+    }
+
+    private void restoreTuningOnWorker() {
+        stopTunerHold();
+        clockRequestGen.incrementAndGet();
+        PerfTuner.State snap = takeOriginalForRestore();
+        if (snap != null) restoreTuningSnapshot(snap);
+    }
+
+    private PerfTuner.State takeOriginalForRestore() {
+        PerfTuner.State snap;
         synchronized (tuningLock) {
-            if (original == null) {
-                tuned = false;
-                return;
-            }
-            if (original.efficiency != null) {
-                PerfTuner.setCpuPServer(original.efficiency, original.efficiency.max,
-                        original.efficiency.min, original.efficiency.governor);
-            }
-            if (original.performance != null) {
-                PerfTuner.setCpuPServer(original.performance, original.performance.max,
-                        original.performance.min, original.performance.governor);
-            }
-            if (original.gpu != null) {
-                PerfTuner.setGpuPServer(original.gpu, original.gpu.max, original.gpu.min);
-            }
-            if (original.fan != null) {
-                PerfTuner.setFanModePServer(original.fan.mode);
-                PerfTuner.setFanSpeedPServer(original.fan.speedPref);
-            }
+            snap = original;
             original = null;
             tuned = false;
+            tunerConfig = null;
+        }
+        return snap;
+    }
+
+    private void restoreTuningSnapshot(PerfTuner.State snap) {
+        if (snap == null) return;
+        // Never write the pre-run snapshot over an owner that appeared mid-run.
+        if (clockTouched) {
+            if (canTouchFirmwareClocks()) {
+                if (validCpuSnapshot(snap.efficiency)) {
+                    writeCpuClocks(snap.efficiency, snap.efficiency.max,
+                            snap.efficiency.min, snap.efficiency.governor);
+                }
+                if (validCpuSnapshot(snap.performance)) {
+                    writeCpuClocks(snap.performance, snap.performance.max,
+                            snap.performance.min, snap.performance.governor);
+                }
+                if (validGpuSnapshot(snap.gpu)) {
+                    writeGpuClocks(snap.gpu, snap.gpu.max, snap.gpu.min);
+                }
+            }
+            clockTouched = false;
+        }
+        PerfTuner.Fan fanToRestore = snap.fan == null ? null : copyFan(snap.fan);
+        if (fanToRestore != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                queueFanRestore(fanToRestore);
+            } else {
+                restoreOriginalFan(fanToRestore);
+            }
         }
     }
 
@@ -1805,16 +2042,19 @@ public final class BenchmarkActivity extends PavoGlassActivity {
         }
         if (completed) showResultDialog(lastResult);
         startIdleMonitoring();
-        worker.execute(new Runnable() {
-            @Override public void run() {
-                restoreTuning();
-                main.post(new Runnable() {
-                    @Override public void run() {
-                        setControlsEnabled(true);
-                    }
-                });
-            }
-        });
+        try {
+            worker.execute(new Runnable() {
+                @Override public void run() {
+                    restoreTuningOnWorker();
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            setControlsEnabled(true);
+                        }
+                    });
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     private int[] toIntArray(List<Integer> values) {

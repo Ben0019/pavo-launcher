@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.media.MediaScannerConnection;
@@ -81,6 +82,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     private boolean micAudio;
     private boolean showTouches = true;
     private boolean hideControls = true;
+    private boolean compactAfterSave = true;
 
     private final List<TextView> modeChips = new ArrayList<>();
     private final List<TextView> qualityChips = new ArrayList<>();
@@ -88,14 +90,13 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     private final List<TextView> fpsChips = new ArrayList<>();
     private final List<TextView> formatChips = new ArrayList<>();
     private TextView bitrateValue;
-    private TextView formatNote;
-    private TextView videoEstimate;
     private TextView audioStatus;
     private TextView summaryLine;
     private TextView deviceChip;
     private TextView micChip;
     private TextView touchChip;
     private TextView controlsChip;
+    private TextView compactChip;
     private TextView status;
     private TextView pathLabel;
     private TextView recordButton;
@@ -110,7 +111,15 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     private ControllerNav controllerNav;
     private final List<View> controllerOrder = new ArrayList<>();
     private TextView closeButton;
-    private long lastControllerMove;
+    private TextView recordingsButton;
+    private View uiRoot;
+    private String statusNote;
+    private Dialog listDialog;
+    private Dialog confirmDialog;
+    private Runnable launchRunnable;
+    private Intent pendingServiceIntent;
+    private boolean resumed;
+    private boolean stopPending;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -121,64 +130,108 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         hidePerformanceOverlay();
         settings = getSharedPreferences(PREFS, MODE_PRIVATE);
         readSettings();
-        quickSingleApp = getIntent() != null
-                && getIntent().getBooleanExtra(EXTRA_QUICK_START_SINGLE_APP, false);
-        quickStart = quickSingleApp || (getIntent() != null
-                && getIntent().getBooleanExtra(EXTRA_QUICK_START, false));
-        autoStart = quickStart || (getIntent() != null
-                && getIntent().getBooleanExtra(EXTRA_AUTO_FULLSCREEN, false));
+        if (savedInstanceState != null) {
+            restoreState(savedInstanceState);
+        } else {
+            applyLaunchExtras(getIntent());
+        }
+        if (!quickStart) {
+            buildUi();
+            hideBars();
+            updateAll();
+            if (autoStart && pendingServiceIntent == null
+                    && !pendingStart && !projectionRequestActive) {
+                scheduleLaunchRequest(false, 300L);
+            }
+        } else if (pendingServiceIntent == null
+                && !pendingStart && !projectionRequestActive) {
+            scheduleLaunchRequest(true, 150L);
+        }
+    }
+
+    private boolean applyLaunchExtras(Intent intent) {
+        if (intent == null) return false;
+        boolean singleRequested = intent.getBooleanExtra(EXTRA_QUICK_START_SINGLE_APP, false);
+        boolean quick = intent.getBooleanExtra(EXTRA_QUICK_START, false) || singleRequested;
+        boolean autoFull = intent.getBooleanExtra(EXTRA_AUTO_FULLSCREEN, false);
+        if (!quick && !autoFull) return false;
+        quickSingleApp = singleRequested && Build.VERSION.SDK_INT >= 34;
+        quickSingleDowngraded = singleRequested && !quickSingleApp;
+        quickStart = quick;
+        autoStart = quick || autoFull;
         if (autoStart) {
             mode = quickSingleApp
                     ? ScreenRecorderConfig.MODE_SINGLE_APP
                     : ScreenRecorderConfig.MODE_FULLSCREEN;
         }
-        if (!quickStart) {
-            buildUi();
-            hideBars();
-        }
-        if (quickStart) {
-            main.postDelayed(new Runnable() {
-                @Override public void run() {
-                    requestQuickStart();
-                }
-            }, 150L);
-            return;
-        }
-        updateAll();
-        if (autoStart) {
-            main.postDelayed(new Runnable() {
-                @Override public void run() {
-                    if (!isFinishing() && !isDestroyed()
-                            && !ScreenRecorderService.isRecording()
-                            && !ScreenRecorderService.isSaving()) {
-                        requestStart();
-                    }
-                }
-            }, 300L);
-        }
+        return true;
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (intent != null && intent.getBooleanExtra(EXTRA_AUTO_FULLSCREEN, false)
-                && !ScreenRecorderService.isRecording()
-                && !ScreenRecorderService.isSaving()) {
-            mode = ScreenRecorderConfig.MODE_FULLSCREEN;
-            updateAll();
-            main.postDelayed(new Runnable() {
-                @Override public void run() {
-                    if (!isFinishing() && !isDestroyed()) requestStart();
-                }
-            }, 250L);
+        if (!applyLaunchExtras(intent)) return;
+        cancelLaunchRequest();
+        if (ScreenRecorderService.isRecording() || ScreenRecorderService.isSaving()) {
+            if (quickStart) finish();
+            return;
         }
+        if (quickStart) {
+            statusNote = null;
+            dismissDialogs();
+            if (uiRoot != null) uiRoot.setVisibility(View.GONE);
+            scheduleLaunchRequest(true, 150L);
+        } else if (autoStart) {
+            if (uiRoot != null) uiRoot.setVisibility(View.VISIBLE);
+            statusNote = null;
+            updateAll();
+            scheduleLaunchRequest(false, 250L);
+        }
+    }
+
+    private boolean quickSingleDowngraded;
+
+    private void scheduleLaunchRequest(final boolean quick, long delay) {
+        cancelLaunchRequest();
+        launchRunnable = new Runnable() {
+            @Override public void run() {
+                launchRunnable = null;
+                if (isFinishing() || isDestroyed()) return;
+                if (quick) requestQuickStart();
+                else requestStart();
+            }
+        };
+        main.postDelayed(launchRunnable, delay);
+    }
+
+    private void cancelLaunchRequest() {
+        if (launchRunnable != null) {
+            main.removeCallbacks(launchRunnable);
+            launchRunnable = null;
+        }
+    }
+
+    private void dismissDialogs() {
+        try {
+            if (confirmDialog != null) confirmDialog.dismiss();
+        } catch (Throwable ignored) {}
+        confirmDialog = null;
+        try {
+            if (listDialog != null) listDialog.dismiss();
+        } catch (Throwable ignored) {}
+        listDialog = null;
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         hidePerformanceOverlay();
+        if (pendingServiceIntent != null) {
+            launchPendingService();
+            if (isFinishing() || isDestroyed()) return;
+        }
         if (quickStart) return;
         if (ScreenRecorderService.isRecording() || ScreenRecorderService.isSaving()) {
             main.removeCallbacks(ticker);
@@ -190,15 +243,64 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        resumed = false;
         main.removeCallbacks(ticker);
         if (controllerNav != null) controllerNav.cancel();
     }
 
     @Override
     protected void onDestroy() {
-        main.removeCallbacks(ticker);
+        resumed = false;
+        main.removeCallbacksAndMessages(null);
+        dismissDialogs();
         if (controllerNav != null) controllerNav.release();
         super.onDestroy();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("sr_mode", mode);
+        outState.putInt("sr_quality", quality);
+        outState.putInt("sr_resolution", resolution);
+        outState.putInt("sr_format", format);
+        outState.putInt("sr_fps", fps);
+        outState.putInt("sr_bitrate", bitrateKbps);
+        outState.putBoolean("sr_device_audio", deviceAudio);
+        outState.putBoolean("sr_mic_audio", micAudio);
+        outState.putBoolean("sr_touches", showTouches);
+        outState.putBoolean("sr_hide_controls", hideControls);
+        outState.putBoolean("sr_compact", compactAfterSave);
+        outState.putBoolean("sr_pending_start", pendingStart);
+        outState.putBoolean("sr_projection_active", projectionRequestActive);
+        outState.putBoolean("sr_auto_start", autoStart);
+        outState.putBoolean("sr_quick_start", quickStart);
+        outState.putBoolean("sr_quick_single", quickSingleApp);
+        if (statusNote != null) outState.putString("sr_status_note", statusNote);
+        if (pendingServiceIntent != null) {
+            outState.putParcelable("sr_pending_service", pendingServiceIntent);
+        }
+    }
+
+    private void restoreState(Bundle state) {
+        mode = state.getInt("sr_mode", mode);
+        quality = state.getInt("sr_quality", quality);
+        resolution = state.getInt("sr_resolution", resolution);
+        format = state.getInt("sr_format", format);
+        fps = state.getInt("sr_fps", fps);
+        bitrateKbps = state.getInt("sr_bitrate", bitrateKbps);
+        deviceAudio = state.getBoolean("sr_device_audio", deviceAudio);
+        micAudio = state.getBoolean("sr_mic_audio", micAudio);
+        showTouches = state.getBoolean("sr_touches", showTouches);
+        hideControls = state.getBoolean("sr_hide_controls", hideControls);
+        compactAfterSave = state.getBoolean("sr_compact", compactAfterSave);
+        pendingStart = state.getBoolean("sr_pending_start", false);
+        projectionRequestActive = state.getBoolean("sr_projection_active", false);
+        autoStart = state.getBoolean("sr_auto_start", autoStart);
+        quickStart = state.getBoolean("sr_quick_start", quickStart);
+        quickSingleApp = state.getBoolean("sr_quick_single", quickSingleApp);
+        statusNote = state.getString("sr_status_note", null);
+        pendingServiceIntent = state.getParcelable("sr_pending_service");
     }
 
     @Override
@@ -232,7 +334,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                     ? (modeChips.isEmpty() ? null : modeChips.get(0))
                     : deviceChip;
             if (target != null) {
-                target.requestFocus();
+                requestFocusCompat(target);
                 Haptics.tick(target);
             }
             return true;
@@ -242,7 +344,6 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             ControllerNav.noteExternalDpad(event);
             if (event.getAction() == KeyEvent.ACTION_DOWN
                     && event.getRepeatCount() == 0) {
-                lastControllerMove = android.os.SystemClock.uptimeMillis();
                 moveControllerFocus(event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1);
             }
             return true;
@@ -270,8 +371,17 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         if (deviceChip != null) controllerOrder.add(deviceChip);
         if (micChip != null) controllerOrder.add(micChip);
         if (touchChip != null) controllerOrder.add(touchChip);
+        if (controlsChip != null) controllerOrder.add(controlsChip);
+        if (compactChip != null) controllerOrder.add(compactChip);
+        if (recordingsButton != null) controllerOrder.add(recordingsButton);
         if (recordButton != null) controllerOrder.add(recordButton);
         if (closeButton != null) controllerOrder.add(closeButton);
+    }
+
+    private static boolean requestFocusCompat(View view) {
+        if (view == null) return false;
+        if (view.requestFocus()) return true;
+        return view.requestFocusFromTouch();
     }
 
     private void moveControllerFocus(int delta) {
@@ -282,7 +392,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         index = (index + delta + controllerOrder.size()) % controllerOrder.size();
         View target = controllerOrder.get(index);
         if (target != null) {
-            target.requestFocus();
+            requestFocusCompat(target);
             final View current = target;
             main.post(new Runnable() {
                 @Override public void run() {
@@ -323,6 +433,20 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         micAudio = settings.getBoolean("mic_audio", micAudio);
         showTouches = settings.getBoolean("show_touches", showTouches);
         hideControls = settings.getBoolean("hide_controls", hideControls);
+        compactAfterSave = settings.getBoolean("compact", compactAfterSave);
+        if (quality < ScreenRecorderConfig.QUALITY_EFFICIENT
+                || quality > ScreenRecorderConfig.QUALITY_HIGH) {
+            quality = ScreenRecorderConfig.QUALITY_BALANCED;
+        }
+        if (resolution < ScreenRecorderConfig.RES_480
+                || resolution > ScreenRecorderConfig.RES_NATIVE) {
+            resolution = ScreenRecorderConfig.RES_1080;
+        }
+        if (fps < 15 || fps > 120) fps = 30;
+        bitrateKbps = Math.max(BITRATE_MIN, Math.min(BITRATE_MAX, bitrateKbps));
+        if (mode != ScreenRecorderConfig.MODE_SINGLE_APP) {
+            mode = ScreenRecorderConfig.MODE_FULLSCREEN;
+        }
         if (Build.VERSION.SDK_INT < 34) mode = ScreenRecorderConfig.MODE_FULLSCREEN;
     }
 
@@ -338,6 +462,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 .putBoolean("mic_audio", micAudio)
                 .putBoolean("show_touches", showTouches)
                 .putBoolean("hide_controls", hideControls)
+                .putBoolean("compact", compactAfterSave)
                 .apply();
     }
 
@@ -388,8 +513,22 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         if (captured != null) BuiltInBackdrop.put(captured);
     }
 
+    private void applyInsetsPadding(final View root) {
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            }
+        });
+        root.requestApplyInsets();
+    }
+
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
+        uiRoot = root;
+        applyInsetsPadding(root);
         sheet = new GlassPanel(this, null, ThemeColors.accent(), 0x4D0B0E14, 26, true);
         sheet.setClearGlass(true);
         sheet.setClearBodyAlpha(0);
@@ -491,7 +630,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 if (isFinishing() || isDestroyed()) return;
                 View first = recordButton != null ? recordButton
                         : (modeChips.isEmpty() ? null : modeChips.get(0));
-                if (first != null) first.requestFocus();
+                requestFocusCompat(first);
             }
         });
     }
@@ -514,18 +653,19 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         header.addView(titles, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView recordingsButton = text("RECORDINGS", 8.5f, 0xE6FFFFFF, false);
+        recordingsButton = text("RECORDINGS", 8.5f, 0xE6FFFFFF, false);
         recordingsButton.setGravity(Gravity.CENTER);
         recordingsButton.setPadding(dp(10), 0, dp(10), 0);
-        recordingsButton.setMinHeight(dp(30));
+        recordingsButton.setMinHeight(dp(38));
         recordingsButton.setBackground(Ui.rounded(0x33000000, dp(9), 0x44FFFFFF, dp(1)));
         recordingsButton.setFocusable(true);
         recordingsButton.setClickable(true);
+        recordingsButton.setContentDescription("Recordings");
         recordingsButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showRecordingsPage(); }
         });
         LinearLayout.LayoutParams recLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
         recLp.rightMargin = dp(6);
         header.addView(recordingsButton, recLp);
 
@@ -534,10 +674,11 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
         close.setPadding(dp(7), 0, dp(7), 0);
-        close.setMinWidth(dp(34));
-        close.setMinHeight(dp(32));
+        close.setMinWidth(dp(40));
+        close.setMinHeight(dp(40));
         close.setFocusable(true);
         close.setClickable(true);
+        close.setContentDescription("Close");
         close.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { finishAnimated(); }
         });
@@ -660,6 +801,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         bitrateBar.setMax(BITRATE_MAX - BITRATE_MIN);
         bitrateBar.setFocusable(true);
         bitrateBar.setClickable(true);
+        bitrateBar.setContentDescription("Bitrate");
         bitrateBar.setProgressTintList(android.content.res.ColorStateList.valueOf(
                 ThemeColors.accent()));
         bitrateBar.setThumbTintList(android.content.res.ColorStateList.valueOf(
@@ -677,7 +819,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             @Override public void onStopTrackingTouch(SeekBar bar) {}
         });
         LinearLayout.LayoutParams sliderLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(26));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(38));
         sliderLp.topMargin = dp(1);
         section.addView(bitrateBar, sliderLp);
 
@@ -703,9 +845,6 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     private void setFormat(int value) {
         format = value;
         saveSettings();
-        if (value == ScreenRecorderConfig.FORMAT_AVI_AVC) {
-            // AVI PCM has no compressed audio track to negotiate.
-        }
         updateAll();
     }
 
@@ -747,6 +886,15 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                         updateAll();
                     }
                 });
+        compactChip = toggleRow(section, "Compact after saving",
+                "Re-encode after saving for smaller files. Turn off to save power.",
+                compactAfterSave, new Runnable() {
+                    @Override public void run() {
+                        compactAfterSave = !compactAfterSave;
+                        saveSettings();
+                        updateAll();
+                    }
+                });
         audioStatus = note("");
         section.addView(audioStatus, matchWrap());
 
@@ -779,6 +927,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         status = text("", 9f, 0xE6FFFFFF, false);
         status.setSingleLine(true);
         status.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         statusRow.addView(status, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         pathLabel = text("", 8f, 0x9AFFFFFF, true);
@@ -791,7 +940,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         recordButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         recordButton.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams buttonLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(43));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
         buttonLp.topMargin = dp(3);
         footer.addView(recordButton, buttonLp);
         recordButton.setOnClickListener(new View.OnClickListener() {
@@ -800,9 +949,15 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                     Intent stop = new Intent(ScreenRecorderActivity.this,
                             ScreenRecorderService.class);
                     stop.setAction(ScreenRecorderService.ACTION_STOP);
-                    startService(stop);
-                    status.setText("Stopping and saving\u2026");
-                    updateRecordingButton();
+                    try {
+                        startService(stop);
+                        stopPending = true;
+                        statusNote = "Stopping and saving\u2026";
+                        updateRecordingButton();
+                    } catch (Throwable t) {
+                        toast(t.getMessage() == null
+                                ? "Could not stop recording." : t.getMessage());
+                    }
                 } else {
                     requestStart();
                 }
@@ -829,18 +984,22 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         row.addView(textColumn, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView chip = chip(on ? "ON" : "OFF", action);
-        chip.setMinWidth(dp(44));
-        row.addView(chip, new LinearLayout.LayoutParams(dp(48), dp(28)));
+        chip.setTag(title);
+        chip.setMinWidth(dp(52));
+        chip.setContentDescription(title + (on ? ", on" : ", off"));
+        row.addView(chip, new LinearLayout.LayoutParams(dp(58), dp(38)));
         parent.addView(row, matchWrap());
         return chip;
     }
 
     private void equalizeCards(final LinearLayout row, final View first, final View second) {
         row.post(new Runnable() {
+            private int attempts;
             @Override public void run() {
+                if (isFinishing() || isDestroyed()) return;
                 int h = Math.max(first.getHeight(), second.getHeight());
                 if (h <= 0) {
-                    row.postDelayed(this, 30L);
+                    if (++attempts < 20) row.postDelayed(this, 30L);
                     return;
                 }
                 ViewGroup.LayoutParams a = first.getLayoutParams();
@@ -884,6 +1043,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         v.setGravity(Gravity.CENTER);
         v.setFocusable(true);
         v.setClickable(true);
+        v.setMinHeight(dp(38));
         v.setPadding(dp(11), 0, dp(11), 0);
         v.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View view) { action.run(); }
@@ -898,6 +1058,14 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         v.setBackground(Ui.rounded(fill, dp(9),
                 selected ? accent : 0x44FFFFFF, dp(1)));
         v.setTextColor(0xFFFFFFFF);
+        v.setSelected(selected);
+        CharSequence label = v.getTag() instanceof CharSequence
+                ? (CharSequence) v.getTag() : v.getText();
+        if (v.getTag() instanceof CharSequence) {
+            v.setContentDescription(label + (selected ? ", on" : ", off"));
+        } else {
+            v.setContentDescription(label);
+        }
     }
 
     private void updateAll() {
@@ -911,6 +1079,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         styleToggle(micChip, micAudio);
         styleToggle(touchChip, showTouches);
         styleToggle(controlsChip, hideControls);
+        styleToggle(compactChip, compactAfterSave);
         if (bitrateBar != null) {
             int progress = Math.max(0, Math.min(BITRATE_MAX - BITRATE_MIN,
                     bitrateKbps - BITRATE_MIN));
@@ -919,7 +1088,6 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             }
         }
         updateBitrateLabel();
-        updateFormatNote();
         updateAudioStatus();
         updateSummary();
         updateRecordingButton();
@@ -934,6 +1102,10 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         if (v == null) return;
         v.setText(on ? "ON" : "OFF");
         styleChip(v, on);
+        Object tag = v.getTag();
+        if (tag instanceof CharSequence) {
+            v.setContentDescription(tag + (on ? ", on" : ", off"));
+        }
     }
 
     private void updateBitrateLabel() {
@@ -941,17 +1113,11 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             bitrateValue.setText(String.format(Locale.US,
                     Loc.s(this, "%.0f Mbps"), bitrateKbps / 1000f));
         }
-    }
-
-    private void updateFormatNote() {
-        if (formatNote == null) return;
-        int[] dims = resolvedDimensions();
-        String audio = format == ScreenRecorderConfig.FORMAT_AVI_AVC
-                ? "PCM audio" : format == ScreenRecorderConfig.FORMAT_WEBM_VP9
-                ? "Opus audio" : "AAC audio";
-        formatNote.setText(String.format(Locale.US,
-                Loc.s(this, "%1$d × %2$d  ·  %3$d fps  ·  %4$s"),
-                dims[0], dims[1], fps, Loc.s(this, audio)));
+        if (bitrateBar != null) {
+            bitrateBar.setContentDescription("Bitrate");
+            bitrateBar.setStateDescription(String.format(Locale.US,
+                    "%.0f Mbps", bitrateKbps / 1000f));
+        }
     }
 
     private void updateSummary() {
@@ -977,9 +1143,10 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
 
     private void updateAudioStatus() {
         if (audioStatus == null) return;
-        if (format == ScreenRecorderConfig.FORMAT_AVI_AVC) {
-            audioStatus.setText("AVI uses uncompressed PCM audio. Large files; "
-                    + "best for short clips and compatibility.");
+        boolean wantsAudio = deviceAudio || micAudio;
+        if (wantsAudio && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            audioStatus.setText("Microphone permission is needed for audio capture.");
         } else if (!PServer.available() && showTouches) {
             audioStatus.setText("Touch dots need PServer/root; recording can still continue.");
         } else {
@@ -990,31 +1157,41 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
 
     private void updateRecordingButton() {
         if (recordButton == null) return;
-        if (ScreenRecorderService.isRecording()) {
+        boolean isRecording = ScreenRecorderService.isRecording();
+        boolean isSaving = ScreenRecorderService.isSaving();
+        if (!isRecording && !isSaving) stopPending = false;
+        if (isRecording) {
+            if (!stopPending) statusNote = null;
             recordButton.setText("STOP RECORDING");
             recordButton.setBackground(Ui.rounded(0xE6FF3D3D, dp(10), 0x66FFD0D0, dp(1)));
             recordButton.setTextColor(0xFFFFFFFF);
             recordButton.setEnabled(true);
-        } else if (ScreenRecorderService.isSaving()) {
+        } else if (isSaving) {
+            stopPending = false;
+            statusNote = null;
             recordButton.setText("SAVING\u2026");
             recordButton.setBackground(Ui.rounded(0x33FFFFFF, dp(10), 0x33FFFFFF, dp(1)));
             recordButton.setTextColor(0x99FFFFFF);
             recordButton.setEnabled(false);
         } else {
+            stopPending = false;
             recordButton.setText("START RECORDING");
             recordButton.setBackground(Ui.rounded(ThemeColors.accent(), dp(10),
                     0x55FFFFFF, dp(1)));
             recordButton.setTextColor(0xFF071015);
             recordButton.setEnabled(true);
         }
-        if (ScreenRecorderService.isRecording()) {
-            status.setText(Loc.s(this, "Recording \u00b7 ") + elapsedText());
-        } else if (ScreenRecorderService.isSaving()) {
+        recordButton.setContentDescription(recordButton.getText());
+        if (isRecording) {
+            status.setText(stopPending ? "Stopping and saving\u2026"
+                    : Loc.s(this, "Recording \u00b7 ") + elapsedText());
+        } else if (isSaving) {
             status.setText("Saving recording\u2026");
+        } else if (statusNote != null) {
+            status.setText(statusNote);
         } else if (ScreenRecorderService.lastError() != null) {
             status.setText(Loc.s(this, ScreenRecorderService.lastError()));
-        } else if (!status.getText().toString().equals(
-                Loc.s(this, "Stopping and saving\u2026"))) {
+        } else {
             String ready = mode == ScreenRecorderConfig.MODE_SINGLE_APP
                     ? "Ready \u00b7 single app \u00b7 %1$s"
                     : "Ready \u00b7 entire screen \u00b7 %1$s";
@@ -1026,7 +1203,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             pathLabel.setText(saved == null ? "" : shortPath(saved));
         }
         main.removeCallbacks(ticker);
-        if (ScreenRecorderService.isRecording() || ScreenRecorderService.isSaving()) {
+        if (isRecording || isSaving) {
             main.postDelayed(ticker, 500L);
         }
     }
@@ -1067,6 +1244,19 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             finish();
             return;
         }
+        if (projectionRequestActive || pendingStart) return;
+        if (Build.VERSION.SDK_INT < 34) {
+            quickSingleApp = false;
+            if (mode == ScreenRecorderConfig.MODE_SINGLE_APP) {
+                mode = ScreenRecorderConfig.MODE_FULLSCREEN;
+            }
+        }
+        if (quickSingleDowngraded) {
+            quickSingleDowngraded = false;
+            toast("Single-app capture needs Android 14 or newer.");
+        }
+        stopPending = false;
+        statusNote = null;
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             deviceAudio = false;
@@ -1076,8 +1266,12 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     }
 
     private void requestStart() {
+        if (isFinishing() || isDestroyed()) return;
         if (ScreenRecorderService.isRecording() || ScreenRecorderService.isSaving()) return;
+        if (projectionRequestActive || pendingStart) return;
         if (Build.VERSION.SDK_INT < 34) mode = ScreenRecorderConfig.MODE_FULLSCREEN;
+        stopPending = false;
+        statusNote = null;
         saveSettings();
         if (!ensurePermissions()) return;
         requestProjection();
@@ -1116,9 +1310,11 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         }
         if (audioDenied) {
             // The user declined microphone access: continue with video only
-            // instead of cancelling the whole recording request.
+            // instead of cancelling the whole recording request, and remember
+            // the denied state so the toggles do not silently turn back on.
             deviceAudio = false;
             micAudio = false;
+            saveSettings();
             updateAll();
             toast("Recording without audio.");
         }
@@ -1130,11 +1326,16 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
 
     private void requestProjection() {
         if (projectionRequestActive) return;
+        if (isFinishing() || isDestroyed()) {
+            if (quickStart) finish();
+            return;
+        }
         projectionRequestActive = true;
         try {
             MediaProjectionManager manager =
                     (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
             if (manager == null) {
+                projectionRequestActive = false;
                 toast("Screen capture is unavailable.");
                 if (quickStart) finish();
                 return;
@@ -1168,7 +1369,8 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 finish();
                 return;
             }
-            status.setText("Screen capture permission was cancelled.");
+            statusNote = "Screen capture permission was cancelled.";
+            updateRecordingButton();
             return;
         }
         ScreenRecorderConfig config = buildConfig();
@@ -1179,20 +1381,28 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 .putExtra(ScreenRecorderService.EXTRA_RESULT_CODE, resultCode)
                 .putExtra(ScreenRecorderService.EXTRA_RESULT_DATA, data)
                 .putExtra(ScreenRecorderService.EXTRA_CONFIG, configIntent);
-        if (quickStart) {
-            try {
-                startForegroundService(service);
-            } catch (Throwable t) {
-                toast(t.getMessage() == null ? "Could not start recording." : t.getMessage());
-            }
-            finish();
-            return;
-        }
+        pendingServiceIntent = service;
+        // Start the foreground service after onResume when possible: returning
+        // from the system projection dialog leaves the activity paused, and
+        // Android 12+ can reject a background FGS launch from onActivityResult.
+        if (resumed) launchPendingService();
+    }
+
+    private void launchPendingService() {
+        Intent service = pendingServiceIntent;
+        if (service == null) return;
+        pendingServiceIntent = null;
+        final boolean quick = quickStart;
         try {
             startForegroundService(service);
-            status.setText("Starting recorder\u2026");
+            if (quick) {
+                finish();
+                return;
+            }
+            stopPending = false;
+            statusNote = "Starting recorder\u2026";
             updateRecordingButton();
-            if (config.mode == ScreenRecorderConfig.MODE_FULLSCREEN) {
+            if (mode == ScreenRecorderConfig.MODE_FULLSCREEN) {
                 main.postDelayed(new Runnable() {
                     @Override public void run() {
                         if (!isFinishing() && !isDestroyed()) moveTaskToBack(true);
@@ -1200,7 +1410,15 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 }, 900L);
             }
         } catch (Throwable t) {
-            toast(t.getMessage() == null ? "Could not start recording." : t.getMessage());
+            String message = t.getMessage() == null
+                    ? "Could not start recording." : t.getMessage();
+            toast(message);
+            if (quick) {
+                finish();
+                return;
+            }
+            statusNote = message;
+            updateRecordingButton();
         }
     }
 
@@ -1208,7 +1426,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         int[] dims = resolvedDimensions();
         return new ScreenRecorderConfig(mode, quality, resolution, format, fps,
                 bitrateKbps, deviceAudio, micAudio, showTouches, hideControls,
-                dims[0], dims[1], realMetrics().densityDpi);
+                compactAfterSave, dims[0], dims[1], realMetrics().densityDpi);
     }
 
     private DisplayMetrics realMetrics() {
@@ -1260,7 +1478,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
 
     private LinearLayout.LayoutParams chipLp(boolean left) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(33));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
         if (left) lp.leftMargin = dp(5);
         return lp;
     }
@@ -1311,13 +1529,33 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
     }
 
     /** Recorded videos list; opens the same player used by File Manager. */
+    private boolean isActiveRecording(File file) {
+        if (file == null) return false;
+        if (!ScreenRecorderService.isRecording() && !ScreenRecorderService.isSaving()) {
+            return false;
+        }
+        String active = ScreenRecorderService.activePath();
+        if (active == null || active.isEmpty()) return false;
+        try {
+            return file.getCanonicalPath().equals(new File(active).getCanonicalPath());
+        } catch (Throwable ignored) {
+            return file.getAbsolutePath().equals(active);
+        }
+    }
+
     private void showRecordingsPage() {
+        if (isFinishing() || isDestroyed()) return;
+        if (listDialog != null && listDialog.isShowing()) {
+            try { listDialog.dismiss(); } catch (Throwable ignored) {}
+        }
         final Dialog dialog = new Dialog(this);
+        listDialog = dialog;
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         final ControllerNav pageNav = new ControllerNav(this, null);
         ControllerNav.RootLayout root = new ControllerNav.RootLayout(this);
         root.setNavigator(pageNav);
+        applyInsetsPadding(root);
         root.setKeyInterceptor(new ControllerNav.KeyInterceptor() {
             @Override public boolean onKey(KeyEvent event) {
                 if (event.getAction() != KeyEvent.ACTION_DOWN
@@ -1336,7 +1574,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 if (!rowToDelete && !deleteToRow) return false;
                 View view = (View) target;
                 if (view.getVisibility() != View.VISIBLE || !view.isEnabled()) return false;
-                view.requestFocus();
+                requestFocusCompat(view);
                 return true;
             }
         });
@@ -1358,8 +1596,10 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
             @Override public void onClick(View v) { }
         });
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                Math.min(getResources().getDisplayMetrics().widthPixels - dp(32), dp(760)),
-                Math.min(getResources().getDisplayMetrics().heightPixels - dp(32), dp(620)),
+                Math.max(dp(220), Math.min(
+                        getResources().getDisplayMetrics().widthPixels - dp(48), dp(760))),
+                Math.max(dp(240), Math.min(
+                        getResources().getDisplayMetrics().heightPixels - dp(64), dp(620))),
                 Gravity.CENTER);
         root.addView(card, cardLp);
 
@@ -1376,10 +1616,11 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         close.setPadding(dp(8), 0, dp(8), 0);
         close.setFocusable(true);
         close.setClickable(true);
+        close.setContentDescription("Close");
         close.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { dialog.dismiss(); }
         });
-        head.addView(close, new LinearLayout.LayoutParams(dp(36), dp(32)));
+        head.addView(close, new LinearLayout.LayoutParams(dp(40), dp(40)));
         card.addView(head, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1431,19 +1672,32 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                         0x66FF3D3D, dp(1)));
                 delete.setFocusable(true);
                 delete.setClickable(true);
+                delete.setContentDescription("Delete " + file.getName());
                 delete.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
+                        if (isActiveRecording(file)) {
+                            toast("Recording in progress");
+                            return;
+                        }
                         confirmDeleteRecording(owner, file);
                     }
                 });
                 row.setTag(delete);
                 delete.setTag(row);
                 LinearLayout.LayoutParams deleteLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
                 deleteLp.leftMargin = dp(8);
                 row.addView(delete, deleteLp);
                 row.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
+                        if (isActiveRecording(file)) {
+                            toast("Recording in progress");
+                            return;
+                        }
+                        if (!file.isFile()) {
+                            toast("Could not play video");
+                            return;
+                        }
                         // Keep the recordings page alive behind the player so
                         // closing playback returns to this list.
                         Intent play = new Intent(ScreenRecorderActivity.this,
@@ -1476,6 +1730,10 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         dialog.setOnDismissListener(new Dialog.OnDismissListener() {
             @Override public void onDismiss(android.content.DialogInterface d) {
                 pageNav.release();
+                if (listDialog == dialog) listDialog = null;
+                if (confirmDialog != null && confirmDialog.isShowing()) {
+                    try { confirmDialog.dismiss(); } catch (Throwable ignored) {}
+                }
             }
         });
         dialog.setOnKeyListener(new android.content.DialogInterface.OnKeyListener() {
@@ -1494,10 +1752,10 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         if (dialog.getWindow() != null) {
             dialog.getWindow().getDecorView().postDelayed(new Runnable() {
                 @Override public void run() {
-                    if (!dialog.isShowing()) return;
+                    if (!dialog.isShowing() || isFinishing() || isDestroyed()) return;
                     pageNav.decorateFocusables();
                     View target = firstFocus[0] != null ? firstFocus[0] : close;
-                    target.requestFocus();
+                    requestFocusCompat(target);
                 }
             }, 240L);
         }
@@ -1513,17 +1771,33 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 controller.setSystemBarsBehavior(
                         WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
+            shown.getDecorView().post(new Runnable() {
+                @Override public void run() { root.requestApplyInsets(); }
+            });
         }
     }
 
     private void confirmDeleteRecording(final Dialog owner, final File file) {
+        if (file == null || isActiveRecording(file)) {
+            toast("Recording in progress");
+            return;
+        }
+        if (!file.isFile()) {
+            toast("Could not delete recording");
+            return;
+        }
+        if (confirmDialog != null && confirmDialog.isShowing()) {
+            try { confirmDialog.dismiss(); } catch (Throwable ignored) {}
+        }
         final Dialog confirm = new Dialog(this);
+        confirmDialog = confirm;
         confirm.requestWindowFeature(Window.FEATURE_NO_TITLE);
         confirm.setCanceledOnTouchOutside(true);
 
         final ControllerNav confirmNav = new ControllerNav(this, null);
         ControllerNav.RootLayout root = new ControllerNav.RootLayout(this);
         root.setNavigator(confirmNav);
+        applyInsetsPadding(root);
         root.setFocusable(false);
         root.setBackgroundColor(0x00000000);
         View veil = new View(this);
@@ -1560,10 +1834,11 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         close.setGravity(Gravity.CENTER);
         close.setFocusable(true);
         close.setClickable(true);
+        close.setContentDescription("Close");
         close.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { confirm.dismiss(); }
         });
-        titleRow.addView(close, new LinearLayout.LayoutParams(dp(32), dp(30)));
+        titleRow.addView(close, new LinearLayout.LayoutParams(dp(40), dp(40)));
         card.addView(titleRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1589,7 +1864,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         cancel.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { confirm.dismiss(); }
         });
-        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(dp(92), dp(34));
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(dp(98), dp(40));
         cancelLp.rightMargin = dp(8);
         actions.addView(cancel, cancelLp);
 
@@ -1600,19 +1875,30 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 0x99FF8A80, dp(1)));
         delete.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (isActiveRecording(file)) {
+                    toast("Recording in progress");
+                    return;
+                }
                 if (file.delete()) {
-                    MediaScannerConnection.scanFile(ScreenRecorderActivity.this,
-                            new String[]{file.getAbsolutePath()}, null, null);
+                    try {
+                        MediaScannerConnection.scanFile(ScreenRecorderActivity.this,
+                                new String[]{file.getAbsolutePath()},
+                                new String[]{mimeForName(file.getName())}, null);
+                    } catch (Throwable ignored) {}
                     confirm.dismiss();
                     if (owner != null && owner.isShowing()) owner.dismiss();
-                    showRecordingsPage();
+                    main.post(new Runnable() {
+                        @Override public void run() {
+                            if (!isFinishing() && !isDestroyed()) showRecordingsPage();
+                        }
+                    });
                 } else {
                     LToast.makeText(ScreenRecorderActivity.this,
                             "Could not delete recording", Toast.LENGTH_SHORT).show();
                 }
             }
         });
-        actions.addView(delete, new LinearLayout.LayoutParams(dp(94), dp(34)));
+        actions.addView(delete, new LinearLayout.LayoutParams(dp(100), dp(40)));
         card.addView(actions, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1633,6 +1919,7 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         confirm.setOnDismissListener(new Dialog.OnDismissListener() {
             @Override public void onDismiss(android.content.DialogInterface d) {
                 confirmNav.release();
+                if (confirmDialog == confirm) confirmDialog = null;
             }
         });
         confirm.setOnKeyListener(new android.content.DialogInterface.OnKeyListener() {
@@ -1660,12 +1947,16 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
                 controller.setSystemBarsBehavior(
                         WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
+            shown.getDecorView().post(new Runnable() {
+                @Override public void run() { root.requestApplyInsets(); }
+            });
         }
         card.postDelayed(new Runnable() {
             @Override public void run() {
+                if (!confirm.isShowing() || isFinishing() || isDestroyed()) return;
                 Motion.giggleIn(card, 0.95f, 280L, 1.25f, 0.8f, false);
                 confirmNav.decorateFocusables();
-                if (!cancel.isFocused()) cancel.requestFocus();
+                if (!cancel.isFocused()) requestFocusCompat(cancel);
             }
         }, 240L);
     }
@@ -1691,11 +1982,26 @@ public final class ScreenRecorderActivity extends PavoGlassActivity {
         File[] files = dir == null ? null : dir.listFiles();
         if (files == null) return;
         for (File f : files) {
-            if (!f.isFile()) continue;
-            String n = f.getName().toLowerCase(Locale.US);
+            if (!f.isFile() || f.isHidden()) continue;
+            String rawName = f.getName();
+            if (rawName.startsWith(".")) continue;
+            String n = rawName.toLowerCase(Locale.US);
+            if (n.endsWith(".tmp") || n.endsWith(".partial")
+                    || n.contains(".partial.")) continue;
+            if (f.length() <= 0L) continue;
+            if (isActiveRecording(f)) continue;
             if (n.endsWith(".mp4") || n.endsWith(".avi") || n.endsWith(".webm")
                     || n.endsWith(".mkv") || n.endsWith(".mov")) out.add(f);
         }
+    }
+
+    private static String mimeForName(String name) {
+        String n = name == null ? "" : name.toLowerCase(Locale.US);
+        if (n.endsWith(".webm")) return "video/webm";
+        if (n.endsWith(".avi")) return "video/x-msvideo";
+        if (n.endsWith(".mkv")) return "video/x-matroska";
+        if (n.endsWith(".mov")) return "video/quicktime";
+        return "video/mp4";
     }
 
     private String formatBytes(long bytes) {

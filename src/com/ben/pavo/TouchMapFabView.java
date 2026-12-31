@@ -17,7 +17,8 @@ final class TouchMapFabView extends View {
         super(context);
         setFocusable(false);
         setClickable(true);
-        setContentDescription("Touch Mapper editor");
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        setContentDescription(Loc.s(context, "Touch Mapper editor"));
         bg.setColor(0x770B0E14);
         ring.setStyle(Paint.Style.STROKE);
         ring.setStrokeWidth(Ui.dp(context, 1.4f));

@@ -1,11 +1,14 @@
 package com.ben.pavo;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -15,6 +18,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
 
 import java.util.Locale;
 
@@ -26,6 +30,7 @@ final class ScreenRecorderOverlay {
         void onToggleDevice();
         void onToggleMic();
         void onScreenshot();
+        void onControlsVisibilityUnsupported();
     }
 
     private static final String TAG = "PavoRecorderOverlay";
@@ -39,9 +44,10 @@ final class ScreenRecorderOverlay {
     private static final int COLUMN_COUNT = 7;
 
     private static final float PADDING_DP = 7f;
-    private static final float[] COLUMN_WIDTH_DP = {22f, 64f, 48f, 44f, 42f, 42f, 52f};
+    private static final float[] COLUMN_WIDTH_DP = {28f, 62f, 46f, 42f, 40f, 40f, 50f};
     private static final float[] COLUMN_GAP_DP = {0f, 2f, 4f, 4f, 4f, 4f, 5f};
-    private static final float TOTAL_WIDTH_DP = 351f;
+    private static final float TOTAL_WIDTH_DP = 345f;
+    private static final int OVERLAY_HEIGHT_DP = 48;
 
     private final Context context;
     private WindowManager windowManager;
@@ -55,6 +61,9 @@ final class ScreenRecorderOverlay {
     private int seconds;
     private boolean surfaceReady;
     private boolean drawing;
+    private boolean pendingRedraw;
+    private boolean skipUnavailable;
+    private boolean skipUnavailableReported;
 
     private final Paint shapePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -71,13 +80,19 @@ final class ScreenRecorderOverlay {
     boolean show(Listener listener, boolean deviceOn, boolean micOn,
             boolean hideFromCapture) {
         if (!Settings.canDrawOverlays(context)) return false;
+        windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+        if (windowManager == null) return false;
+        if (root != null) hide();
+        // Assign the new listener after hiding any previous bar: hide() clears
+        // the old listener, so assigning first would lose this session's one.
         this.listener = listener;
         this.deviceOn = deviceOn;
         this.micOn = micOn;
         this.hideFromCapture = hideFromCapture;
-        windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
-        if (windowManager == null) return false;
-        if (root != null) hide();
+        this.skipUnavailable = false;
+        this.skipUnavailableReported = false;
+        this.paused = false;
+        this.seconds = 0;
 
         root = new BarSurface(context);
         root.getHolder().setFormat(PixelFormat.TRANSLUCENT);
@@ -88,27 +103,38 @@ final class ScreenRecorderOverlay {
                 return handleTouch(event);
             }
         });
-        root.setContentDescription("Pavo recording controls");
+        updateAccessibility();
 
+        Rect bounds = displayBounds();
         int overlayWidth = Math.min(dp(356),
-                context.getResources().getDisplayMetrics().widthPixels - dp(24));
+                Math.max(1, bounds.width() - dp(24)));
         params = new WindowManager.LayoutParams(
                 overlayWidth,
-                dp(40),
+                dp(OVERLAY_HEIGHT_DP),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        params.y = dp(56);
+        params.y = clampY(dp(56), bounds);
+        params.x = clampX(0, overlayWidth, bounds);
         params.setTitle("Pavo recorder controls");
         try {
             windowManager.addView(root, params);
         } catch (Throwable t) {
+            Log.w(TAG, "Could not add recording overlay", t);
             root = null;
+            params = null;
+            listener = null;
             return false;
         }
         update(paused, deviceOn, micOn, seconds);
+        root.post(new Runnable() {
+            @Override public void run() {
+                updateDisplayBounds();
+                redraw();
+            }
+        });
         return true;
     }
 
@@ -117,7 +143,20 @@ final class ScreenRecorderOverlay {
         this.deviceOn = deviceOn;
         this.micOn = micOn;
         this.seconds = (int) Math.max(0L, elapsedSeconds);
+        updateAccessibility();
         redraw();
+    }
+
+    private void updateAccessibility() {
+        if (root == null) return;
+        String state = paused ? "paused" : "recording";
+        String desc = "Recording controls, " + state
+                + ", system audio " + (deviceOn ? "on" : "off")
+                + ", microphone " + (micOn ? "on" : "off");
+        if (hideFromCapture && skipUnavailable) {
+            desc += ", controls may appear in the recording";
+        }
+        root.setContentDescription(desc);
     }
 
     void setVisible(boolean visible) {
@@ -131,9 +170,11 @@ final class ScreenRecorderOverlay {
             if (windowManager != null) windowManager.removeView(root);
         } catch (Throwable ignored) {}
         root = null;
+        params = null;
         listener = null;
         surfaceReady = false;
         activeButton = -1;
+        pendingRedraw = false;
     }
 
     private final class BarSurface extends SurfaceView implements SurfaceHolder.Callback {
@@ -148,19 +189,77 @@ final class ScreenRecorderOverlay {
         }
 
         @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            updateDisplayBounds();
             redraw();
         }
 
         @Override public void surfaceDestroyed(SurfaceHolder holder) {
             surfaceReady = false;
         }
+
+        @Override public void onConfigurationChanged(Configuration newConfig) {
+            super.onConfigurationChanged(newConfig);
+            updateDisplayBounds();
+            redraw();
+        }
+    }
+
+    private Rect displayBounds() {
+        try {
+            if (windowManager != null) {
+                WindowMetrics metrics = windowManager.getCurrentWindowMetrics();
+                Rect bounds = metrics.getBounds();
+                if (bounds.width() > 0 && bounds.height() > 0) return bounds;
+            }
+        } catch (Throwable ignored) {}
+        DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+        return new Rect(0, 0, Math.max(1, metrics.widthPixels),
+                Math.max(1, metrics.heightPixels));
+    }
+
+    private int maxOffsetX(int width, Rect bounds) {
+        return Math.max(0, (bounds.width() - width) / 2 - dp(4));
+    }
+
+    private int clampX(int value, int width, Rect bounds) {
+        int max = maxOffsetX(width, bounds);
+        return Math.max(-max, Math.min(max, value));
+    }
+
+    private int clampY(int value, Rect bounds) {
+        int height = params == null ? dp(OVERLAY_HEIGHT_DP) : params.height;
+        int max = Math.max(0, bounds.height() - Math.max(1, height));
+        return Math.max(0, Math.min(max, value));
+    }
+
+    private void updateDisplayBounds() {
+        if (root == null || params == null || windowManager == null) return;
+        Rect bounds = displayBounds();
+        int desiredWidth = Math.min(dp(356),
+                Math.max(1, bounds.width() - dp(24)));
+        int desiredHeight = dp(OVERLAY_HEIGHT_DP);
+        int newX = clampX(params.x, desiredWidth, bounds);
+        int newY = clampY(params.y, bounds);
+        boolean changed = params.width != desiredWidth
+                || params.height != desiredHeight
+                || params.x != newX || params.y != newY;
+        if (!changed) return;
+        params.width = desiredWidth;
+        params.height = desiredHeight;
+        params.x = newX;
+        params.y = newY;
+        try {
+            windowManager.updateViewLayout(root, params);
+        } catch (Throwable ignored) {}
     }
 
     private void applySkipScreenshot() {
         if (root == null || !hideFromCapture) return;
         try {
             SurfaceControl sc = root.getSurfaceControl();
-            if (sc == null || !sc.isValid()) return;
+            if (sc == null || !sc.isValid()) {
+                throw new IllegalStateException("Surface is not ready");
+            }
             SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
             try {
                 HiddenApi.invoke(SurfaceControl.Transaction.class, transaction,
@@ -171,25 +270,40 @@ final class ScreenRecorderOverlay {
             }
         } catch (Throwable t) {
             Log.w(TAG, "Could not exclude recording controls from capture", t);
+            skipUnavailable = true;
+            updateAccessibility();
+            if (!skipUnavailableReported) {
+                skipUnavailableReported = true;
+                if (listener != null) listener.onControlsVisibilityUnsupported();
+            }
         }
     }
 
     private void redraw() {
-        if (root == null || !surfaceReady || drawing) return;
+        if (root == null || !surfaceReady) return;
+        if (drawing) {
+            pendingRedraw = true;
+            return;
+        }
         drawing = true;
         SurfaceHolder holder = root.getHolder();
         Canvas canvas = null;
         try {
             canvas = holder.lockCanvas();
-            if (canvas == null) return;
-            canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
-            drawBar(canvas);
+            if (canvas != null) {
+                canvas.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
+                drawBar(canvas);
+            }
         } catch (Throwable ignored) {
         } finally {
             if (canvas != null) {
                 try { holder.unlockCanvasAndPost(canvas); } catch (Throwable ignored) {}
             }
             drawing = false;
+            if (pendingRedraw && root != null) {
+                pendingRedraw = false;
+                redraw();
+            }
         }
     }
 
@@ -203,7 +317,7 @@ final class ScreenRecorderOverlay {
                 ? Math.max(0.4f, widthDp / TOTAL_WIDTH_DP) : 1f;
         float columnDp = density * scale;
         float x = PADDING_DP * columnDp;
-        float rowHeight = Math.min(30f * density, height - 4f * density);
+        float rowHeight = Math.min(40f * density, Math.max(8f * density, height - 8f * density));
         layoutTop = (height - rowHeight) / 2f;
         layoutBottom = layoutTop + rowHeight;
         for (int i = 0; i < COLUMN_COUNT; i++) {
@@ -213,10 +327,18 @@ final class ScreenRecorderOverlay {
             columnRight[i] = x;
         }
 
-        float radius = 15f * density;
+        float radius = 18f * density;
         float edge = Math.max(1f, density * 0.5f);
         drawRounded(canvas, edge, edge, width - edge, height - edge, radius,
                 0xE61A171B, 0xCCFF5F68, Math.max(1f, density));
+        if (skipUnavailable && hideFromCapture) {
+            // Small amber marker: the floating bar could not be excluded from
+            // capture on this build, so it will be visible in the video.
+            shapePaint.setStyle(Paint.Style.FILL);
+            shapePaint.setColor(0xFFFFC857);
+            canvas.drawCircle(width - edge - 5f * density, edge + 5f * density,
+                    2.5f * density, shapePaint);
+        }
 
         drawCenteredText(canvas, "\u283f",
                 (columnLeft[COL_GRIP] + columnRight[COL_GRIP]) / 2f,
@@ -328,8 +450,12 @@ final class ScreenRecorderOverlay {
             float dx = event.getRawX() - downX;
             float dy = event.getRawY() - downY;
             if (Math.hypot(dx, dy) > dp(3)) moved = true;
-            params.x = startX + Math.round(dx);
-            params.y = startY + Math.round(dy);
+            Rect bounds = displayBounds();
+            int width = params.width > 0 ? params.width : dp(356);
+            int height = params.height > 0 ? params.height : dp(OVERLAY_HEIGHT_DP);
+            int maxY = Math.max(0, bounds.height() - height);
+            params.x = clampX(startX + Math.round(dx), width, bounds);
+            params.y = Math.max(0, Math.min(maxY, startY + Math.round(dy)));
             try { windowManager.updateViewLayout(root, params); }
             catch (Throwable ignored) {}
             return true;

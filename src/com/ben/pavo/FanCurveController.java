@@ -34,7 +34,7 @@ final class FanCurveController {
     private float riseLimit = 10f;
 
     /** Select how aggressively the curve follows the filtered temperature. */
-    void setResponse(int response) {
+    synchronized void setResponse(int response) {
         switch (response) {
             case RESPONSE_FAST:
                 attackSec = 1.2f;
@@ -71,19 +71,21 @@ final class FanCurveController {
     private final float[] window = new float[5];
     private int samples;
 
-    void reset() {
+    synchronized void reset() {
         primed = false;
+        seeded = false;
         filtered = 0f;
         applied = -1;
         lastMs = 0L;
         samples = 0;
+        Arrays.fill(window, 0f);
     }
 
-    int applied() {
+    synchronized int applied() {
         return applied;
     }
 
-    boolean primed() {
+    synchronized boolean primed() {
         return primed;
     }
 
@@ -92,16 +94,17 @@ final class FanCurveController {
      * then keeps it and only later ticks ease towards the curve, so enabling the
      * service is inaudible instead of a jump.
      */
-    void seed(int dutyPercent) {
+    synchronized void seed(int dutyPercent) {
         applied = dutyPercent >= 0 ? Math.max(0, Math.min(100, dutyPercent)) : -1;
         primed = false;
         samples = 0;
         filtered = 0f;
         lastMs = 0L;
         seeded = applied >= 0;
+        Arrays.fill(window, 0f);
     }
 
-    float filteredTemp() {
+    synchronized float filteredTemp() {
         return filtered;
     }
 
@@ -127,13 +130,14 @@ final class FanCurveController {
      */
     synchronized int next(String curve, float rawMaxTemp, long nowMs,
                           boolean responsive, boolean fastRelease) {
-        float raw = rawMaxTemp > 0f ? rawMaxTemp : 40f;
+        float raw = (Float.isFinite(rawMaxTemp) && rawMaxTemp > 0f
+                && rawMaxTemp < 200f) ? rawMaxTemp : FanTempGuard.FAILSAFE_C;
         window[samples % window.length] = raw;
         samples++;
-        // A single hot sample from one core is a burst, not heat in the heatsink.
-        // Use a five-sample median in every mode so Smart cannot chase a spike.
-        float sample = samples >= 5 ? median5(window) : raw;
-        if (!primed) {
+        // Median of the filled slots: one hot spike never reaches the filter,
+        // even during the first few samples of a new loop.
+        float sample = partialMedian(window, Math.min(samples, window.length));
+        if (!primed || !Float.isFinite(filtered)) {
             primed = true;
             filtered = sample;
             lastMs = nowMs;
@@ -153,6 +157,7 @@ final class FanCurveController {
                 : (fastRelease ? HOLD_RELEASE_SEC : RELEASE_SEC);
         float alpha = 1f - (float) Math.exp(-dt / tau);
         filtered += (sample - filtered) * alpha;
+        if (!Float.isFinite(filtered)) filtered = sample;
 
         int target = FanCurve.dutyAt(curve, filtered);
         if (applied < 0) {
@@ -174,9 +179,14 @@ final class FanCurveController {
         return applied;
     }
 
-    private static float median5(float[] values) {
-        float[] sorted = values.clone();
+    private static float partialMedian(float[] values, int count) {
+        if (count <= 0) return FanTempGuard.FAILSAFE_C;
+        if (count == 1) return values[0];
+        float[] sorted = new float[count];
+        System.arraycopy(values, 0, sorted, 0, count);
         Arrays.sort(sorted);
-        return sorted[sorted.length / 2];
+        // Lower median: an even-sized early window rejects a single spike
+        // instead of averaging it straight into the filter.
+        return sorted[(count - 1) / 2];
     }
 }

@@ -48,6 +48,7 @@ public final class SetupActivity extends Activity {
     private Prefs prefs;
     private LinearLayout list;
     private final List<Item> items = new ArrayList<>();
+    private final List<Runnable> featureRefreshers = new ArrayList<>();
 
     private final class Item {
         String key;
@@ -309,8 +310,9 @@ public final class SetupActivity extends Activity {
                     @Override public void run() {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
-                                refreshFeatureChip(chip,
-                                        FeatureToggles.isOn(SetupActivity.this, feature));
+                                for (Runnable r : new ArrayList<>(featureRefreshers)) {
+                                    r.run();
+                                }
                             }
                         });
                     }
@@ -318,6 +320,12 @@ public final class SetupActivity extends Activity {
             }
         });
         row.addView(chip);
+        final int featureId = feature;
+        featureRefreshers.add(new Runnable() {
+            @Override public void run() {
+                refreshFeatureChip(chip, FeatureToggles.isOn(SetupActivity.this, featureId));
+            }
+        });
 
         list.addView(row, rlp);
     }

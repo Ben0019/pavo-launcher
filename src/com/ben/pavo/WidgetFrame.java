@@ -124,6 +124,7 @@ final class WidgetFrame extends FrameLayout {
                 longFired = false;
                 dragging = false;
                 pendingResizeEdge = 0;
+                cancelSingleTap();
                 handler.removeCallbacks(longPress);
                 if (resizeEnabled && resizeMode) {
                     int edge = edgeAt(e.getX(), e.getY());
@@ -401,7 +402,14 @@ final class WidgetFrame extends FrameLayout {
     protected void onDetachedFromWindow() {
         handler.removeCallbacks(longPress);
         cancelSingleTap();
-        resizing = false;
+        if (resizing) {
+            resizing = false;
+            if (listener != null) listener.onResizeCancel(this);
+        }
+        if (resizeMode) {
+            resizeMode = false;
+            if (listener != null) listener.onResizeModeChanged(this, false);
+        }
         pendingResizeEdge = 0;
         super.onDetachedFromWindow();
     }

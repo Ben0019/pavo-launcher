@@ -34,16 +34,21 @@ final class PServer {
             "/system/bin/su", "/system/xbin/su", "/su/bin/su",
             "/sbin/su", "/debug_ramdisk/su"
     };
-    private static IBinder binder;
-    private static boolean wpserver;
-    private static boolean root;
-    private static String rootSu;
+    private static volatile IBinder binder;
+    private static volatile boolean wpserver;
+    private static volatile boolean root;
+    private static volatile String rootSu;
+    private static final Object PROBE_LOCK = new Object();
+    private static final ThreadLocal<Boolean> EXEC_TIMED_OUT =
+            ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static final ThreadLocal<Boolean> EXEC_FAILED =
+            ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static Process rootShell;
     private static java.io.OutputStream rootShellIn;
     private static long rootShellRetryAt;
     private static final Object ROOT_LOCK = new Object();
-    private static boolean checked;
-    private static long checkedAt;
+    private static volatile boolean checked;
+    private static volatile long checkedAt;
     /** A failed lookup must not disable every later write for the whole process. */
     private static final long RETRY_MS = 5000L;
 
@@ -52,31 +57,56 @@ final class PServer {
     static boolean available() {
         synchronized (PServer.class) {
             if (binder != null && binder.isBinderAlive()) return true;
-            if (wpserver) return true;
-            if (root) return true;
-            binder = null;
+            if (wpserver || root) return true;
             long now = SystemClock.uptimeMillis();
             if (checked && now - checkedAt < RETRY_MS) return false;
-            checked = true;
-            checkedAt = now;
+        }
+        // Probe transports without holding the class monitor so a slow wpserver
+        // or su timeout cannot stall fan reads on other threads.
+        synchronized (PROBE_LOCK) {
+            synchronized (PServer.class) {
+                if (binder != null && binder.isBinderAlive()) return true;
+                if (wpserver || root) return true;
+                long now = SystemClock.uptimeMillis();
+                if (checked && now - checkedAt < RETRY_MS) return false;
+            }
+            IBinder found = null;
             try {
                 Class<?> manager = Class.forName("android.os.ServiceManager");
                 Method getService = manager.getDeclaredMethod("getService", String.class);
                 getService.setAccessible(true);
-                binder = (IBinder) getService.invoke(null, "PServerBinder");
+                found = (IBinder) getService.invoke(null, "PServerBinder");
             } catch (Throwable ignored) {
-                binder = null;
+                found = null;
             }
-            if (binder != null && binder.isBinderAlive()) return true;
-            binder = null;
-            // Winplay OS uses the wpserver Unix-socket daemon instead of PServerBinder.
-            wpserver = wpRequest(WP_CMD_SELINUX_GET, "", 1500L) != null;
-            if (wpserver) return true;
-            // Rooted LineageOS/KernelSU/Magisk: keep PServer when present and
-            // use a root shell only when neither PServer transport is available.
-            root = rootExecutable();
-            return root;
+            if (found != null && !found.isBinderAlive()) found = null;
+            boolean wp = false;
+            boolean rt = false;
+            if (found == null) {
+                // Winplay OS uses the wpserver Unix-socket daemon instead of PServerBinder.
+                wp = wpRequest(WP_CMD_SELINUX_GET, "", 1500L) != null;
+                if (!wp) {
+                    // Rooted LineageOS/KernelSU/Magisk: only when no PServer transport.
+                    rt = rootExecutable();
+                }
+            }
+            synchronized (PServer.class) {
+                binder = found;
+                wpserver = wp;
+                root = rt;
+                checked = true;
+                checkedAt = SystemClock.uptimeMillis();
+                return found != null || wp || rt;
+            }
         }
+    }
+
+    static boolean lastExecTimedOut() {
+        return Boolean.TRUE.equals(EXEC_TIMED_OUT.get());
+    }
+
+    static boolean lastExecFailed() {
+        return Boolean.TRUE.equals(EXEC_FAILED.get());
     }
 
     /** Root fallback for devices without PServerBinder or wpserver (KernelSU/Magisk). */
@@ -181,15 +211,12 @@ final class PServer {
                 }
             } catch (Throwable t) {
                 synchronized (PServer.class) {
-                    if (binder != null && !binder.isBinderAlive()) {
-                        binder = null;
-                        checked = false;
-                    }
+                    binder = null;
+                    checked = false;
                 }
-                if (binder != null) return false;
-                // The binder died mid-call: probe the remaining transports
-                // (wpserver, then root) instead of dropping the command.
-                if (available()) return run(command);
+                // Probe the remaining transports (wpserver, then root) once
+                // and fall through to them instead of recursing.
+                available();
             }
         }
         if (wpserver) {
@@ -202,6 +229,14 @@ final class PServer {
         }
         if (root) return rootRun(command);
         return false;
+    }
+
+    /** Timed variant kept for root scripts that may contain a sleep. */
+    static boolean run(String command, long timeoutMs) {
+        if (command == null || command.isEmpty()) return false;
+        // Binder/wpserver calls carry their own service-side timeout; the root
+        // persistent shell is asynchronous and does not need a client timeout.
+        return run(command);
     }
 
     private static boolean rootRun(String command) {
@@ -311,6 +346,12 @@ final class PServer {
                     break;
                 }
             }
+            if (rc.length() == 0) {
+                EXEC_TIMED_OUT.set(Boolean.TRUE);
+                EXEC_FAILED.set(Boolean.TRUE);
+            } else if (!"0".equals(read(rc).trim())) {
+                EXEC_FAILED.set(Boolean.TRUE);
+            }
             return read(out);
         } catch (Throwable t) {
             return "";
@@ -374,25 +415,38 @@ final class PServer {
     }
 
     static String exec(String command, long timeoutMs) {
-        if (command == null || command.isEmpty() || !available()) return "";
+        EXEC_TIMED_OUT.set(Boolean.FALSE);
+        EXEC_FAILED.set(Boolean.FALSE);
+        if (command == null || command.isEmpty() || !available()) {
+            EXEC_FAILED.set(Boolean.TRUE);
+            return "";
+        }
         IBinder b = binder;
         if (b == null || !b.isBinderAlive()) {
             if (wpserver) {
                 String out = wpRequest(WP_CMD_RUN, command, timeoutMs);
                 if (out != null) return out;
+                EXEC_TIMED_OUT.set(Boolean.TRUE);
+                EXEC_FAILED.set(Boolean.TRUE);
                 synchronized (PServer.class) {
                     wpserver = false;
                     checked = false;
                 }
             }
             if (root) return rootExec(command, timeoutMs);
-            if (available()) return exec(command, timeoutMs);
+            EXEC_FAILED.set(Boolean.TRUE);
             return "";
         }
         Context context = appContext();
-        if (context == null) return "";
+        if (context == null) {
+            EXEC_FAILED.set(Boolean.TRUE);
+            return "";
+        }
         File cache = context.getCacheDir();
-        if (cache == null) return "";
+        if (cache == null) {
+            EXEC_FAILED.set(Boolean.TRUE);
+            return "";
+        }
         File script = null;
         File out = null;
         File rc = null;
@@ -400,10 +454,16 @@ final class PServer {
             String tag = "p" + Long.toHexString(
                     EXEC_SEQ.incrementAndGet() & 0xffffffffL);
             script = new File(cache, tag + ".sh");
-            if (!script.createNewFile()) return "";
+            if (!script.createNewFile()) {
+                EXEC_FAILED.set(Boolean.TRUE);
+                return "";
+            }
             out = new File(cache, tag + ".out");
             rc = new File(cache, tag + ".rc");
-            if (!out.createNewFile() || !rc.createNewFile()) return "";
+            if (!out.createNewFile() || !rc.createNewFile()) {
+                EXEC_FAILED.set(Boolean.TRUE);
+                return "";
+            }
             script.setReadable(false, false);
             script.setWritable(false, false);
             script.setReadable(true, true);
@@ -412,14 +472,24 @@ final class PServer {
             String line = "cd " + cache.getAbsolutePath()
                     + "; sh " + script.getName() + " > " + out.getName()
                     + " 2>&1; echo $? > " + rc.getName();
-            if (line.length() > 250 || !run(line)) return "";
+            if (line.length() > 250 || !run(line)) {
+                EXEC_FAILED.set(Boolean.TRUE);
+                return "";
+            }
             long deadline = SystemClock.uptimeMillis() + timeoutMs;
             while (SystemClock.uptimeMillis() < deadline) {
                 if (rc.length() > 0) break;
                 Thread.sleep(15L);
             }
+            if (rc.length() == 0) {
+                EXEC_TIMED_OUT.set(Boolean.TRUE);
+                EXEC_FAILED.set(Boolean.TRUE);
+            } else if (!"0".equals(read(rc).trim())) {
+                EXEC_FAILED.set(Boolean.TRUE);
+            }
             return read(out);
         } catch (Throwable t) {
+            EXEC_FAILED.set(Boolean.TRUE);
             return "";
         } finally {
             if (script != null) script.delete();
@@ -479,14 +549,19 @@ final class PServer {
         }
     }
 
-    static void reset() {
+    /** Forget transport lookup results without killing the live root shell. */
+    static void resetLookup() {
         synchronized (PServer.class) {
             binder = null;
             wpserver = false;
             root = false;
-            rootSu = null;
             checked = false;
+            checkedAt = 0L;
         }
+    }
+
+    static void reset() {
+        resetLookup();
         synchronized (ROOT_LOCK) {
             closeRootShellLocked();
             rootShellRetryAt = 0L;

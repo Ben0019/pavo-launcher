@@ -5,8 +5,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -20,20 +22,26 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * Foreground service that owns the draggable performance overlay. It works above other
@@ -48,23 +56,29 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     private static final int NOTIFICATION_ID = 4211;
     private static final int BASE_WIDTH_DP = 300;
 
-    private static PerfOverlayService instance;
+    private static volatile PerfOverlayService instance;
     private static volatile boolean quiet;
-    private static boolean pendingMenuFromShortcut;
-    private static boolean pendingEditFromShortcut;
+    private static volatile boolean pendingMenuFromShortcut;
+    private static volatile boolean pendingEditFromShortcut;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService worker = newDaemonExecutor("PerfOverlayWorker");
+    private final ExecutorService sampleWorker = newDaemonExecutor("PerfOverlaySampler");
+    private boolean foregroundStarted;
+    private boolean hideLaterScheduled;
+    private boolean screenReceiverRegistered;
+    private boolean detailUpdatePosted;
+    private volatile boolean destroyed;
     private Prefs prefs;
     private android.content.Context uiContext;
     private PerfSampler sampler;
     private PowerManager powerManager;
     private WindowManager windowManager;
 
-    private FrameLayout container;
+    private volatile FrameLayout container;
     private PerfOverlayView panel;
-    private WindowManager.LayoutParams params;
-    private boolean editMode;
+    private volatile WindowManager.LayoutParams params;
+    private volatile boolean editMode;
     private boolean shiftedForPanel;
     private int panelHomeX;
     private int panelHomeY;
@@ -76,20 +90,22 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     /** The user's requested size, before the layout guards cap the view. */
     private float desiredScale = 1f;
 
-    private PerfOverlayMenuView menu;
+    private volatile PerfOverlayMenuView menu;
     private WindowManager.LayoutParams menuParams;
     private boolean menuOnAccessibility;
 
-    private PerfDetailView detail;
+    private volatile PerfDetailView detail;
     private WindowManager.LayoutParams detailParams;
     private boolean detailOnAccessibility;
-    private boolean detailOpen;
-    private static boolean pendingDetail;
+    private volatile boolean detailOpen;
+    private static volatile boolean pendingDetail;
 
     private PerfStats lastStats;
     private String sessionPkg;
     private String sessionCls;
     private String sessionLabel;
+    private String sessionGame;
+    private String sessionEmulator;
     private long sessionStartMs;
     private int sessionStartBattery = -1;
     private long sessionStartChargeUah = -1;
@@ -105,13 +121,24 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     private long lastLogSaveMs;
     private long lastLogCleanupMs;
 
-    private boolean running;
-    private boolean hiddenForBuiltinApp;
+    private volatile boolean running;
+    private volatile boolean hiddenForBuiltinApp;
     private boolean sampling;
-    private PerfStats lastSample;
+    private volatile PerfStats lastSample;
+    private static volatile PerfStats recentSample;
+    private static volatile long recentSampleAtMs;
+    private boolean awaitingFirstSample;
+    private long awaitingFpsSinceMs;
+    private int awaitingFpsSamples;
     private int touchSlop;
     /** Lower threshold for starting a drag, so the panel answers the first few px. */
     private float dragSlop;
+    private int lastPushX = Integer.MIN_VALUE;
+    private int lastPushY = Integer.MIN_VALUE;
+    private int lastPushW = Integer.MIN_VALUE;
+    private int lastPushH = Integer.MIN_VALUE;
+    private int lastPushFlags = Integer.MIN_VALUE;
+    private float lastPushAlpha = -1f;
 
     private float downRawX, downRawY;
     private int downX, downY;
@@ -200,9 +227,179 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     private final Runnable mapperTick = new Runnable() {
         @Override
         public void run() {
-            if (!running) return;
+            if (!running || destroyed) return;
+            if (powerManager != null && !powerManager.isInteractive()) {
+                main.postDelayed(this, 3000L);
+                return;
+            }
+            if (menu != null || detailOpen || detail != null || hiddenForBuiltinApp) {
+                main.postDelayed(this, 1500L);
+                return;
+            }
             syncMapperMode();
             main.postDelayed(this, 1500L);
+        }
+    };
+
+    private static ExecutorService newDaemonExecutor(final String name) {
+        return Executors.newSingleThreadExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, name);
+                t.setDaemon(true);
+                return t;
+            }
+        });
+    }
+
+    private boolean submit(ExecutorService executor, Runnable task) {
+        if (destroyed || executor == null || executor.isShutdown()) return false;
+        try {
+            executor.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
+    private static void clearPendingShortcutFlags() {
+        pendingMenuFromShortcut = false;
+        pendingEditFromShortcut = false;
+        pendingDetail = false;
+    }
+
+    private void ensureForeground(Intent intent) {
+        boolean need = intent != null ? ServiceNotifications.needsForeground(intent)
+                : !ServiceNotifications.hosted();
+        if (!need) return;
+        // Re-issue startForeground() even when this instance was already in the
+        // foreground before: a later startForegroundService() (for example when
+        // accessibility disconnects) requires a fresh call in its contract window.
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification());
+            foregroundStarted = true;
+        } catch (Throwable ignored) {
+        }
+        if (!hideLaterScheduled) {
+            hideLaterScheduled = true;
+            ServiceNotifications.hideLater(this, NOTIFICATION_ID);
+        }
+    }
+
+    private Rect currentWindowBounds() {
+        Rect r = new Rect();
+        if (windowManager != null) {
+            try {
+                r.set(windowManager.getCurrentWindowMetrics().getBounds());
+            } catch (Throwable ignored) {
+            }
+        }
+        if (r.width() <= 0 || r.height() <= 0) {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            r.set(0, 0, Math.max(1, dm.widthPixels), Math.max(1, dm.heightPixels));
+        }
+        return r;
+    }
+
+    /** Safe insets for the current window orientation: left, top, right, bottom. */
+    private int[] safeInsetsPx() {
+        int[] out = new int[4];
+        if (windowManager != null) {
+            try {
+                WindowInsets insets = windowManager.getCurrentWindowMetrics().getWindowInsets();
+                android.graphics.Insets i = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                out[0] = Math.max(0, i.left);
+                out[1] = Math.max(0, i.top);
+                out[2] = Math.max(0, i.right);
+                out[3] = Math.max(0, i.bottom);
+                return out;
+            } catch (Throwable ignored) {
+            }
+        }
+        return out;
+    }
+
+    private boolean pushWindowLayout(boolean force) {
+        if (destroyed || container == null || params == null || windowManager == null) return false;
+        if (!force && params.x == lastPushX && params.y == lastPushY
+                && params.width == lastPushW && params.height == lastPushH
+                && params.flags == lastPushFlags && params.alpha == lastPushAlpha) {
+            return false;
+        }
+        try {
+            windowManager.updateViewLayout(container, params);
+            lastPushX = params.x;
+            lastPushY = params.y;
+            lastPushW = params.width;
+            lastPushH = params.height;
+            lastPushFlags = params.flags;
+            lastPushAlpha = params.alpha;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void resetPushedLayout() {
+        lastPushX = Integer.MIN_VALUE;
+        lastPushY = Integer.MIN_VALUE;
+        lastPushW = Integer.MIN_VALUE;
+        lastPushH = Integer.MIN_VALUE;
+        lastPushFlags = Integer.MIN_VALUE;
+        lastPushAlpha = -1f;
+    }
+
+    private void endSessionForScreenOff() {
+        if (currentLog != null || sessionStartMs > 0L || sessionPkg != null) {
+            finalizeCurrentLog();
+            resetSessionState();
+        }
+    }
+
+    private void resetSessionState() {
+        sessionPkg = null;
+        sessionCls = null;
+        sessionLabel = null;
+        sessionGame = null;
+        sessionEmulator = null;
+        sessionStartMs = 0L;
+        sessionStartBattery = -1;
+        sessionStartChargeUah = -1L;
+        fpsSamples = 0;
+        fpsSum = 0L;
+        fpsMin = Integer.MAX_VALUE;
+        fpsMax = 0;
+        peakPowerW = 0f;
+        fpsHistory.clear();
+    }
+
+    private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || intent.getAction() == null) return;
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        endSessionForScreenOff();
+                        clearOverlayDim();
+                        pauseLoopsForHidden();
+                        if (panel != null) {
+                            panel.animate().cancel();
+                            panel.setTranslationX(0f);
+                            panel.setTranslationY(0f);
+                        }
+                    }
+                });
+            } else if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        resumeLoopsIfActive();
+                    }
+                });
+            }
         }
     };
 
@@ -217,10 +414,26 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         return cached != null && cached.equals(getPackageName());
     }
 
+    private final Runnable detailUpdateRunnable = new Runnable() {
+        @Override
+        public void run() {
+            detailUpdatePosted = false;
+            if (destroyed || !running || !detailOpen || detail == null) return;
+            detail.update(buildDetail());
+        }
+    };
+
+    private void scheduleDetailUpdate() {
+        if (destroyed || !running || !detailOpen || detail == null) return;
+        if (detailUpdatePosted) return;
+        detailUpdatePosted = true;
+        main.post(detailUpdateRunnable);
+    }
+
     private final Runnable sampleTick = new Runnable() {
         @Override
         public void run() {
-            if (!running || quiet) return;
+            if (!running || destroyed || quiet) return;
             if (interacting) {
                 // Dragging and pinching must not compete with a root dump.
                 main.postDelayed(this, prefs.perfRefreshMs());
@@ -228,7 +441,15 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             }
             cleanupOldLogsIfDue();
             if (powerManager != null && !powerManager.isInteractive()) {
-                main.postDelayed(this, prefs.perfRefreshMs());
+                endSessionForScreenOff();
+                main.postDelayed(this, Math.max(1000, prefs.perfRefreshMs()));
+                return;
+            }
+            if (hiddenForBuiltinApp || container == null
+                    || (container.getVisibility() != View.VISIBLE
+                        && !awaitingFirstSample)) {
+                // Do not burn CPU (and PServer dumps) while our own UI hides the HUD.
+                main.postDelayed(this, Math.max(1500, prefs.perfRefreshMs()));
                 return;
             }
             if (!sampling) {
@@ -239,62 +460,131 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 final boolean ownApp = ownAppForeground();
                 final boolean wantFps = !ownApp && (prefs.perfFps() || prefs.perfFpsGraph()
                         || detailOpen || detail != null || prefs.perfLogging());
-                worker.execute(new Runnable() {
+                boolean submitted = submit(sampleWorker, new Runnable() {
                     @Override
                     public void run() {
-                        final PerfStats stats = sampler.sample(PerfOverlayService.this, wantFps);
-                        if (ownApp) {
-                            stats.targetPkg = getPackageName();
-                            stats.targetCls = "";
-                        }
-                        main.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                sampling = false;
-                                if (!running) return;
-                                lastSample = stats;
-                                updateSession(stats);
-                                // Never re-lay-out the strip while a finger is
-                                // down; the measure + window update can stall
-                                // the first drag frame after a pinch.
-                                if (running && panel != null && !interacting) {
-                                    panel.update(stats);
-                                    int oldW = params != null ? params.width : 0;
-                                    int oldH = params != null ? params.height : 0;
-                                    if (panel.horizontal()) {
-                                        // The strip's width follows its text; a
-                                        // changed value can change the width.
-                                        measurePanel();
+                        PerfStats stats = null;
+                        try {
+                            stats = sampler.sample(PerfOverlayService.this, wantFps);
+                            if (stats != null && ownApp) {
+                                stats.targetPkg = getPackageName();
+                                stats.targetCls = "";
+                            }
+                        } catch (Throwable t) {
+                            android.util.Log.w("AuroraPerf", "sample failed", t);
+                        } finally {
+                            final PerfStats result = stats;
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    // Always clear the in-flight guard, even
+                                    // when the sample failed or the service
+                                    // was destroyed while working.
+                                    sampling = false;
+                                    if (destroyed || !running) return;
+                                    if (result == null) return;
+                                    lastSample = result;
+                                    if (sampleReadyForDisplay(result)) {
+                                        recentSample = result;
+                                        recentSampleAtMs = SystemClock.uptimeMillis();
                                     }
-                                    applyScaleGeometry(true);
-                                    if (params != null && (params.width != oldW
-                                            || params.height != oldH)) {
-                                        try {
-                                            windowManager.updateViewLayout(container, params);
-                                        } catch (Throwable ignored) {
+                                    updateSession(result);
+                                    boolean awaiting = awaitingFirstSample;
+                                    boolean ownAppNow = ownAppForeground();
+                                    boolean ready = true;
+                                    if (awaiting) {
+                                        if (ownAppNow) {
+                                            awaitingFpsSinceMs = 0L;
+                                            awaitingFpsSamples = 0;
+                                            ready = false;
+                                        } else {
+                                            long now = SystemClock.uptimeMillis();
+                                            if (awaitingFpsSinceMs <= 0L) {
+                                                awaitingFpsSinceMs = now;
+                                            }
+                                            boolean fpsWanted = prefs != null
+                                                    && prefs.perfFps();
+                                            boolean graphWanted = fpsWanted
+                                                    && prefs.perfFpsGraph();
+                                            if (fpsWanted && result.fpsValid) {
+                                                awaitingFpsSamples++;
+                                            } else if (fpsWanted) {
+                                                awaitingFpsSamples = 0;
+                                            }
+                                            ready = !fpsWanted
+                                                    || (result.fpsValid
+                                                        && (!graphWanted
+                                                            || awaitingFpsSamples >= 2))
+                                                    || now - awaitingFpsSinceMs >= 3500L;
                                         }
                                     }
+                                    if (!destroyed && running && panel != null
+                                            && container != null
+                                            && !hiddenForBuiltinApp
+                                            && !(awaiting && ownAppNow)
+                                            && (container.getVisibility() == View.VISIBLE
+                                                || awaiting)
+                                            && !interacting && menu == null) {
+                                        if (awaiting) {
+                                            // Feed the hidden panel so its short
+                                            // history is ready before the first
+                                            // visible frame.
+                                            panel.update(result);
+                                            if (ready) {
+                                                measurePanel();
+                                                applyScaleGeometry(true);
+                                                awaitingFirstSample = false;
+                                                awaitingFpsSinceMs = 0L;
+                                                awaitingFpsSamples = 0;
+                                                container.setVisibility(View.VISIBLE);
+                                                applyCardTouchability();
+                                            } else {
+                                                // FPS is collected by a two-tick PServer
+                                                // script; poll quickly so the first frame
+                                                // appears complete instead of half-filled.
+                                                main.removeCallbacks(sampleTick);
+                                                main.postDelayed(sampleTick, 180L);
+                                            }
+                                        } else {
+                                            panel.update(result);
+                                            if (panel.consumeContentSizeChanged()) {
+                                                measurePanel();
+                                                applyScaleGeometry(true);
+                                            }
+                                        }
+                                    }
+                                    if (detailOpen && detail != null) {
+                                        scheduleDetailUpdate();
+                                    }
                                 }
-                                if (detail != null) detail.update(buildDetail());
-                            }
-                        });
+                            });
+                        }
                     }
                 });
+                if (!submitted) sampling = false;
             }
-            main.postDelayed(this, prefs.perfRefreshMs());
+            if (running && !destroyed) main.postDelayed(this, prefs.perfRefreshMs());
         }
     };
 
     static void start(Context c) {
-        if (!Settings.canDrawOverlays(c)) return;
+        if (c == null) return;
+        if (!Settings.canDrawOverlays(c)) {
+            clearPendingShortcutFlags();
+            return;
+        }
         Intent i = new Intent(c, PerfOverlayService.class);
         try {
             ServiceNotifications.start(c, i);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            clearPendingShortcutFlags();
         }
     }
 
     static void stop(Context c) {
+        clearPendingShortcutFlags();
+        SHORTCUT_HANDLER.removeCallbacks(shortcutToggle);
+        if (c == null) return;
         try {
             c.stopService(new Intent(c, PerfOverlayService.class));
         } catch (Throwable ignored) {
@@ -302,12 +592,12 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     }
 
     static void refreshIfRunning() {
-        PerfOverlayService s = instance;
-        if (s != null) {
+        final PerfOverlayService s = instance;
+        if (s != null && !s.destroyed) {
             s.main.post(new Runnable() {
                 @Override
                 public void run() {
-                    s.applyPrefs();
+                    if (!s.destroyed) s.applyPrefs();
                 }
             });
         }
@@ -329,28 +619,55 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     static void setQuiet(boolean value) {
         quiet = value;
         final PerfOverlayService s = instance;
-        if (s == null) return;
+        if (s == null || s.destroyed) return;
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 s.main.removeCallbacks(s.sampleTick);
-                if (!quiet && s.running) s.main.post(s.sampleTick);
+                if (!quiet && s.running && !s.hiddenForBuiltinApp) {
+                    if (!s.main.hasCallbacks(s.sampleTick)) s.main.post(s.sampleTick);
+                    if (!s.main.hasCallbacks(s.mapperTick)) s.main.post(s.mapperTick);
+                    if (!s.main.hasCallbacks(s.burnInTick)) {
+                        s.main.postDelayed(s.burnInTick, 60000L);
+                    }
+                    if (!s.main.hasCallbacks(s.dimTick)) s.scheduleOverlayDim();
+                }
             }
         });
     }
 
     static boolean isMenuOpen() {
-        return instance != null && instance.menu != null;
+        PerfOverlayService s = instance;
+        return s != null && s.menu != null;
+    }
+
+    static boolean isDetailOpen() {
+        PerfOverlayService s = instance;
+        return s != null && (s.detailOpen || s.detail != null);
+    }
+
+    /** Any modal performance surface that must swallow controller input. */
+    static boolean isInputModal() {
+        PerfOverlayService s = instance;
+        return s != null && (s.menu != null || s.detailOpen
+                || s.detail != null || s.editMode);
     }
 
     /** Route raw controller buttons to the open overlay control menu. */
     static void handleMenuDirection(final int dir) {
         final PerfOverlayService s = instance;
-        if (s == null || s.menu == null) return;
+        if (s == null || s.destroyed) return;
+        if (s.menu == null && !s.detailOpen) return;
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 if (s.menu != null) s.menu.handleControllerDirection(dir);
+                else if (s.detail != null) {
+                    s.detail.handleControllerKey(dir < 0 ? "BTN_DPAD_UP" : "BTN_DPAD_DOWN",
+                            false);
+                }
             }
         });
     }
@@ -358,7 +675,8 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     static boolean handleMenuControllerKey(String key, boolean down, boolean up,
                                            boolean repeat) {
         final PerfOverlayService s = instance;
-        if (s == null || s.menu == null) return false;
+        if (s == null || s.destroyed) return false;
+        if (s.menu == null && !s.detailOpen) return false;
         boolean nav = "BTN_DPAD_UP".equals(key) || "BTN_DPAD_DOWN".equals(key)
                 || "BTN_DPAD_LEFT".equals(key) || "BTN_DPAD_RIGHT".equals(key)
                 || "KEY_UP".equals(key) || "KEY_DOWN".equals(key)
@@ -374,7 +692,11 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             s.main.post(new Runnable() {
                 @Override
                 public void run() {
+                    if (s.destroyed) return;
                     if (s.menu != null) s.menu.handleControllerKey(raw, isRepeat);
+                    else if (s.detailOpen && s.detail != null) {
+                        s.detail.handleControllerKey(raw, isRepeat);
+                    }
                 }
             });
         }
@@ -383,11 +705,11 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     static void resetPosition() {
         final PerfOverlayService s = instance;
-        if (s == null) return;
+        if (s == null || s.destroyed) return;
         s.main.post(new Runnable() {
             @Override
             public void run() {
-                if (s.params == null) return;
+                if (s.destroyed || s.params == null) return;
                 if (s.overlayLocked) {
                     Haptics.longPress(s.container);
                     LToast.makeText(s, "Performance overlay is locked",
@@ -411,8 +733,10 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     /** True when the service is not running yet, or its panel is visible. */
     static boolean showsPanel() {
         PerfOverlayService s = instance;
-        return s == null || s.hiddenForBuiltinApp || (s.container != null
-                && s.container.getVisibility() == View.VISIBLE);
+        return s == null || s.hiddenForBuiltinApp
+                || (s.container != null
+                    && (s.container.getVisibility() == View.VISIBLE
+                        || s.awaitingFirstSample));
     }
 
     private static final android.os.Handler SHORTCUT_HANDLER =
@@ -481,13 +805,18 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     static void flushCurrentSession() {
         final PerfOverlayService s = instance;
-        if (s == null) return;
-        s.main.post(new Runnable() {
+        if (s == null || s.destroyed) return;
+        Runnable r = new Runnable() {
             @Override
             public void run() {
-                s.finalizeCurrentLog();
+                if (s.destroyed) return;
+                // Persist a snapshot for the log list without ending the live
+                // session, so opening Perf Log does not split it in two.
+                s.persistCurrentLog(false);
             }
-        });
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else s.main.post(r);
     }
 
     static void showDetailFromShortcut(Context c) {
@@ -506,6 +835,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 s.prefs.setPerfOverlay(true);
                 s.openDetail();
             }
@@ -525,6 +855,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 s.prefs.setPerfOverlay(true);
                 s.enterEditMode();
             }
@@ -543,6 +874,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 if (s.menu != null) {
                     // Menu is open. A long press closes both surfaces, unless the
                     // performance panel was already hidden.
@@ -567,10 +899,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             if (container == null) return;
             if (!running) {
                 running = true;
-                main.removeCallbacks(sampleTick);
-                main.removeCallbacks(mapperTick);
-                main.post(sampleTick);
-                main.post(mapperTick);
+                resumeLoopsIfActive();
             }
             ensureOverlayShown();
             return;
@@ -590,8 +919,8 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         prefs.setPerfOverlay(true);
         hiddenForBuiltinApp = false;
         Haptics.key(container);
-        container.setVisibility(View.VISIBLE);
-        applyCardTouchability();
+        refreshPanelFromLastSample();
+        resumeLoopsIfActive();
     }
 
     private void hideOverlayPanel() {
@@ -600,6 +929,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         if (editMode) exitEditMode();
         Haptics.key(container);
         setOverlayTouchable(false);
+        clearOverlayDim();
         container.setVisibility(View.INVISIBLE);
         // Remember the hidden state so a process restart or app update does
         // not bring the overlay back; the shortcut/settings can re-enable it.
@@ -613,6 +943,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         overlayLocked = !overlayLocked;
         prefs.setPerfOverlayLocked(overlayLocked);
         if (panel != null) panel.setLocked(overlayLocked);
+        if (menu != null) menu.setOverlayLocked(overlayLocked);
         if (overlayLocked) saveGeometry();
         Haptics.longPress(container);
         LToast.makeText(this, overlayLocked
@@ -642,6 +973,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 s.toggleOverlayMode();
             }
         });
@@ -654,15 +986,26 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     /** Tapping the title walks through the tuner presets and applies each one. */
     private void cyclePreset() {
-        worker.execute(new Runnable() {
+        boolean submitted = submit(worker, new Runnable() {
             @Override
             public void run() {
-                AutoPerfMode.stopForManual(PerfOverlayService.this);
-                final TuneStore store = new TuneStore(PerfOverlayService.this);
+                if (destroyed || !running) return;
+                final Context app = getApplicationContext();
+                final Prefs p = new Prefs(app);
+                if (p.autoPerfEnabled() || AutoPerfService.isRunning()) {
+                    postToast(Loc.s(app, "Auto mode is active"));
+                    return;
+                }
+                if (ExternalTuner.ownsClocks(app)) {
+                    postToast(Loc.s(app, "Another app is controlling performance"));
+                    return;
+                }
+                final TuneStore store = new TuneStore(app);
                 TuneConfig current = store.global();
                 String profile = current == null || current.profile == null
                         || current.profile.isEmpty()
-                        ? "CUSTOM" : current.profile.toUpperCase(java.util.Locale.US);
+                        ? PerfProfiles.CUSTOM
+                        : current.profile.toUpperCase(java.util.Locale.US);
                 int index = PRESET_CYCLE.length - 1;
                 for (int i = 0; i < PRESET_CYCLE.length; i++) {
                     if (PRESET_CYCLE[i].equals(profile)) {
@@ -671,25 +1014,30 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                     }
                 }
                 // Remember a hand-tuned setup before walking away from it.
-                if ("CUSTOM".equals(profile) && current != null) store.setCustom(current);
+                if (PerfProfiles.CUSTOM.equals(profile) && current != null
+                        && current.isUsable()) {
+                    store.setCustom(current);
+                }
                 final String next = PRESET_CYCLE[(index + 1) % PRESET_CYCLE.length];
 
-                PerfTuner.State state = PerfTuner.readState(PerfOverlayService.this);
+                PerfTuner.State state = PerfTuner.readState(app);
                 if (state == null) {
-                    main.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            LToast.makeText(PerfOverlayService.this,
-                                    "Presets need PServer", Toast.LENGTH_SHORT).show();
-                        }
-                    });
+                    postToast(Loc.s(app, "Presets need PServer"));
                     return;
                 }
 
                 if (PerfProfiles.STOCK.equals(next)) {
-                    // STOCK hands CPU/GPU/governors back to the system.
-                    PerfTuner.releaseClocksToSystem(PerfOverlayService.this);
-                    Prefs p = new Prefs(PerfOverlayService.this);
+                    // STOCK hands CPU/GPU/governors back to the system. Save the
+                    // system defaults atomically, then let TuneControl release
+                    // clocks through the coordinated owner path.
+                    if (p.autoPerfEnabled() || AutoPerfService.isRunning()) {
+                        postToast(Loc.s(app, "Auto mode is active"));
+                        return;
+                    }
+                    if (ExternalTuner.ownsClocks(app)) {
+                        postToast(Loc.s(app, "Another app is controlling performance"));
+                        return;
+                    }
                     TuneConfig old = store.global();
                     TuneConfig stock = TuneConfig.systemDefaults(state,
                             old != null ? old.fanMode : p.fanAppMode(),
@@ -697,85 +1045,83 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                             old != null ? old.performanceMode : 0,
                             PerfProfiles.STOCK);
                     if (old != null) stock.fanSpeed = old.fanSpeed;
-                    store.setGlobal(stock);
+                    stock.profile = PerfProfiles.STOCK;
+                    if (!stock.normalizeForState(state) || !stock.isUsable()) {
+                        postToast(Loc.s(app, "Could not apply the preset"));
+                        return;
+                    }
+                    if (!store.saveContextConfig(null, PerfProfiles.STOCK, stock)) {
+                        postToast(Loc.s(app, "Could not apply the preset"));
+                        return;
+                    }
                     p.setPerfHoldEnabled(false);
                     p.clearTuneTargets();
-                    PerfTuneService.stop(PerfOverlayService.this);
-                    main.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (container != null) Haptics.key(container);
-                            if (panel != null) panel.invalidatePreset();
-                            LToast.makeText(PerfOverlayService.this, next + " applied",
-                                    Toast.LENGTH_SHORT).show();
-                        }
-                    });
+                    TuneControl.reconcile(app);
+                    postPresetApplied(next);
+                    return;
+                }
+
+                if (p.autoPerfEnabled() || AutoPerfService.isRunning()) {
+                    postToast(Loc.s(app, "Auto mode is active"));
+                    return;
+                }
+                if (ExternalTuner.ownsClocks(app)) {
+                    postToast(Loc.s(app, "Another app is controlling performance"));
                     return;
                 }
 
                 TuneConfig config;
-                if ("CUSTOM".equals(next)) {
+                if (PerfProfiles.CUSTOM.equals(next)) {
                     TuneConfig custom = store.custom();
                     if (custom == null) custom = current;
                     if (custom == null) custom = TuneConfig.fromState(state);
                     config = custom.copy();
-                    config.profile = "CUSTOM";
-                    if (state.efficiency != null) {
-                        PerfTuner.setCpu(state.efficiency, config.p0Max, config.p0Min,
-                                config.p0Gov);
-                    }
-                    if (state.performance != null) {
-                        PerfTuner.setCpu(state.performance, config.p6Max, config.p6Min,
-                                config.p6Gov);
-                    }
-                    if (state.gpu != null) PerfTuner.setGpu(state.gpu, config.gpuMax,
-                            config.gpuMin);
+                    config.profile = PerfProfiles.CUSTOM;
                 } else {
                     TuneConfig presetConfig = store.preset(next);
-                    if (presetConfig != null) {
-                        if (state.efficiency != null) {
-                            PerfTuner.setCpu(state.efficiency, presetConfig.p0Max,
-                                    presetConfig.p0Min, presetConfig.p0Gov);
-                        }
-                        if (state.performance != null) {
-                            PerfTuner.setCpu(state.performance, presetConfig.p6Max,
-                                    presetConfig.p6Min, presetConfig.p6Gov);
-                        }
-                        if (state.gpu != null) {
-                            PerfTuner.setGpu(state.gpu, presetConfig.gpuMax,
-                                    presetConfig.gpuMin);
-                        }
+                    if (presetConfig != null && presetConfig.isUsable()) {
                         config = presetConfig.copy();
                         config.profile = next;
                     } else {
                         PerfProfiles.Spec spec = PerfProfiles.get(next, state);
-                        if (state.efficiency != null) {
-                            PerfTuner.setCpu(state.efficiency, spec.p0Max, spec.p0Min,
-                                    spec.governor);
+                        if (spec == null) {
+                            postToast(Loc.s(app, "Presets need PServer"));
+                            return;
                         }
-                        if (state.performance != null) {
-                            PerfTuner.setCpu(state.performance, spec.p6Max, spec.p6Min,
-                                    spec.governor);
-                        }
-                        if (state.gpu != null) {
-                            PerfTuner.setGpu(state.gpu, spec.gpuMax, spec.gpuMin);
-                        }
-                        config = current != null ? current.copy() : TuneConfig.fromState(state);
+                        config = current != null
+                                ? current.copy() : TuneConfig.fromState(state);
                         config.p0Max = spec.p0Max;
                         config.p0Min = spec.p0Min;
-                        config.p0Gov = spec.governor;
+                        config.p0Gov = spec.p0Gov;
                         config.p6Max = spec.p6Max;
                         config.p6Min = spec.p6Min;
-                        config.p6Gov = spec.governor;
+                        config.p6Gov = spec.p6Gov;
                         config.gpuMax = spec.gpuMax;
                         config.gpuMin = spec.gpuMin;
                         config.performanceMode = spec.performanceMode;
                         config.profile = next;
                     }
                 }
-                store.setGlobal(config);
+                if (!config.normalizeForState(state) || !config.isUsable()) {
+                    postToast(Loc.s(app, "Could not apply the preset"));
+                    return;
+                }
+                // Apply through the coordinator so Auto/external ownership is
+                // checked again under the clock lock.
+                boolean applied = TuneControl.applyOnce(app, config);
+                if (!applied) {
+                    boolean auto = p.autoPerfEnabled() || AutoPerfService.isRunning();
+                    boolean external = ExternalTuner.ownsClocks(app);
+                    postToast(Loc.s(app, auto ? "Auto mode is active"
+                            : external ? "Another app is controlling performance"
+                            : "Presets need PServer"));
+                    return;
+                }
+                if (!store.saveContextConfig(null, next, config)) {
+                    postToast(Loc.s(app, "Could not apply the preset"));
+                    return;
+                }
 
-                Prefs p = new Prefs(PerfOverlayService.this);
                 // Applying a preset from the overlay is an explicit opt-in to
                 // the background hold, like Quick Controls.
                 p.setTunerServicesEnabled(true);
@@ -783,20 +1129,38 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 p.setTuneTargets(config.p0Max, config.p0Min, config.p0Gov,
                         config.p6Max, config.p6Min, config.p6Gov,
                         config.gpuMax, config.gpuMin);
-                p.setHoldMode(PerfTuner.currentMode(PerfOverlayService.this));
-                if (!PerfTuneService.isRunning()) PerfTuneService.start(PerfOverlayService.this);
-                if (store.hasOverrides()) PerAppTuneService.start(PerfOverlayService.this);
+                p.setHoldMode(PerfTuner.currentMode(app));
+                TuneControl.reconcile(app);
+                postPresetApplied(next);
+            }
+        });
+        if (!submitted && container != null) {
+            LToast.makeText(this, Loc.s(this, "Presets need PServer"),
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
 
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (container != null) Haptics.key(container);
-                        if (panel != null) panel.invalidatePreset();
-                        // LToast coalesces rapid taps into the final message.
-                        LToast.makeText(PerfOverlayService.this, next + " applied",
-                                Toast.LENGTH_SHORT).show();
-                    }
-                });
+    private void postPresetApplied(final String profile) {
+        final String text = String.format(Loc.displayLocale(this),
+                Loc.s(this, "%s applied"), Loc.s(this, profile));
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) return;
+                if (container != null) Haptics.key(container);
+                if (panel != null) panel.invalidatePreset();
+                // LToast coalesces rapid taps into the final message.
+                LToast.makeText(PerfOverlayService.this, text, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private void postToast(final String text) {
+        main.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed) return;
+                LToast.makeText(PerfOverlayService.this, text, Toast.LENGTH_SHORT).show();
             }
         });
     }
@@ -815,8 +1179,8 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         if (container == null) return;
         prefs.setPerfOverlay(true);
         hiddenForBuiltinApp = false;
-        container.setVisibility(View.VISIBLE);
-        applyCardTouchability();
+        refreshPanelFromLastSample();
+        resumeLoopsIfActive();
     }
 
     static boolean isEditMode() {
@@ -824,14 +1188,26 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         return s != null && s.editMode;
     }
 
+    private void notifyModalHost() {
+        PavoInputService.notifyPerfModalChanged(this);
+        TouchMapService.notifyModalOverlayChanged();
+    }
+
     private void enterEditMode() {
-        if (!running || container == null || panel == null) return;
+        if (destroyed || !running || container == null || panel == null) return;
         if (!mapperMode) {
             editMode = false;
             applyCardTouchability();
             return;
         }
         if (menu != null) closeMenu();
+        if (overlayLocked) {
+            // Entering placement editing unlocks the panel automatically.
+            overlayLocked = false;
+            prefs.setPerfOverlayLocked(false);
+            panel.setLocked(false);
+        }
+        clearOverlayDim();
         editMode = true;
         container.setVisibility(View.VISIBLE);
         panel.setEditMode(true, new Runnable() {
@@ -844,7 +1220,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         applyScaleGeometry(false);
         applyCardTouchability();
         Haptics.longPress(container);
-        TouchMapService.notifyModalOverlayChanged();
+        notifyModalHost();
     }
 
     private void exitEditMode() {
@@ -857,50 +1233,57 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         }
         applyCardTouchability();
         saveGeometry();
+        restartOverlayDimIfIdle();
         Haptics.key(container);
-        TouchMapService.notifyModalOverlayChanged();
+        notifyModalHost();
     }
 
     private void syncMapperMode() {
-        if (mapperCheckInFlight) return;
+        if (mapperCheckInFlight || destroyed) return;
         mapperCheckInFlight = true;
-        worker.execute(new Runnable() {
+        boolean submitted = submit(worker, new Runnable() {
             @Override
             public void run() {
                 boolean enabled = false;
-                String foreground = null;
                 try {
-                    // Use the cached foreground package first; querying the
-                    // accessibility root window every poll is expensive binder work.
-                    foreground = PavoA11yService.foregroundPackage();
-                    if (foreground == null) {
-                        ForegroundApp.request(PerfOverlayService.this);
-                        foreground = ForegroundApp.read(PerfOverlayService.this);
+                    // Only ask PServer/ForegroundApp when Touch Mapper actually
+                    // has enabled apps; otherwise this poll stays permission/base-free.
+                    TouchMapStore store = new TouchMapStore(PerfOverlayService.this);
+                    boolean configured = store.enabled();
+                    if (configured) {
+                        // Use the cached foreground package first; querying the
+                        // accessibility root window every poll is expensive binder work.
+                        String foreground = PavoA11yService.foregroundPackage();
+                        if (foreground == null) {
+                            ForegroundApp.request(PerfOverlayService.this);
+                        }
+                        enabled = TouchMapService.isMapperEnabledForForeground(
+                                PerfOverlayService.this);
                     }
-                    enabled = TouchMapService.isMapperEnabledForForeground(PerfOverlayService.this);
                 } catch (Throwable ignored) {
                 }
                 final boolean now = enabled;
-                final String pkg = foreground;
                 main.post(new Runnable() {
                     @Override
                     public void run() {
                         mapperCheckInFlight = false;
-                        if (!running) return;
+                        if (!running || destroyed) return;
                         applyMapperMode(now);
                     }
                 });
             }
         });
+        if (!submitted) mapperCheckInFlight = false;
     }
 
     private void applyMapperMode(boolean now) {
-        // While the controls card is open the focused package is Aurora, not
-        // the game behind it. Keep the menu's mapper affordances stable until
-        // it closes; the next poll will update the panel.
-        if (menu != null) return;
+        if (destroyed) return;
+        // While a modal card is open the focused package is Aurora, not the
+        // game behind it. Keep the panel's mapper state stable until it closes.
+        if (menu != null || detailOpen || detail != null) return;
         if (now == mapperMode) return;
         mapperMode = now;
+        if (mapperMode) clearOverlayDim();
         if (!mapperMode && editMode) {
             exitEditMode();
         } else {
@@ -911,17 +1294,15 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     private void applyCardTouchability() {
         if (container == null || params == null) return;
         params.alpha = 1f;
-        boolean touchable = (editMode || !mapperMode) && menu == null
+        boolean touchable = inputTouchableRequest && (editMode || !mapperMode)
+                && menu == null && detail == null && !hiddenForBuiltinApp
                 && container.getVisibility() == View.VISIBLE;
         if (touchable) {
             params.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         } else {
             params.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
-        try {
-            windowManager.updateViewLayout(container, params);
-        } catch (Throwable ignored) {
-        }
+        pushWindowLayout(false);
     }
 
     static boolean isOverlayPanelVisible() {
@@ -933,20 +1314,23 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     static boolean hasAnyOverlayVisible() {
         PerfOverlayService s = instance;
         return s != null && ((s.container != null
-                && s.container.getVisibility() == View.VISIBLE)
+                && (s.container.getVisibility() == View.VISIBLE
+                    || s.awaitingFirstSample))
                 || s.menu != null || s.detail != null);
     }
 
     /** Close every performance overlay surface before an inbuilt app shows. */
     static void hideForApp() {
         final PerfOverlayService s = instance;
-        if (s == null) return;
+        if (s == null || s.destroyed) return;
         // Remember that the overlay is only hidden for a built-in app's own
         // screen, so Overlay & Drawer reads it as enabled rather than OFF.
         s.hiddenForBuiltinApp = true;
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
+                s.pauseLoopsForHidden();
                 if (s.menu != null) s.closeMenu();
                 if (s.detail != null) s.closeDetail();
                 if (s.container != null) {
@@ -954,22 +1338,33 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                     s.container.setVisibility(View.INVISIBLE);
                     s.applyCardTouchability();
                 }
+                s.clearOverlayDim();
+                s.endSessionForScreenOff();
             }
         });
     }
 
     static void setOverlayVisible(final boolean visible) {
         final PerfOverlayService s = instance;
-        if (s == null) return;
-        s.hiddenForBuiltinApp = false;
+        if (s == null || s.destroyed) return;
+        if (visible) s.hiddenForBuiltinApp = false;
         s.main.post(new Runnable() {
             @Override
             public void run() {
-                s.hiddenForBuiltinApp = false;
+                if (s.destroyed) return;
+                if (visible) s.hiddenForBuiltinApp = false;
                 if (s.container != null) {
                     if (!visible && s.editMode) s.exitEditMode();
-                    s.container.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+                    if (!visible) s.container.setVisibility(View.INVISIBLE);
+                }
+                if (visible) {
+                    s.refreshPanelFromLastSample();
+                    s.resumeLoopsIfActive();
+                } else {
                     s.applyCardTouchability();
+                    s.pauseLoopsForHidden();
+                    s.clearOverlayDim();
+                    s.endSessionForScreenOff();
                 }
             }
         });
@@ -981,79 +1376,71 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
      */
     static void shiftForQuickPanel(final boolean open, final int reservedPx) {
         final PerfOverlayService s = instance;
-        if (s == null) return;
+        if (s == null || s.destroyed) return;
         s.main.post(new Runnable() {
             @Override
             public void run() {
-                if (s.container == null || s.params == null) return;
+                if (s.destroyed || s.container == null || s.params == null) return;
                 float density = s.getResources().getDisplayMetrics().density;
-                int screenW = s.getResources().getDisplayMetrics().widthPixels;
-                int limit = screenW - reservedPx - Math.round(8 * density);
+                Rect bounds = s.currentWindowBounds();
+                int[] insets = s.safeInsetsPx();
+                int limit = bounds.width() - insets[2] - reservedPx
+                        - Math.round(8 * density);
                 if (open) {
                     if (s.shiftedForPanel) return;
                     if (s.params.x + s.params.width <= limit) return;
                     s.panelHomeX = s.params.x;
                     s.panelHomeY = s.params.y;
                     s.shiftedForPanel = true;
-                    s.params.x = Math.max(0, limit - s.params.width);
-                    try {
-                        s.windowManager.updateViewLayout(s.container, s.params);
-                    } catch (Throwable ignored) {
-                    }
+                    s.params.x = Math.max(insets[0], limit - s.params.width);
+                    s.pushWindowLayout(false);
                 } else if (s.shiftedForPanel) {
                     s.shiftedForPanel = false;
                     s.params.x = s.panelHomeX;
                     s.params.y = s.panelHomeY;
-                    try {
-                        s.windowManager.updateViewLayout(s.container, s.params);
-                    } catch (Throwable ignored) {
-                    }
+                    s.pushWindowLayout(false);
                 }
             }
         });
     }
 
+    private boolean inputTouchableRequest = true;
+
     static void setOverlayTouchable(final boolean touchable) {
         final PerfOverlayService s = instance;
-        if (s == null) return;
+        if (s == null || s.destroyed) return;
         s.main.post(new Runnable() {
             @Override
             public void run() {
-                boolean allow = touchable && (s.editMode || !s.mapperMode)
-                        && s.menu == null;
-                if (s.container == null || s.params == null) return;
-                if (allow) {
-                    s.params.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                } else {
-                    s.params.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                }
-                try {
-                    s.windowManager.updateViewLayout(s.container, s.params);
-                } catch (Throwable ignored) {
-                }
+                if (s.destroyed) return;
+                s.inputTouchableRequest = touchable;
+                s.applyCardTouchability();
             }
         });
     }
 
     static void setOverlayLocked(final boolean locked) {
         final PerfOverlayService s = instance;
-        if (s == null) return;
+        if (s == null || s.destroyed) return;
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 s.overlayLocked = locked;
                 s.prefs.setPerfOverlayLocked(locked);
                 if (s.panel != null) s.panel.setLocked(locked);
+                if (s.menu != null) s.menu.setOverlayLocked(locked);
             }
         });
     }
 
     static void setOverlayScale(final float requested) {
         final PerfOverlayService s = instance;
-        if (s == null) return;
+        if (s == null || s.destroyed) return;
         s.main.post(new Runnable() {
             @Override
             public void run() {
+                if (s.destroyed) return;
                 s.desiredScale = s.clampScale(requested);
                 s.scale = s.desiredScale;
                 s.targetScale = s.desiredScale;
@@ -1073,9 +1460,11 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     private final Runnable burnInTick = new Runnable() {
         @Override
         public void run() {
-            if (!running || panel == null || container == null
-                    || menu != null || editMode) {
-                main.postDelayed(this, 30000L);
+            if (!running || destroyed || panel == null || container == null
+                    || container.getVisibility() != View.VISIBLE
+                    || hiddenForBuiltinApp || menu != null || detail != null || editMode
+                    || (powerManager != null && !powerManager.isInteractive())) {
+                if (running && !destroyed && !hiddenForBuiltinApp) main.postDelayed(this, 60000L);
                 return;
             }
             burnInIndex = (burnInIndex + 1) % BurnInShift.OFFSETS.length;
@@ -1091,8 +1480,17 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     private final Runnable dimTick = new Runnable() {
         @Override
         public void run() {
-            if (!running || dimOverlay == null || menu != null || editMode) {
-                main.postDelayed(this, 30000L);
+            if (!running || destroyed || dimOverlay == null || container == null
+                    || container.getVisibility() != View.VISIBLE
+                    || hiddenForBuiltinApp || menu != null || detail != null || editMode
+                    || mapperMode || (powerManager != null && !powerManager.isInteractive())) {
+                if (dimOverlay != null) {
+                    dimOverlay.animate().cancel();
+                    dimOverlay.setAlpha(0f);
+                }
+                if (running && !destroyed && !hiddenForBuiltinApp) {
+                    main.postDelayed(this, 30000L);
+                }
                 return;
             }
             dimOverlay.animate().cancel();
@@ -1109,8 +1507,38 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         main.removeCallbacks(dimTick);
         if (dimOverlay != null) {
             dimOverlay.animate().cancel();
-            dimOverlay.animate().alpha(0f).setDuration(150L).start();
+            if (destroyed) dimOverlay.setAlpha(0f);
+            else dimOverlay.animate().alpha(0f).setDuration(150L).start();
         }
+    }
+
+    private void restartOverlayDimIfIdle() {
+        if (!running || destroyed || container == null
+                || container.getVisibility() != View.VISIBLE
+                || hiddenForBuiltinApp || menu != null || detail != null || editMode
+                || mapperMode || (powerManager != null && !powerManager.isInteractive())) {
+            return;
+        }
+        scheduleOverlayDim();
+    }
+
+    private void pauseLoopsForHidden() {
+        main.removeCallbacks(sampleTick);
+        main.removeCallbacks(mapperTick);
+        main.removeCallbacks(burnInTick);
+        main.removeCallbacks(dimTick);
+    }
+
+    private void resumeLoopsIfActive() {
+        if (!running || destroyed || quiet || hiddenForBuiltinApp) return;
+        if (powerManager != null && !powerManager.isInteractive()) return;
+        main.removeCallbacks(sampleTick);
+        main.post(sampleTick);
+        main.removeCallbacks(mapperTick);
+        main.post(mapperTick);
+        main.removeCallbacks(burnInTick);
+        main.postDelayed(burnInTick, 60000L);
+        scheduleOverlayDim();
     }
 
     @Override
@@ -1121,38 +1549,47 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         uiContext = Ui.adaptiveContext(this);
         PerfSampler.cleanupCache(this);
         sampler = new PerfSampler();
-        logStore = new PerfLogStore(this);
-        logStore.load();
+        logStore = PerfLogStore.get(this);
         powerManager = (PowerManager) getSystemService(POWER_SERVICE);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
         dragSlop = Math.max(Ui.dp(uiContext, 3), touchSlop * 0.3f);
 
         createChannel();
-        if (!ServiceNotifications.hosted()) {
-            startForeground(NOTIFICATION_ID, buildNotification());
-            ServiceNotifications.hideLater(this, NOTIFICATION_ID);
+        ensureForeground(null);
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenReceiver, filter);
+            }
+            screenReceiverRegistered = true;
+        } catch (Throwable ignored) {
         }
 
         if (!Settings.canDrawOverlays(this) || !prefs.perfOverlay()) {
             prefs.setPerfOverlay(false);
+            clearPendingShortcutFlags();
             stopSelf();
             return;
         }
         addOverlay();
+        if (container == null) {
+            clearPendingShortcutFlags();
+            stopSelf();
+            return;
+        }
         running = true;
-        main.removeCallbacks(mapperTick);
-        main.post(sampleTick);
-        main.post(mapperTick);
-        main.removeCallbacks(burnInTick);
-        main.postDelayed(burnInTick, 60000L);
-        scheduleOverlayDim();
+        resumeLoopsIfActive();
         if (pendingMenuFromShortcut) {
             pendingMenuFromShortcut = false;
             main.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    openMenu();
+                    if (!destroyed) openMenu();
                 }
             }, 300);
         }
@@ -1161,7 +1598,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             main.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    enterEditMode();
+                    if (!destroyed) enterEditMode();
                 }
             }, 300);
         }
@@ -1170,7 +1607,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             main.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    openDetail();
+                    if (!destroyed) openDetail();
                 }
             }, 450);
         }
@@ -1178,32 +1615,36 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (ServiceNotifications.needsForeground(intent)) {
-            startForeground(NOTIFICATION_ID, buildNotification());
-            ServiceNotifications.hideLater(this, NOTIFICATION_ID);
-        }
+        ensureForeground(intent);
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            clearPendingShortcutFlags();
             prefs.setPerfOverlay(false);
             stopSelf();
             return START_NOT_STICKY;
         }
         if (prefs != null && !prefs.perfOverlay()) {
+            clearPendingShortcutFlags();
             stopSelf();
             return START_NOT_STICKY;
         }
         if (container == null && Settings.canDrawOverlays(this)) {
             addOverlay();
+            if (container == null) {
+                clearPendingShortcutFlags();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             running = true;
-            main.removeCallbacks(sampleTick);
-            main.removeCallbacks(mapperTick);
-            main.post(sampleTick);
-            main.post(mapperTick);
-            main.removeCallbacks(burnInTick);
-            main.postDelayed(burnInTick, 60000L);
-        } else {
+            resumeLoopsIfActive();
+        } else if (container != null && !hiddenForBuiltinApp) {
             applyPrefs();
-            main.removeCallbacks(mapperTick);
-            main.post(mapperTick);
+            running = true;
+            resumeLoopsIfActive();
+        } else if (!Settings.canDrawOverlays(this)) {
+            clearPendingShortcutFlags();
+            prefs.setPerfOverlay(false);
+            stopSelf();
+            return START_NOT_STICKY;
         }
         return START_STICKY;
     }
@@ -1212,35 +1653,69 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     public void onDestroy() {
         running = false;
         quiet = false;
-        main.removeCallbacks(sampleTick);
-        main.removeCallbacks(mapperTick);
-        main.removeCallbacks(burnInTick);
-        main.removeCallbacks(dimTick);
-        dimOverlay = null;
+        destroyed = true;
+        main.removeCallbacksAndMessages(null);
+        if (screenReceiverRegistered) {
+            try {
+                unregisterReceiver(screenReceiver);
+            } catch (Throwable ignored) {
+            }
+            screenReceiverRegistered = false;
+        }
+        if (container != null) container.animate().cancel();
+        if (panel != null) panel.animate().cancel();
+        if (dimOverlay != null) dimOverlay.animate().cancel();
+        if (scaleTickerRunning) {
+            main.removeCallbacks(scaleTicker);
+            scaleTickerRunning = false;
+        }
         finalizeCurrentLog();
         closeMenu();
         closeDetail();
-        worker.shutdownNow();
+        if (worker != null) worker.shutdown();
+        if (sampleWorker != null) sampleWorker.shutdown();
         if (container != null && windowManager != null) {
             try {
                 windowManager.removeView(container);
             } catch (Throwable ignored) {
             }
-            container = null;
-            panel = null;
         }
+        container = null;
+        panel = null;
+        awaitingFirstSample = false;
+        awaitingFpsSinceMs = 0L;
+        awaitingFpsSamples = 0;
+        params = null;
+        menuParams = null;
+        detailParams = null;
+        dimOverlay = null;
+        currentLog = null;
+        resetPushedLayout();
+        clearPendingShortcutFlags();
+        SHORTCUT_HANDLER.removeCallbacks(shortcutToggle);
+        shortcutContext = null;
         if (instance == this) instance = null;
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignored) {
+        }
         super.onDestroy();
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        if (container != null) container.post(new Runnable() {
+        main.post(new Runnable() {
             @Override
             public void run() {
-                applyScaleGeometry(false);
+                if (destroyed) return;
+                if (menu != null) menu.onConfigurationChangedGeometry();
+                if (detail != null) detail.onConfigurationChangedGeometry();
+                if (panel != null && container != null) {
+                    measurePanel();
+                    applyScaleGeometry(panel.horizontal());
+                    clampPosition(false);
+                }
             }
         });
     }
@@ -1283,10 +1758,14 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     }
 
     private void addOverlay() {
-        if (container != null) return;
-        baseWidthPx = Ui.dp(uiContext, prefs.perfOverlayHorizontal()
-                ? BASE_WIDTH_DP : BASE_WIDTH_DP + 30);
-
+        if (container != null || destroyed) return;
+        if (lastSample == null && recentSample != null) {
+            long age = SystemClock.uptimeMillis() - recentSampleAtMs;
+            if (age >= 0L && age <= 3000L
+                    && sampleReadyForDisplay(recentSample)) {
+                lastSample = recentSample;
+            }
+        }
         container = new FrameLayout(uiContext);
         container.setClipChildren(false);
         container.setClipToPadding(false);
@@ -1312,8 +1791,10 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         desiredScale = clampScale(prefs.perfOverlayScale());
         scale = desiredScale;
         targetScale = desiredScale;
-        panel.setScaleX(1f);
-        panel.setScaleY(1f);
+        int[] size = scaledWindowSize();
+        final float render = size[2] / 1000f;
+        panel.setScaleX(render);
+        panel.setScaleY(render);
         container.addView(panel, new FrameLayout.LayoutParams(baseWidthPx, baseHeightPx));
         dimOverlay = new View(uiContext);
         dimOverlay.setBackgroundColor(0xFF000000);
@@ -1330,11 +1811,10 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
                 | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
         params = new WindowManager.LayoutParams(
-                Math.round(baseWidthPx * scale),
-                Math.round(baseHeightPx * scale),
-                type, flags, PixelFormat.TRANSLUCENT);
+                size[0], size[1], type, flags, PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
         params.alpha = 1f;
         params.setTitle("Pavo performance overlay");
@@ -1342,35 +1822,96 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             params.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
-        params.x = prefs.perfOverlayX();
-        params.y = prefs.perfOverlayY();
+        Rect bounds = currentWindowBounds();
+        int[] insets = safeInsetsPx();
+        if (panel.horizontal()) {
+            // A strip is wide; start it centred at the top so nothing is cut
+            // off by the position saved for the vertical panel.
+            params.x = insets[0] + Math.max(0,
+                    (bounds.width() - insets[0] - insets[2] - params.width) / 2);
+            params.y = insets[1] + Ui.dp(uiContext, 8);
+        } else {
+            int sx = prefs.perfOverlayX();
+            int sy = prefs.perfOverlayY();
+            if (sx >= 0 && sy >= 0) {
+                params.x = sx;
+                params.y = sy;
+            } else {
+                params.x = Math.max(insets[0], bounds.width() - insets[2]
+                        - params.width - Ui.dp(uiContext, 16));
+                params.y = insets[1] + Ui.dp(uiContext, 90);
+            }
+        }
+        clampPositionValues();
+        resetPushedLayout();
+        awaitingFirstSample = lastSample == null;
+        awaitingFpsSinceMs = 0L;
+        awaitingFpsSamples = 0;
+        if (awaitingFirstSample) container.setVisibility(View.INVISIBLE);
         try {
             windowManager.addView(container, params);
         } catch (Throwable t) {
             android.util.Log.w("AuroraPerf", "addOverlay failed", t);
+            clearPendingShortcutFlags();
             container = null;
             panel = null;
+            params = null;
+            dimOverlay = null;
+            awaitingFirstSample = false;
             return;
         }
-        container.post(new Runnable() {
-            @Override
-            public void run() {
-                if (panel != null && panel.horizontal()) {
-                    // A strip is wide; start it centred at the top so nothing is
-                    // cut off by the position saved for the vertical panel.
-                    int sw = Math.max(
-                            getResources().getDisplayMetrics().widthPixels,
-                            getResources().getDisplayMetrics().heightPixels);
-                    params.x = Math.max(0, (sw - params.width) / 2);
-                    params.y = Ui.dp(uiContext, 16);
-                    try {
-                        windowManager.updateViewLayout(container, params);
-                    } catch (Throwable ignored) {
-                    }
+        lastPushX = params.x;
+        lastPushY = params.y;
+        lastPushW = params.width;
+        lastPushH = params.height;
+        lastPushFlags = params.flags;
+        lastPushAlpha = params.alpha;
+        applyCardTouchability();
+    }
+
+    private boolean sampleReadyForDisplay(PerfStats s) {
+        if (s == null) return false;
+        if (prefs == null) return true;
+        if (!prefs.perfFps()) return true;
+        // Cached samples carry no graph history; wait for live history so the
+        // first frame has its final height.
+        if (prefs.perfFpsGraph()) return false;
+        return s.fpsValid;
+    }
+
+    private void refreshPanelFromLastSample() {
+        if (panel == null) return;
+        clearOverlayDim();
+        if (lastSample != null) {
+            boolean wasAwaiting = awaitingFirstSample;
+            boolean ownSample = getPackageName().equals(lastSample.targetPkg);
+            boolean fpsWanted = prefs != null && prefs.perfFps();
+            boolean graphWanted = fpsWanted && prefs.perfFpsGraph();
+            boolean ready = !wasAwaiting
+                    || (!ownSample
+                        && (!fpsWanted
+                            || (lastSample.fpsValid
+                                && (!graphWanted || awaitingFpsSamples >= 2))));
+            if (ready) {
+                panel.update(lastSample);
+                if (wasAwaiting || panel.consumeContentSizeChanged()) {
+                    measurePanel();
+                    applyScaleGeometry(true);
                 }
-                clampPosition(false);
+                awaitingFirstSample = false;
+                awaitingFpsSinceMs = 0L;
+                awaitingFpsSamples = 0;
             }
-        });
+        }
+        if (container != null && !awaitingFirstSample && !hiddenForBuiltinApp) {
+            if (container.getVisibility() != View.VISIBLE) {
+                container.setVisibility(View.VISIBLE);
+            }
+        } else if (container != null && awaitingFirstSample) {
+            if (container.getVisibility() != View.INVISIBLE) {
+                container.setVisibility(View.INVISIBLE);
+            }
+        }
         applyCardTouchability();
     }
 
@@ -1380,74 +1921,52 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         // is not served from a cached layout.
         panel.forceLayout();
         if (panel.horizontal()) {
-            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-            try {
-                windowManager.getDefaultDisplay().getRealMetrics(dm);
-            } catch (Throwable ignored) {
-            }
-            int screenMax = Math.max(dm.widthPixels, dm.heightPixels);
-            if (screenMax <= 0) screenMax = Math.max(
-                    getResources().getDisplayMetrics().widthPixels,
-                    getResources().getDisplayMetrics().heightPixels);
-            int maxW = Math.max(Ui.dp(uiContext, 320), screenMax - Ui.dp(uiContext, 24));
+            Rect bounds = currentWindowBounds();
+            int[] insets = safeInsetsPx();
+            int maxW = Math.max(Ui.dp(uiContext, 160),
+                    bounds.width() - insets[0] - insets[2] - Ui.dp(uiContext, 12));
+            // First pass: natural width (single row). Second pass: AT_MOST the
+            // current window width so Fusion can wrap/scale-fit without clipping.
             panel.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            baseWidthPx = Math.max(Ui.dp(uiContext, 260),
-                    Math.min(maxW, panel.getMeasuredWidth()));
-            // Re-measure at the capped width so a long metric row wraps to its
-            // second line and the window height follows it.
-            panel.measure(View.MeasureSpec.makeMeasureSpec(baseWidthPx,
-                            View.MeasureSpec.EXACTLY),
+            panel.measure(View.MeasureSpec.makeMeasureSpec(maxW, View.MeasureSpec.AT_MOST),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            baseWidthPx = Math.max(Ui.dp(uiContext, 120),
+                    Math.min(maxW, panel.getMeasuredWidth()));
             baseHeightPx = Math.max(Ui.dp(uiContext, 34), panel.getMeasuredHeight());
         } else {
-            int widthSpec = View.MeasureSpec.makeMeasureSpec(baseWidthPx, View.MeasureSpec.EXACTLY);
-            panel.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-            baseHeightPx = Math.max(Ui.dp(uiContext, 120), panel.getMeasuredHeight());
+            panel.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            baseWidthPx = Math.max(Ui.dp(uiContext, 96), panel.getMeasuredWidth());
+            baseHeightPx = Math.max(Ui.dp(uiContext, 80), panel.getMeasuredHeight());
         }
         FrameLayout.LayoutParams lp = panel.getLayoutParams() instanceof FrameLayout.LayoutParams
                 ? (FrameLayout.LayoutParams) panel.getLayoutParams() : null;
         if (lp == null) {
             lp = new FrameLayout.LayoutParams(baseWidthPx, baseHeightPx);
             panel.setLayoutParams(lp);
-        } else {
+        } else if (lp.width != baseWidthPx || lp.height != baseHeightPx) {
             lp.width = baseWidthPx;
             lp.height = baseHeightPx;
+            panel.setLayoutParams(lp);
         }
-        // Mutating the params alone does not trigger a layout pass.
-        panel.setLayoutParams(lp);
+        panel.consumeContentSizeChanged();
     }
 
-    /** Real screen size, independent of the configuration the service last saw. */
+    /** Current window size in the active orientation. */
     private int screenWidthPx() {
-        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-        try {
-            windowManager.getDefaultDisplay().getRealMetrics(dm);
-        } catch (Throwable ignored) {
-        }
-        int w = dm.widthPixels > 0 ? dm.widthPixels
-                : getResources().getDisplayMetrics().widthPixels;
-        int h = dm.heightPixels > 0 ? dm.heightPixels
-                : getResources().getDisplayMetrics().heightPixels;
-        return Math.max(w, h);
+        return currentWindowBounds().width();
     }
 
     private int screenHeightPx() {
-        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-        try {
-            windowManager.getDefaultDisplay().getRealMetrics(dm);
-        } catch (Throwable ignored) {
-        }
-        int w = dm.widthPixels > 0 ? dm.widthPixels
-                : getResources().getDisplayMetrics().widthPixels;
-        int h = dm.heightPixels > 0 ? dm.heightPixels
-                : getResources().getDisplayMetrics().heightPixels;
-        return Math.min(w, h);
+        return currentWindowBounds().height();
     }
 
     private float clampScale(float wanted) {
-        int sw = screenWidthPx();
-        int sh = screenHeightPx();
+        Rect bounds = currentWindowBounds();
+        int[] insets = safeInsetsPx();
+        int sw = Math.max(1, bounds.width() - insets[0] - insets[2]);
+        int sh = Math.max(1, bounds.height() - insets[1] - insets[3]);
         float maxW = (sw - Ui.dp(uiContext, 12)) / (float) Math.max(1, baseWidthPx);
         float maxH = (sh - Ui.dp(uiContext, 12)) / (float) Math.max(1, baseHeightPx);
         float max = Math.min(1.8f, Math.min(maxW, maxH));
@@ -1475,27 +1994,18 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             return new int[]{Math.round(baseWidthPx * scale),
                     Math.round(baseHeightPx * scale), Math.round(scale * 1000f)};
         }
-        panel.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int nw = Math.max(Ui.dp(uiContext, 96), panel.getMeasuredWidth());
-        int nh = Math.max(Ui.dp(uiContext, 40), panel.getMeasuredHeight());
+        int nw = Math.max(Ui.dp(uiContext, 96), baseWidthPx);
+        int nh = Math.max(Ui.dp(uiContext, 40), baseHeightPx);
         // Keep the panel to a sensible share of a handheld display: wide
         // enough for the ledger, never so tall that it swallows the game.
-        float fitW = (screenWidthPx() * 0.42f) / (float) nw;
-        float fitH = (screenHeightPx() * 0.70f) / (float) nh;
+        Rect bounds = currentWindowBounds();
+        int[] insets = safeInsetsPx();
+        float fitW = (Math.max(1, bounds.width() - insets[0] - insets[2]) * 0.42f)
+                / (float) nw;
+        float fitH = (Math.max(1, bounds.height() - insets[1] - insets[3]) * 0.70f)
+                / (float) nh;
         float fit = Math.max(0.55f, Math.min(1.8f, Math.min(fitW, fitH)));
         if (scale > fit) scale = fit;
-        FrameLayout.LayoutParams plp = panel.getLayoutParams()
-                instanceof FrameLayout.LayoutParams
-                ? (FrameLayout.LayoutParams) panel.getLayoutParams() : null;
-        if (plp == null) plp = new FrameLayout.LayoutParams(nw, nh);
-        if (plp.width != nw || plp.height != nh) {
-            plp.width = nw;
-            plp.height = nh;
-            panel.setLayoutParams(plp);
-        }
-        panel.setScaleX(scale);
-        panel.setScaleY(scale);
         return new int[]{Math.max(1, Math.round(nw * scale)),
                 Math.max(1, Math.round(nh * scale)), Math.round(scale * 1000f)};
     }
@@ -1511,8 +2021,10 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         int cy = params.y + params.height / 2;
         params.width = newW;
         params.height = newH;
-        panel.setScaleX(render);
-        panel.setScaleY(render);
+        if (panel.getScaleX() != render || panel.getScaleY() != render) {
+            panel.setScaleX(render);
+            panel.setScaleY(render);
+        }
         if (keepCenter) {
             params.x = cx - newW / 2;
             params.y = cy - newH / 2;
@@ -1554,15 +2066,17 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void commitSwapPanelOrientation() {
         modeSwapping = false;
-        if (!running || container == null || params == null) return;
+        if (destroyed || !running || container == null || params == null) return;
         boolean toStrip = prefs.perfOverlayHorizontal();
+        Rect bounds = currentWindowBounds();
+        int[] insets = safeInsetsPx();
         int oldCx = params.x + params.width / 2;
         int oldCy = params.y + params.height / 2;
         if (panel != null) {
             panel.animate().cancel();
             container.removeView(panel);
+            panel = null;
         }
-        baseWidthPx = Ui.dp(uiContext, toStrip ? BASE_WIDTH_DP : BASE_WIDTH_DP + 30);
         panel = new PerfOverlayView(uiContext);
         overlayLocked = prefs.perfOverlayLocked();
         panel.applyPrefs(prefs);
@@ -1571,18 +2085,22 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         panel.setPanelAlpha(prefs.perfOverlayAlpha());
         panel.setPivotX(0f);
         panel.setPivotY(0f);
+        measurePanel();
         desiredScale = clampScale(prefs.perfOverlayScale());
         scale = desiredScale;
         targetScale = desiredScale;
-        container.addView(panel, 0, new FrameLayout.LayoutParams(baseWidthPx, baseHeightPx));
-        panel.setAlpha(0f);
-        measurePanel();
         int[] size = scaledWindowSize();
+        final float render = size[2] / 1000f;
+        panel.setAlpha(0f);
+        panel.setScaleX(render * 0.90f);
+        panel.setScaleY(render * 0.90f);
+        container.addView(panel, 0, new FrameLayout.LayoutParams(baseWidthPx, baseHeightPx));
         params.width = size[0];
         params.height = size[1];
         if (toStrip) {
-            params.x = Math.max(0, (screenWidthPx() - size[0]) / 2);
-            params.y = Ui.dp(uiContext, 16);
+            params.x = insets[0] + Math.max(0,
+                    (bounds.width() - insets[0] - insets[2] - size[0]) / 2);
+            params.y = insets[1] + Ui.dp(uiContext, 8);
         } else {
             int sx = prefs.perfOverlayX();
             int sy = prefs.perfOverlayY();
@@ -1594,14 +2112,9 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 params.y = oldCy - size[1] / 2;
             }
         }
-        final float render = size[2] / 1000f;
-        panel.setScaleX(render * 0.90f);
-        panel.setScaleY(render * 0.90f);
-        clampPosition(false);
-        try {
-            windowManager.updateViewLayout(container, params);
-        } catch (Throwable ignored) {
-        }
+        clampPositionValues();
+        clearOverlayDim();
+        pushWindowLayout(true);
         panel.animate()
                 .alpha(1f)
                 .scaleX(render)
@@ -1618,17 +2131,17 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             swapPanelOrientation();
             return;
         }
+        clearOverlayDim();
         panel.applyPrefs(prefs);
         panel.setPanelAlpha(prefs.perfOverlayAlpha());
+        restartOverlayDimIfIdle();
         measurePanel();
         // In strip mode the width follows the visible metrics, so keep it centred
         // instead of leaving it pinned by its left edge.
         applyScaleGeometry(panel.horizontal());
-        if (container != null) {
-            try {
-                windowManager.updateViewLayout(container, params);
-            } catch (Throwable ignored) {
-            }
+        if (menu != null) {
+            menu.setOverlayLocked(overlayLocked);
+            menu.setSizeLabel(sizeLabel());
         }
     }
 
@@ -1637,6 +2150,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             case MotionEvent.ACTION_DOWN:
                 if (menu != null) return false;
                 if (panel != null) {
+                    panel.animate().cancel();
                     panel.setTranslationX(0f);
                     panel.setTranslationY(0f);
                 }
@@ -1874,8 +2388,8 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         params.y = anchorY;
         if (panel != null) {
             float render = size[2] / 1000f;
-            panel.setScaleX(render);
-            panel.setScaleY(render);
+            if (panel.getScaleX() != render) panel.setScaleX(render);
+            if (panel.getScaleY() != render) panel.setScaleY(render);
         }
         clampPosition(false);
     }
@@ -1890,8 +2404,8 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         params.y = centerY - size[1] / 2;
         if (panel != null) {
             float render = size[2] / 1000f;
-            panel.setScaleX(render);
-            panel.setScaleY(render);
+            if (panel.getScaleX() != render) panel.setScaleX(render);
+            if (panel.getScaleY() != render) panel.setScaleY(render);
         }
         clampPosition(false);
     }
@@ -1911,40 +2425,50 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         @Override
         public void run() {
             moveScheduled = false;
-            if (container == null || params == null) return;
+            if (destroyed || container == null || params == null) return;
             params.x = pendingX;
             params.y = pendingY;
-            try {
-                windowManager.updateViewLayout(container, params);
-            } catch (Throwable ignored) {
-            }
+            pushWindowLayout(false);
         }
     };
 
     private void moveTo(int x, int y) {
         if (container == null || params == null) return;
-        int sw = screenWidthPx();
-        int sh = screenHeightPx();
-        pendingX = Math.max(0, Math.min(x, Math.max(0, sw - params.width)));
-        pendingY = Math.max(0, Math.min(y, Math.max(0, sh - params.height)));
+        Rect bounds = currentWindowBounds();
+        int[] insets = safeInsetsPx();
+        int minX = insets[0];
+        int maxX = Math.max(minX, bounds.width() - insets[2] - params.width);
+        int minY = insets[1];
+        int maxY = Math.max(minY, bounds.height() - insets[3] - params.height);
+        pendingX = Math.max(minX, Math.min(x, maxX));
+        pendingY = Math.max(minY, Math.min(y, maxY));
         if (!moveScheduled) {
             moveScheduled = true;
             main.post(applyMove);
         }
     }
 
+    private void clampPositionValues() {
+        if (params == null) return;
+        Rect bounds = currentWindowBounds();
+        int[] insets = safeInsetsPx();
+        int minX = insets[0];
+        int maxX = Math.max(minX, bounds.width() - insets[2] - params.width);
+        int minY = insets[1];
+        int maxY = Math.max(minY, bounds.height() - insets[3] - params.height);
+        if (params.x < 0) {
+            params.x = Math.max(minX, bounds.width() - insets[2]
+                    - params.width - Ui.dp(uiContext, 16));
+        }
+        if (params.y < 0) params.y = insets[1] + Ui.dp(uiContext, 90);
+        params.x = Math.max(minX, Math.min(params.x, maxX));
+        params.y = Math.max(minY, Math.min(params.y, maxY));
+    }
+
     private void clampPosition(boolean save) {
         if (container == null || params == null) return;
-        int sw = screenWidthPx();
-        int sh = screenHeightPx();
-        if (params.x < 0) params.x = Math.max(0, sw - params.width - Ui.dp(uiContext, 16));
-        if (params.y < 0) params.y = Ui.dp(uiContext, 90);
-        params.x = Math.max(0, Math.min(params.x, Math.max(0, sw - params.width)));
-        params.y = Math.max(0, Math.min(params.y, Math.max(0, sh - params.height)));
-        try {
-            windowManager.updateViewLayout(container, params);
-        } catch (Throwable ignored) {
-        }
+        clampPositionValues();
+        pushWindowLayout(false);
         if (save) prefs.setPerfOverlayPosition(params.x, params.y);
     }
 
@@ -1961,8 +2485,11 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     }
 
     private void openMenu() {
-        if (menu != null || !running) return;
+        if (destroyed || menu != null || !running) return;
         if (editMode) exitEditMode();
+        if (detail != null) closeDetail();
+        PavoInputService.hideFloatingDrawerForModal();
+        clearOverlayDim();
         Haptics.longPress(container);
         int mode = currentPerformanceMode();
         // Show the controls immediately with the neutral clear-glass card; the
@@ -1972,21 +2499,28 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 prefs, mode, scale, this);
         captureMenuBackdrop(menu);
         menu.setMapperMode(mapperMode);
+        menu.setOverlayLocked(overlayLocked);
         menu.setSizeLabel(sizeLabel());
         menu.blockTouchesFor(650);
-        setOverlayTouchable(false);
+        applyCardTouchability();
         int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
         menuParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 type,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT);
         menuParams.gravity = Gravity.TOP | Gravity.START;
         menuParams.setTitle("Pavo performance controls");
+        if (Build.VERSION.SDK_INT >= 28) {
+            menuParams.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
         // The GlassPanel card samples a blurred backdrop itself; no window-wide blur.
         // Prefer the accessibility-overlay layer: it is trusted, sits above application
         // overlays and is not subject to other apps' hide/occlude-untrusted-overlays policy.
+        final PerfOverlayMenuView menuRef = menu;
         menuOnAccessibility = PavoA11yService.addAccessibilityOverlay(menu, menuParams);
         if (!menuOnAccessibility) {
             menuParams.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
@@ -1995,12 +2529,13 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             } catch (Throwable ignored) {
                 menu = null;
                 menuParams = null;
+                menuRef.release();
             }
         }
         if (menu == null) {
-            setOverlayTouchable(true);
+            applyCardTouchability();
         } else {
-            TouchMapService.notifyModalOverlayChanged();
+            notifyModalHost();
             menu.post(new Runnable() {
                 @Override
                 public void run() {
@@ -2011,22 +2546,25 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     }
 
     private void closeMenu() {
-        Haptics.key(container);
-        if (menu != null) {
+        if (container != null) Haptics.key(container);
+        PerfOverlayMenuView closing = menu;
+        if (closing != null) {
             if (menuOnAccessibility) {
-                PavoA11yService.removeAccessibilityOverlay(menu);
+                PavoA11yService.removeAccessibilityOverlay(closing);
             } else if (windowManager != null) {
                 try {
-                    windowManager.removeView(menu);
+                    windowManager.removeView(closing);
                 } catch (Throwable ignored) {
                 }
             }
+            closing.release();
             menu = null;
             menuParams = null;
             menuOnAccessibility = false;
         }
         applyCardTouchability();
-        TouchMapService.notifyModalOverlayChanged();
+        restartOverlayDimIfIdle();
+        notifyModalHost();
     }
 
     private int currentPerformanceMode() {
@@ -2040,20 +2578,23 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void setPerformanceMode(final int mode) {
         if (menu != null) menu.setPerformanceMode(mode);
-        worker.execute(new Runnable() {
+        boolean submitted = submit(worker, new Runnable() {
             @Override
             public void run() {
-                boolean ok = PerfTuner.Root.writeOk(
-                        "settings put system performance_mode " + mode
-                                + "; setprop persist.vendor.debug.mode " + mode);
-                if (ok) PerfTuner.applyModeClocks(PerfOverlayService.this, mode);
+                if (destroyed) return;
+                boolean ok = TuneControl.setPerformanceMode(
+                        getApplicationContext(), mode);
                 final boolean success = ok;
                 main.post(new Runnable() {
                     @Override
                     public void run() {
+                        if (destroyed || !running) return;
                         if (success) {
                             LToast.makeText(PerfOverlayService.this,
-                                    "Performance mode: " + modeName(mode),
+                                    String.format(Loc.displayLocale(PerfOverlayService.this),
+                                            Loc.s(PerfOverlayService.this,
+                                                    "Performance mode: %s"),
+                                            modeName(mode)),
                                     Toast.LENGTH_SHORT).show();
                             closeMenu();
                         } else {
@@ -2061,13 +2602,15 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                                 menu.setPerformanceMode(currentPerformanceMode());
                             }
                             LToast.makeText(PerfOverlayService.this,
-                                    "Performance mode needs PServer",
+                                    Loc.s(PerfOverlayService.this,
+                                            "Performance mode needs PServer"),
                                     Toast.LENGTH_SHORT).show();
                         }
                     }
                 });
             }
         });
+        if (!submitted && menu != null) menu.setPerformanceMode(currentPerformanceMode());
     }
 
     private Backdrop copyBackdrop(Backdrop source) {
@@ -2094,10 +2637,13 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                         main.post(new Runnable() {
                             @Override
                             public void run() {
-                                if (menu == target) {
+                                if (destroyed || menu != target) {
+                                    if (backdrop != null && backdrop.bitmap != null
+                                            && !backdrop.bitmap.isRecycled()) {
+                                        backdrop.bitmap.recycle();
+                                    }
+                                } else {
                                     target.setBackdrop(backdrop);
-                                } else if (backdrop != null && backdrop.bitmap != null) {
-                                    backdrop.bitmap.recycle();
                                 }
                             }
                         });
@@ -2111,26 +2657,33 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
     }
 
     private void openDetail() {
-        if (detail != null || !running) return;
-        detailOpen = true;
-        detail = new PerfDetailView(uiContext, new Runnable() {
+        if (destroyed || detail != null || !running) return;
+        if (menu != null) closeMenu();
+        PavoInputService.hideFloatingDrawerForModal();
+        clearOverlayDim();
+        PerfDetailView view = new PerfDetailView(uiContext, new Runnable() {
             @Override
             public void run() {
                 closeDetail();
             }
         });
-        detail.update(buildDetail());
+        view.update(buildDetail());
         int type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
         detailParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 type,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT);
         detailParams.gravity = Gravity.TOP | Gravity.START;
         detailParams.setTitle("Pavo performance details");
-        Ui.blurWindow(detailParams, this, 30);
+        if (Build.VERSION.SDK_INT >= 28) {
+            detailParams.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        detail = view;
         detailOnAccessibility = PavoA11yService.addAccessibilityOverlay(detail, detailParams);
         if (!detailOnAccessibility) {
             detailParams.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
@@ -2140,29 +2693,49 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
                 detail = null;
                 detailParams = null;
                 detailOpen = false;
+                view.release();
                 LToast.makeText(this, "Could not open performance details",
                         Toast.LENGTH_SHORT).show();
+                return;
             }
         }
+        detailOpen = true;
+        detailUpdatePosted = false;
+        main.removeCallbacks(detailUpdateRunnable);
         updateSession(lastStats);
-        if (detail != null) detail.update(buildDetail());
+        detail.update(buildDetail());
+        detail.post(new Runnable() {
+            @Override
+            public void run() {
+                if (detail != null) detail.requestFocus();
+            }
+        });
+        applyCardTouchability();
+        notifyModalHost();
     }
 
     private void closeDetail() {
-        if (detail != null) {
+        main.removeCallbacks(detailUpdateRunnable);
+        detailUpdatePosted = false;
+        PerfDetailView closing = detail;
+        if (closing != null) {
             if (detailOnAccessibility) {
-                PavoA11yService.removeAccessibilityOverlay(detail);
+                PavoA11yService.removeAccessibilityOverlay(closing);
             } else if (windowManager != null) {
                 try {
-                    windowManager.removeView(detail);
+                    windowManager.removeView(closing);
                 } catch (Throwable ignored) {
                 }
             }
+            closing.release();
             detail = null;
             detailParams = null;
             detailOnAccessibility = false;
         }
         detailOpen = false;
+        applyCardTouchability();
+        restartOverlayDimIfIdle();
+        notifyModalHost();
     }
 
     /** Keep roughly two minutes of FPS history, independent of the refresh interval. */
@@ -2173,25 +2746,60 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     private void updateSession(PerfStats s) {
         if (s == null) return;
-        boolean changed = s.targetPkg != null && !s.targetPkg.isEmpty()
-                && (!s.targetPkg.equals(sessionPkg)
-                || (s.targetCls != null && !s.targetCls.equals(sessionCls)));
-        if (changed) {
+        String game = s.gameLabel == null ? "" : s.gameLabel.trim();
+        if (game.isEmpty()) game = null;
+        String pkg = s.targetPkg == null ? "" : s.targetPkg.trim();
+        String cls = s.targetCls == null ? "" : s.targetCls.trim();
+        boolean hasTarget = !pkg.isEmpty();
+        boolean targetChanged = hasTarget
+                && (!pkg.equals(sessionPkg) || !cls.equals(sessionCls));
+        boolean gameChanged = game != null && !game.equals(sessionGame);
+        if (targetChanged || gameChanged) {
             finalizeCurrentLog();
-            sessionPkg = s.targetPkg;
-            sessionCls = s.targetCls;
-            sessionLabel = labelFor(s.targetPkg);
+            clearOverlayDim();
+            if (!hasTarget) {
+                resetSessionState();
+                lastStats = s;
+                return;
+            }
+            sessionPkg = pkg;
+            sessionCls = cls;
+            sessionGame = game;
+            sessionEmulator = sessionGame != null ? labelFor(pkg) : null;
+            sessionLabel = sessionGame != null ? sessionGame : labelFor(pkg);
             sessionStartMs = SystemClock.elapsedRealtime();
             sessionStartBattery = s.battery;
             sessionStartChargeUah = s.chargeCounterUah;
             fpsSamples = 0;
-            fpsSum = 0;
+            fpsSum = 0L;
             fpsMin = Integer.MAX_VALUE;
             fpsMax = 0;
             peakPowerW = 0f;
             fpsHistory.clear();
-            // The overlay is persistent; refresh the frozen card sample when the
-            // app underneath changes instead of keeping the home snapshot forever.
+            restartOverlayDimIfIdle();
+        } else if (hasTarget && sessionStartMs == 0L) {
+            // Session was ended by a screen-off/hidden gap; start a fresh one.
+            sessionPkg = pkg;
+            sessionCls = cls;
+            sessionGame = game;
+            sessionEmulator = sessionGame != null ? labelFor(pkg) : null;
+            sessionLabel = sessionGame != null ? sessionGame : labelFor(pkg);
+            sessionStartMs = SystemClock.elapsedRealtime();
+            sessionStartBattery = s.battery;
+            sessionStartChargeUah = s.chargeCounterUah;
+            fpsSamples = 0;
+            fpsSum = 0L;
+            fpsMin = Integer.MAX_VALUE;
+            fpsMax = 0;
+            peakPowerW = 0f;
+            fpsHistory.clear();
+        }
+        if (hasTarget && sessionStartMs == 0L) {
+            sessionStartMs = SystemClock.elapsedRealtime();
+        }
+        if (hasTarget && sessionStartBattery < 0 && s.battery >= 0) {
+            sessionStartBattery = s.battery;
+            sessionStartChargeUah = s.chargeCounterUah;
         }
         lastStats = s;
         if (s.fpsValid && s.fps > 0) {
@@ -2205,8 +2813,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         }
         if (s.powerW > peakPowerW) peakPowerW = s.powerW;
 
-        if (currentLog == null && s.targetPkg != null && !isOwnPackage(s.targetPkg)
-                && prefs.perfLogging()) {
+        if (currentLog == null && hasTarget && isLoggableTarget(pkg) && prefs.perfLogging()) {
             startLog(s);
         }
         if (currentLog != null) updateLog(s);
@@ -2216,6 +2823,14 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         return pkg != null && pkg.equals(getPackageName());
     }
 
+    /** Do not record the HUD, system UI, launchers or the keyguard as game sessions. */
+    private boolean isLoggableTarget(String pkg) {
+        if (pkg == null || pkg.isEmpty() || isOwnPackage(pkg)) return false;
+        if ("android".equals(pkg) || "com.android.systemui".equals(pkg)) return false;
+        String lower = pkg.toLowerCase(Locale.US);
+        return !lower.contains("launcher") && !lower.contains("keyguard")
+                && !lower.contains("systemui");
+    }
 
     private void startLog(PerfStats s) {
         currentLog = new PerfLogEntry();
@@ -2223,19 +2838,43 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         currentLog.startMs = currentLog.id;
         currentLog.endMs = currentLog.id;
         currentLog.appLabel = sessionLabel == null ? s.targetPkg : sessionLabel;
-        currentLog.pkg = s.targetPkg == null ? "" : s.targetPkg;
-        currentLog.cls = s.targetCls == null ? "" : s.targetCls;
+        currentLog.pkg = sessionPkg == null ? "" : sessionPkg;
+        currentLog.cls = sessionCls == null ? "" : sessionCls;
+        currentLog.emulatorLabel = sessionEmulator == null ? "" : sessionEmulator;
         currentLog.batteryStart = s.battery;
         currentLog.batteryEnd = s.battery;
         currentLog.chargeStartUah = s.chargeCounterUah;
+        currentLog.complete = false;
         lastLogSaveMs = 0L;
+    }
+
+    private void updateRunningAverages(PerfLogEntry e) {
+        if (e == null) return;
+        if (e.fpsSamples > 0) {
+            e.avgFps = Math.round(e.fpsSum / (float) e.fpsSamples);
+            e.minFps = e.minFps == 0 ? e.avgFps : e.minFps;
+        } else {
+            e.avgFps = 0;
+            e.minFps = 0;
+            e.maxFps = 0;
+        }
+        if (e.powerSamples > 0) {
+            e.avgPowerW = e.powerSum / (float) e.powerSamples;
+        }
+        if (e.usageSamples > 0) {
+            e.avgCpuUsage = Math.round(e.cpuUsageSum / (float) e.usageSamples);
+            e.avgGpuUsage = Math.round(e.gpuUsageSum / (float) e.usageSamples);
+        }
+        if (e.fanSamples > 0) {
+            e.avgFanDuty = Math.round(e.fanSum / (float) e.fanSamples);
+        }
     }
 
     private void updateLog(PerfStats s) {
         if (currentLog == null) return;
         long now = System.currentTimeMillis();
         currentLog.endMs = now;
-        currentLog.durationMs = Math.max(0, now - currentLog.startMs);
+        currentLog.durationMs = Math.max(0L, now - currentLog.startMs);
         currentLog.samples++;
         if (s.fpsValid && s.fps > 0) {
             int fps = Math.max(1, Math.min(240, s.fps));
@@ -2258,21 +2897,40 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         currentLog.gpuTempHistory.add(Math.max(0, Math.round(s.gpuTempC)));
         currentLog.cpuUsageHistory.add(Math.max(0, Math.min(100, s.cpuUsage)));
         currentLog.gpuUsageHistory.add(Math.max(0, Math.min(100, s.gpuUsage)));
-        int cap = historyCapacity();
+        int cap = Math.min(PerfLogEntry.MAX_HISTORY, historyCapacity());
         while (currentLog.cpuTempHistory.size() > cap) currentLog.cpuTempHistory.remove(0);
         while (currentLog.gpuTempHistory.size() > cap) currentLog.gpuTempHistory.remove(0);
         while (currentLog.cpuUsageHistory.size() > cap) currentLog.cpuUsageHistory.remove(0);
         while (currentLog.gpuUsageHistory.size() > cap) currentLog.gpuUsageHistory.remove(0);
-        currentLog.cpuUsageSum += s.cpuUsage;
-        currentLog.gpuUsageSum += s.gpuUsage;
+        if (currentLog.history.size() > cap) {
+            while (currentLog.history.size() > cap) currentLog.history.remove(0);
+        }
+        currentLog.cpuUsageSum += Math.max(0, Math.min(100, s.cpuUsage));
+        currentLog.gpuUsageSum += Math.max(0, Math.min(100, s.gpuUsage));
         currentLog.usageSamples++;
+        if (s.fanPercent >= 0) {
+            int fan = Math.max(0, Math.min(100, s.fanPercent));
+            currentLog.fanSamples++;
+            currentLog.fanSum += fan;
+            currentLog.maxFanDuty = Math.max(currentLog.maxFanDuty, fan);
+            if (s.fanModeLabel != null && !s.fanModeLabel.isEmpty()) {
+                currentLog.fanMode = s.fanModeLabel;
+            }
+        }
         if (throttleRank(s.throttle) > throttleRank(currentLog.throttle)) {
             currentLog.throttle = s.throttle;
+        }
+        if (currentLog.batteryStart < 0 && s.battery >= 0) {
+            currentLog.batteryStart = s.battery;
+            currentLog.chargeStartUah = s.chargeCounterUah;
         }
         currentLog.batteryEnd = s.battery;
         if (currentLog.batteryStart >= 0 && s.battery >= 0) {
             currentLog.batteryUsedPct = Math.max(0,
                     currentLog.batteryStart - s.battery);
+        }
+        if (currentLog.chargeStartUah <= 0 && s.chargeCounterUah > 0) {
+            currentLog.chargeStartUah = s.chargeCounterUah;
         }
         if (currentLog.chargeStartUah > 0 && s.chargeCounterUah > 0) {
             currentLog.batteryUsedMah = Math.max(0f,
@@ -2283,9 +2941,12 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
         if (now - lastLogSaveMs >= 15_000L) {
             lastLogSaveMs = now;
-            if (logStore != null) {
+            if (logStore != null && currentLog.samples > 0) {
+                // Intermediate rows carry live running averages and are marked
+                // incomplete; the async store serializes a deep copy off-thread.
+                updateRunningAverages(currentLog);
+                currentLog.complete = false;
                 logStore.addOrUpdate(currentLog);
-                logStore.save();
             }
         }
     }
@@ -2298,29 +2959,29 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         logStore.cleanupAll(prefs.perfCleanupHours());
     }
 
+    private void persistCurrentLog(boolean complete) {
+        if (currentLog == null) return;
+        long now = System.currentTimeMillis();
+        currentLog.endMs = now;
+        currentLog.durationMs = Math.max(0L, now - currentLog.startMs);
+        updateRunningAverages(currentLog);
+        currentLog.complete = complete;
+        if (logStore != null && currentLog.samples > 0
+                && (!complete || currentLog.durationMs >= 250L)) {
+            logStore.addOrUpdate(currentLog);
+            lastLogSaveMs = now;
+        }
+    }
+
     private void finalizeCurrentLog() {
         if (currentLog == null) return;
+        long now = System.currentTimeMillis();
+        currentLog.endMs = now;
+        currentLog.durationMs = Math.max(0L, now - currentLog.startMs);
         if (currentLog.samples > 0 && currentLog.durationMs >= 250L) {
-            if (currentLog.fpsSamples > 0) {
-                currentLog.avgFps = Math.round(currentLog.fpsSum
-                        / (float) currentLog.fpsSamples);
-                currentLog.minFps = currentLog.minFps == 0
-                        ? currentLog.avgFps : currentLog.minFps;
-            }
-            if (currentLog.powerSamples > 0) {
-                currentLog.avgPowerW = currentLog.powerSum
-                        / (float) currentLog.powerSamples;
-            }
-            if (currentLog.usageSamples > 0) {
-                currentLog.avgCpuUsage = Math.round(currentLog.cpuUsageSum
-                        / (float) currentLog.usageSamples);
-                currentLog.avgGpuUsage = Math.round(currentLog.gpuUsageSum
-                        / (float) currentLog.usageSamples);
-            }
-            if (logStore != null) {
-                logStore.addOrUpdate(currentLog);
-                logStore.save();
-            }
+            updateRunningAverages(currentLog);
+            currentLog.complete = true;
+            if (logStore != null) logStore.addOrUpdate(currentLog);
         }
         currentLog = null;
     }
@@ -2331,16 +2992,23 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         return 0;
     }
 
+    private final Map<String, String> labelCache = new HashMap<>();
+
     private String labelFor(String pkg) {
         if (pkg == null || pkg.isEmpty()) return "No foreground app";
+        String cached = labelCache.get(pkg);
+        if (cached != null) return cached;
+        String label = pkg;
         try {
             PackageManager pm = getPackageManager();
             ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
-            CharSequence label = pm.getApplicationLabel(ai);
-            if (label != null && label.length() > 0) return label.toString();
+            CharSequence value = pm.getApplicationLabel(ai);
+            if (value != null && value.length() > 0) label = value.toString();
         } catch (Throwable ignored) {
         }
-        return pkg;
+        if (labelCache.size() > 64) labelCache.clear();
+        labelCache.put(pkg, label);
+        return label;
     }
 
     private PerfDetailData buildDetail() {
@@ -2348,6 +3016,7 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         d.appLabel = sessionLabel == null ? "No foreground app" : sessionLabel;
         d.pkg = sessionPkg == null ? "" : sessionPkg;
         d.cls = sessionCls == null ? "" : sessionCls;
+        d.emulatorLabel = sessionEmulator == null ? "" : sessionEmulator;
         PerfStats s = lastStats;
         if (s != null) {
             d.fps = s.fps;
@@ -2364,6 +3033,8 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
             d.gpuMaxHz = s.gpuMaxHz;
             d.powerW = s.powerW;
             d.throttle = s.throttle;
+            d.fanPercent = s.fanPercent;
+            d.fanModeLabel = s.fanModeLabel == null ? "" : s.fanModeLabel;
             d.battery = s.battery;
             d.appRamKb = s.appRamKb;
             d.memTotalKb = s.memTotalKb;
@@ -2405,10 +3076,16 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
 
     @Override
     public void onOverlayEnabled(boolean enabled) {
-        if (enabled) return;
+        prefs.setPerfOverlay(enabled);
+        if (enabled) {
+            ensureOverlayShown();
+            applyPrefs();
+            return;
+        }
         prefs.setPerfOverlay(false);
         closeMenu();
         closeDetail();
+        pauseLoopsForHidden();
         stopSelf();
     }
 
@@ -2449,10 +3126,6 @@ public final class PerfOverlayService extends Service implements PerfOverlayMenu
         targetScale = desiredScale;
         applyScaleGeometry(true);
         prefs.setPerfOverlayScale(desiredScale);
-        try {
-            windowManager.updateViewLayout(container, params);
-        } catch (Throwable ignored) {
-        }
         if (menu != null) menu.setSizeLabel(sizeLabel());
     }
 

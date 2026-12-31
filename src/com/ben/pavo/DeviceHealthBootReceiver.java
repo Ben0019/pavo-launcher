@@ -62,17 +62,37 @@ public final class DeviceHealthBootReceiver extends BroadcastReceiver {
                         || Intent.ACTION_POWER_CONNECTED.equals(action)
                         || Intent.ACTION_POWER_DISCONNECTED.equals(action);
                 if (bootOrPower && !didMigrate) {
-                    main.post(new Runnable() {
+                    final boolean bootAction = Intent.ACTION_BOOT_COMPLETED.equals(action)
+                            || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action);
+                    new Thread(new Runnable() {
                         @Override public void run() {
                             try {
-                                BatteryGuardService.armIfNeeded(app);
-                            } catch (Throwable ignored) {
+                                try {
+                                    BatteryGuardService.armIfNeeded(app);
+                                } catch (Throwable ignored) {
+                                }
+                                if (bootAction) {
+                                    try {
+                                        TuneControl.reconcile(app);
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        if (new Prefs(app).autoPerfEnabled()) {
+                                            AutoPerfService.start(app);
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        FanControl.reconcile(app);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
                             } finally {
                                 try { pending.finish(); } catch (Throwable ignored) {
                                 }
                             }
                         }
-                    });
+                    }, "pavo-boot-services").start();
                 } else {
                     try { pending.finish(); } catch (Throwable ignored) {
                     }

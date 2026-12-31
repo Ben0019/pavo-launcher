@@ -81,9 +81,12 @@ final class ThermalSensors {
 
     private static synchronized void ensureScanned() {
         if (scanned) return;
-        scanned = true;
         File[] zones = new File("/sys/class/thermal").listFiles();
-        if (zones == null) return;
+        if (zones == null || zones.length == 0) return;
+        cpuFiles.clear();
+        cpuPkgFiles.clear();
+        fallbackCpuFiles.clear();
+        gpuFiles.clear();
         for (File zone : zones) {
             String type = readWord(new File(zone, "type"));
             if (type == null) continue;
@@ -101,6 +104,7 @@ final class ThermalSensors {
                 gpuFiles.add(temp);
             }
         }
+        scanned = !cpuFiles.isEmpty() || !fallbackCpuFiles.isEmpty() || !gpuFiles.isEmpty();
     }
 
     private static float readTemp(File file) {

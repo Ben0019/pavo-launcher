@@ -6,7 +6,10 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Handler;
+import android.os.Looper;
 import android.service.notification.StatusBarNotification;
+import android.util.SparseArray;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -38,17 +41,20 @@ final class ServiceNotifications {
     };
 
     private static final int[] HOSTED_IDS = {
-            RGB, OVERLAY, TUNE, GUARD, INPUT, PER_TUNE, PER_FAN, AUTO
+            RGB, OVERLAY, TUNE, GUARD, INPUT, PER_TUNE, PER_FAN, FAN, AUTO
     };
     private static final Class<?>[] HOSTED_SERVICES = {
             RgbService.class, PerfOverlayService.class, PerfTuneService.class,
             BatteryGuardService.class, PavoInputService.class,
-            PerAppTuneService.class, PerAppFanService.class, AutoPerfService.class
+            PerAppTuneService.class, PerAppFanService.class, FanCurveService.class,
+            AutoPerfService.class
     };
 
     /** Rows that have been dropped; further updates must not re-post them. */
     private static final Set<Integer> HIDDEN =
             Collections.synchronizedSet(new HashSet<Integer>());
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final SparseArray<Runnable> PENDING = new SparseArray<>();
 
     private ServiceNotifications() {}
 
@@ -58,13 +64,22 @@ final class ServiceNotifications {
     /** Start without a foreground-service contract when a11y keeps us alive. */
     static void start(Context context, android.content.Intent intent) {
         if (context == null || intent == null) return;
-        if (PavoA11yService.isConnected()) {
-            context.startService(intent);
-        } else if (android.os.Build.VERSION.SDK_INT >= 26) {
-            intent.putExtra(EXTRA_FOREGROUND, true);
-            context.startForegroundService(intent);
-        } else {
-            context.startService(intent);
+        try {
+            if (PavoA11yService.isConnected()) {
+                context.startService(intent);
+            } else if (android.os.Build.VERSION.SDK_INT >= 26) {
+                intent.putExtra(EXTRA_FOREGROUND, true);
+                context.startForegroundService(intent);
+            } else {
+                context.startService(intent);
+            }
+        } catch (Throwable ignored) {
+            // Background FGS restrictions can reject a service start; fall
+            // back to a plain startService and never crash the caller.
+            try {
+                context.startService(intent);
+            } catch (Throwable ignoredToo) {
+            }
         }
     }
 
@@ -93,25 +108,35 @@ final class ServiceNotifications {
     static void hideLater(final Service service, final int id) {
         if (service == null) return;
         HIDDEN.remove(id);
-        new Thread(new Runnable() {
+        // Without the accessibility host the foreground row is the only thing
+        // keeping the process alive while the screen is off or a game runs.
+        if (!PavoA11yService.isConnected()) return;
+        schedule(id, 7000L, new Runnable() {
             @Override
             public void run() {
-                // Stay past the startForeground() contract window, then drop
-                // the row. The service stays alive in the launcher/home
-                // process; update() suppresses later re-posts.
-                try {
-                    Thread.sleep(7000L);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
+                if (!PavoA11yService.isConnected()) return;
                 try {
                     service.stopForeground(Service.STOP_FOREGROUND_REMOVE);
                 } catch (Throwable ignored) {
                 }
                 HIDDEN.add(id);
             }
-        }, "PavoQuietRow").start();
+        });
+    }
+
+    private static void schedule(int id, long delayMs, Runnable action) {
+        Runnable old = PENDING.get(id);
+        if (old != null) MAIN.removeCallbacks(old);
+        PENDING.put(id, action);
+        MAIN.postDelayed(action, delayMs);
+    }
+
+    private static void cancelPendingHides() {
+        for (int i = 0; i < PENDING.size(); i++) {
+            Runnable action = PENDING.valueAt(i);
+            if (action != null) MAIN.removeCallbacks(action);
+        }
+        PENDING.clear();
     }
 
     /**
@@ -123,34 +148,23 @@ final class ServiceNotifications {
                                   final long delayMs) {
         if (service == null) return;
         HIDDEN.remove(id);
-        new Thread(new Runnable() {
+        final boolean hosted = PavoA11yService.isConnected();
+        schedule(id, hosted ? 300L : delayMs, new Runnable() {
             @Override
             public void run() {
-                try {
-                    // With accessibility hosting the process, no keeper row
-                    // is needed. Drop this one as soon as the startForeground
-                    // contract is satisfied.
-                    if (PavoA11yService.isConnected()) {
-                        Thread.sleep(300L);
-                        service.stopForeground(Service.STOP_FOREGROUND_REMOVE);
-                        HIDDEN.add(id);
-                        return;
-                    }
-                    Thread.sleep(delayMs);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                    return;
-                } catch (Throwable ignored) {
+                // With accessibility hosting the process, no keeper row is
+                // needed. Otherwise only drop this row when another Pavo
+                // foreground service keeps the process alive.
+                if (!PavoA11yService.isConnected() && !otherForeground(service)) {
                     return;
                 }
-                if (!otherForeground(service)) return;
                 try {
                     service.stopForeground(Service.STOP_FOREGROUND_REMOVE);
                 } catch (Throwable ignored) {
                 }
                 HIDDEN.add(id);
             }
-        }, "PavoQuietRow").start();
+        });
     }
 
     static boolean isHidden(int id) {
@@ -200,55 +214,6 @@ final class ServiceNotifications {
         if (nm != null) nm.notify(id, notification);
     }
 
-    /**
-     * Services that were started before the accessibility binding come up are
-     * already foreground and their rows cannot be cancelled while they stay
-     * foreground. Stop and restart only those, so they take the startService
-     * path and never post a row. Called once when the a11y service connects.
-     */
-    static void restartHosted(final Context context) {
-        if (context == null) return;
-        NotificationManager nm = (NotificationManager)
-                context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm == null) return;
-        StatusBarNotification[] active;
-        try {
-            active = nm.getActiveNotifications();
-        } catch (Throwable ignored) {
-            return;
-        }
-        if (active == null || active.length == 0) return;
-        final List<Class<?>> restart = new ArrayList<>();
-        for (StatusBarNotification sbn : active) {
-            if (sbn == null || !context.getPackageName().equals(sbn.getPackageName())) continue;
-            for (int i = 0; i < HOSTED_IDS.length; i++) {
-                if (sbn.getId() == HOSTED_IDS[i] && !restart.contains(HOSTED_SERVICES[i])) {
-                    restart.add(HOSTED_SERVICES[i]);
-                }
-            }
-        }
-        if (restart.isEmpty()) return;
-        for (Class<?> service : restart) {
-            try {
-                context.stopService(new Intent(context, service));
-            } catch (Throwable ignored) {
-            }
-        }
-        // restartHosted runs on a worker thread; give the system a moment to
-        // finish the stop before starting the replacement instance.
-        try {
-            Thread.sleep(800L);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
-        for (Class<?> service : restart) {
-            try {
-                context.startService(new Intent(context, service));
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
     /** Remove rows that were posted before the accessibility service connected. */
     static void cancelPersistent(Context context) {
         if (context == null) return;
@@ -256,5 +221,82 @@ final class ServiceNotifications {
                 context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
         for (int id : PERSISTENT) nm.cancel(id);
+    }
+
+    /**
+     * Accessibility disconnected: rows are no longer suppressed and active
+     * hosted services are re-started with the foreground contract so they keep
+     * their notification and process protection.
+     */
+    static void onAccessibilityDisconnected(Context context) {
+        cancelPendingHides();
+        HIDDEN.clear();
+        if (context == null) return;
+        final Context app = context.getApplicationContext();
+        if (app == null) return;
+        final Prefs prefs = new Prefs(app);
+        final TuneStore tuneStore = new TuneStore(app);
+        // RGB lighting keeps its saved modes.
+        try {
+            if (RgbService.isRunning()) {
+                Intent rgb = new Intent(app, RgbService.class);
+                rgb.setAction(RgbService.ACTION_APPLY);
+                rgb.putExtra(RgbService.EXTRA_LEFT_MODE, prefs.rgbLeftMode());
+                rgb.putExtra(RgbService.EXTRA_LEFT_COLOR, prefs.rgbLeftColor());
+                rgb.putExtra(RgbService.EXTRA_RIGHT_MODE, prefs.rgbRightMode());
+                rgb.putExtra(RgbService.EXTRA_RIGHT_COLOR, prefs.rgbRightColor());
+                rgb.putExtra(RgbService.EXTRA_BRIGHTNESS, prefs.rgbBrightness());
+                rgb.putExtra(RgbService.EXTRA_SPEED, prefs.rgbSpeed());
+                rgb.putExtra(RgbService.EXTRA_LINKED, prefs.rgbLinked());
+                start(app, rgb);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (PerfOverlayService.isRunning() || prefs.perfOverlay()) {
+                PerfOverlayService.start(app);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (prefs.autoPerfEnabled()) {
+                AutoPerfService.start(app);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (!prefs.autoPerfEnabled() && prefs.tunerServicesEnabled()) {
+                if (tuneStore.hasOverrides()) {
+                    PerAppTuneService.start(app);
+                } else {
+                    TuneConfig global = tuneStore.global();
+                    boolean held = global != null && global.isUsable()
+                            && !PerfProfiles.STOCK.equals(global.profile)
+                            && prefs.perfHoldEnabled();
+                    if (PerfTuneService.isRunning() || held) {
+                        PerfTuneService.start(app);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (!prefs.autoPerfEnabled() && prefs.fanControlEnabled()) {
+                if (PerAppFanService.isRunning()) PerAppFanService.start(app);
+                if (FanCurveService.isActive()) FanCurveService.start(app);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            DeviceHealthStore health = new DeviceHealthStore(app);
+            if (BatteryGuardService.targetLevel(health) >= 0) {
+                BatteryGuardService.start(app);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (PavoInputService.shouldRun(app)) PavoInputService.ensureStarted(app);
+        } catch (Throwable ignored) {
+        }
     }
 }

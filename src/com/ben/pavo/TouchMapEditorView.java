@@ -2,10 +2,8 @@ package com.ben.pavo;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
-import android.graphics.Typeface;
 import android.view.MotionEvent;
 import android.view.View;
 
@@ -21,7 +19,7 @@ final class TouchMapEditorView extends View {
         default void onComboSelected(TouchCombo combo) {}
     }
 
-    private static final int ACCENT = 0xFF8BE9FF;
+    private static final int INVALID_POINTER = -1;
     private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint screen = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -59,6 +57,11 @@ final class TouchMapEditorView extends View {
     private boolean draggingRight;
     private float downX;
     private float downY;
+    private int activePointerId = INVALID_POINTER;
+    private TouchTarget cancelTarget;
+    private TouchCombo cancelCombo;
+    private TouchStick cancelStick;
+    private TouchStick cancelRight;
 
     TouchMapEditorView(Context context) {
         super(context);
@@ -86,6 +89,11 @@ final class TouchMapEditorView extends View {
         joystick = new JoystickArt(context);
     }
 
+    /** Embedded editor in the full app is always editable; overlay only in layout edit. */
+    private boolean canEditLayout() {
+        return !overlayMode || layoutEditing;
+    }
+
     void setLayout(List<TouchTarget> next, TouchStick nextStick, boolean useStick) {
         setLayout(next, nextStick, useStick, right);
     }
@@ -94,15 +102,23 @@ final class TouchMapEditorView extends View {
                    RightStick nextRight) {
         List<TouchTarget> copy = new ArrayList<>();
         if (next != null) {
-            for (TouchTarget t : next) copy.add(t.copy());
+            int count = 0;
+            for (TouchTarget t : next) {
+                if (t == null) continue;
+                copy.add(t.copy());
+                if (++count >= TouchTarget.MAX_COUNT) break;
+            }
         }
         targets.clear();
         targets.addAll(copy);
         TouchStick s = nextStick == null ? TouchStick.defaults() : nextStick;
-        stick.set(s.x, s.y);
-        stick.radius = s.radius;
+        stick.x = TouchStick.clampPos(s.x);
+        stick.y = TouchStick.clampPos(s.y);
+        stick.radius = TouchStick.clampRadius(s.radius);
         stickEnabled = useStick;
         right = nextRight == null ? RightStick.defaults() : nextRight.copy();
+        clearTransient();
+        // Preserve selection only if the selected object is still present.
         invalidate();
     }
 
@@ -125,8 +141,17 @@ final class TouchMapEditorView extends View {
     void setCombos(List<TouchCombo> next) {
         combos.clear();
         if (next != null) {
-            for (TouchCombo c : next) combos.add(c.copy());
+            int count = 0;
+            for (TouchCombo c : next) {
+                if (c == null) continue;
+                combos.add(c.copy());
+                if (++count >= TouchCombo.MAX_COUNT) break;
+            }
         }
+        draggedCombo = null;
+        resizingCombo = null;
+        selectedCombo = null;
+        cancelCombo = null;
         invalidate();
     }
 
@@ -146,7 +171,11 @@ final class TouchMapEditorView extends View {
 
     void setComboEditable(boolean editable) {
         comboEditable = editable;
-        if (!editable) draggedCombo = null;
+        if (!editable) {
+            draggedCombo = null;
+            resizingCombo = null;
+            selectedCombo = null;
+        }
         invalidate();
     }
 
@@ -157,21 +186,16 @@ final class TouchMapEditorView extends View {
 
     void setLayoutEditing(boolean editing) {
         layoutEditing = editing;
-        if (!editing) {
-            resizing = null;
-            selected = null;
-            selectedCombo = null;
-            selectedJoy = -1;
-        }
+        clearTransient();
         invalidate();
     }
 
     void setJoystickAppearance(boolean leftHidden, float leftAlpha,
                                boolean rightHidden, float rightAlpha) {
         leftJoyHidden = leftHidden;
-        leftJoyAlpha = leftAlpha;
+        leftJoyAlpha = TouchTarget.clampAlpha(leftAlpha);
         rightJoyHidden = rightHidden;
-        rightJoyAlpha = rightAlpha;
+        rightJoyAlpha = TouchTarget.clampAlpha(rightAlpha);
         invalidate();
     }
 
@@ -179,10 +203,31 @@ final class TouchMapEditorView extends View {
         return selected;
     }
 
+    private void clearTransient() {
+        activePointerId = INVALID_POINTER;
+        dragged = null;
+        resizing = null;
+        selected = null;
+        draggedCombo = null;
+        resizingCombo = null;
+        selectedCombo = null;
+        selectedJoy = -1;
+        resizingStick = false;
+        resizingRight = false;
+        draggingStick = false;
+        draggingRight = false;
+        cancelTarget = null;
+        cancelCombo = null;
+        cancelStick = null;
+        cancelRight = null;
+        if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         computeScreenRect();
+        boolean editable = canEditLayout();
         if (buttonsHidden && !layoutEditing) return;
         if (!overlayMode) {
             canvas.drawRoundRect(new RectF(0, 0, getWidth(), getHeight()),
@@ -218,6 +263,7 @@ final class TouchMapEditorView extends View {
             }
             if (stickEnabled && isDpad(t.code)) continue;
             if (buttonsHidden && !layoutEditing) continue;
+            if (t.hidden && !editable) continue;
             float radius = t.radius * screenRect.height();
             float cx = screenRect.left + t.x * screenRect.width();
             float cy = screenRect.top + t.y * screenRect.height();
@@ -249,34 +295,36 @@ final class TouchMapEditorView extends View {
             Paint.FontMetrics fm = label.getFontMetrics();
             canvas.drawText(localizedText(t.label), cx,
                     cy - (fm.ascent + fm.descent) / 2f, label);
-            if (layoutEditing) {
-                float hx = cx + radius * 0.92f;
-                float hy = cy + radius * 0.92f;
-                fill.setColor(0xFFFFFFFF);
-                canvas.drawCircle(hx, hy, Ui.dp(getContext(), 5), fill);
-                ring.setColor(0xCC061015);
-                canvas.drawCircle(hx, hy, Ui.dp(getContext(), 5), ring);
+            if (editable) {
+                drawResizeHandle(canvas, cx, cy, radius);
             }
         }
-        if (r3 != null && !r3.hidden && (!rightJoyHidden || layoutEditing)) {
-            float rr = (right.mode == RightStick.OFF ? 0.16f : right.zone.radius)
-                    * screenRect.height();
-            float alpha = Math.min(r3.alpha, rightJoyAlpha)
-                    * (rightJoyHidden ? 0.24f : 1f);
-            joystick.draw(canvas, screenRect.left + r3.x * screenRect.width(),
-                    screenRect.top + r3.y * screenRect.height(), rr,
-                    0xFFFFC857, alpha, Loc.s(getContext(), "R3 STICK"),
-                    selectedJoy == TouchTarget.RIGHT_JOY);
+        if (r3 != null) {
+            boolean show = !r3.hidden || editable;
+            if (show && (!rightJoyHidden || editable)) {
+                float rr = r3.radius * screenRect.height();
+                float alpha = Math.min(r3.alpha, rightJoyAlpha)
+                        * (r3.hidden || rightJoyHidden ? 0.24f : 1f);
+                joystick.draw(canvas, screenRect.left + r3.x * screenRect.width(),
+                        screenRect.top + r3.y * screenRect.height(), rr,
+                        0xFFFFC857, alpha, Loc.s(getContext(), "R3 STICK"),
+                        selected == r3);
+                if (editable) {
+                    drawResizeHandle(canvas,
+                            screenRect.left + r3.x * screenRect.width(),
+                            screenRect.top + r3.y * screenRect.height(), rr);
+                }
+            }
         }
         for (TouchCombo c : combos) {
-            if (c.hidden && !layoutEditing) continue;
+            if (c.hidden && !editable) continue;
             float ccx = screenRect.left + c.x * screenRect.width();
             float ccy = screenRect.top + c.y * screenRect.height();
             float cr = c.radius * screenRect.height();
             float alpha = c.alpha * (c.hidden ? 0.24f : 1f);
             joystick.draw(canvas, ccx, ccy, cr, 0xFF69D98B, alpha,
                     comboText(c), c == selectedCombo || c == draggedCombo);
-            if (layoutEditing) drawResizeHandle(canvas, ccx, ccy, cr);
+            if (editable && comboEditable) drawResizeHandle(canvas, ccx, ccy, cr);
         }
     }
 
@@ -285,15 +333,15 @@ final class TouchMapEditorView extends View {
     }
 
     private float rightRadiusPx() {
-        if (right.mode == RightStick.AIM) {
-            return right.zone.radius * screenRect.width();
-        }
+        // Radii are normalized against screen height for every stick/zone,
+        // matching the native helper's aspect-corrected touch mapping.
         return right.zone.radius * screenRect.height();
     }
 
     private void drawRightStick(Canvas canvas) {
         if (right.mode == RightStick.OFF) return;
-        if (rightJoyHidden && !layoutEditing) return;
+        boolean editable = canEditLayout();
+        if (rightJoyHidden && !editable) return;
         if (right.mode == RightStick.MOUSE) {
             hint.setTextAlign(Paint.Align.RIGHT);
             canvas.drawText(Loc.s(getContext(), "MOUSE · R1 CLICK · R2 RIGHT CLICK"),
@@ -306,20 +354,23 @@ final class TouchMapEditorView extends View {
         float cy = screenRect.top + right.zone.y * screenRect.height();
         float r = rightRadiusPx();
         if (right.mode == RightStick.AIM) {
+            float alpha = rightJoyAlpha * (rightJoyHidden ? 0.24f : 1f);
             joystick.draw(canvas, cx, cy, r, 0xFF8BE9FF,
-                    0.92f * rightJoyAlpha * (rightJoyHidden ? 0.24f : 1f),
+                    draggingRight || resizingRight ? 1f : 0.92f * alpha,
                     Loc.s(getContext(), "AIM SWIPE"),
-                    selectedJoy == TouchTarget.RIGHT_JOY);
-            float half = right.zone.radius * screenRect.width();
+                    selectedJoy == TouchTarget.RIGHT_JOY
+                            || draggingRight || resizingRight);
             int arm = Ui.dp(getContext(), 8);
-            ring.setColor(draggingRight ? 0xCCFFFFFF : 0xAA8BE9FF);
+            ring.setColor(draggingRight || resizingRight
+                    ? 0xCCFFFFFF : 0xAA8BE9FF);
             ring.setStyle(Paint.Style.STROKE);
             ring.setStrokeWidth(Ui.dp(getContext(), 1.6f));
-            canvas.drawLine(cx - half, cy, cx + half, cy, ring);
-            canvas.drawLine(cx - half, cy, cx - half + arm, cy - arm, ring);
-            canvas.drawLine(cx - half, cy, cx - half + arm, cy + arm, ring);
-            canvas.drawLine(cx + half, cy, cx + half - arm, cy - arm, ring);
-            canvas.drawLine(cx + half, cy, cx + half - arm, cy + arm, ring);
+            canvas.drawLine(cx - r, cy, cx + r, cy, ring);
+            canvas.drawLine(cx - r, cy, cx - r + arm, cy - arm, ring);
+            canvas.drawLine(cx - r, cy, cx - r + arm, cy + arm, ring);
+            canvas.drawLine(cx + r, cy, cx + r - arm, cy - arm, ring);
+            canvas.drawLine(cx + r, cy, cx + r - arm, cy + arm, ring);
+            if (editable) drawResizeHandle(canvas, cx, cy, r);
             return;
         }
         int color = right.mode == RightStick.MOBA ? 0xFFB99CFF
@@ -332,15 +383,21 @@ final class TouchMapEditorView extends View {
                 draggingRight || resizingRight ? 1f : 0.92f * alpha,
                 title, selectedJoy == TouchTarget.RIGHT_JOY
                         || draggingRight || resizingRight);
-        if (layoutEditing) drawResizeHandle(canvas, cx, cy, r);
+        if (editable) drawResizeHandle(canvas, cx, cy, r);
     }
 
     private void drawStick(Canvas canvas) {
+        boolean editable = canEditLayout();
+        if (leftJoyHidden && !editable) return;
         float cx = screenRect.left + stick.x * screenRect.width();
         float cy = screenRect.top + stick.y * screenRect.height();
+        float alpha = leftJoyAlpha * (leftJoyHidden ? 0.24f : 1f);
         joystick.draw(canvas, cx, cy, stickRadiusPx(), 0xFF7BE6B0,
-                draggingStick ? 1f : 0.88f, Loc.s(getContext(), "LEFT STICK"),
-                draggingStick);
+                draggingStick || resizingStick ? 1f : 0.88f * alpha,
+                Loc.s(getContext(), "LEFT STICK"),
+                selectedJoy == TouchTarget.LEFT_JOY
+                        || draggingStick || resizingStick);
+        if (editable) drawResizeHandle(canvas, cx, cy, stickRadiusPx());
     }
 
     private String localizedText(String value) {
@@ -375,16 +432,54 @@ final class TouchMapEditorView extends View {
     }
 
     private TouchCombo hitCombo(float x, float y) {
-        if (!comboEditable) return null;
-        for (TouchCombo c : combos) {
+        if (!comboEditable || !canEditLayout()) return null;
+        for (int i = combos.size() - 1; i >= 0; i--) {
+            TouchCombo c = combos.get(i);
+            if (c.hidden && !canEditLayout()) continue;
             float radius = c.radius * screenRect.height();
             float cx = screenRect.left + c.x * screenRect.width();
             float cy = screenRect.top + c.y * screenRect.height();
-            float dx = x - cx;
-            float dy = y - cy;
-            float reach = layoutEditing ? radius * 1.55f
-                    : Math.min(screenRect.width(), screenRect.height()) * 0.07f;
-            if (Math.hypot(dx, dy) <= Math.max(Ui.dp(getContext(), 38), reach)) return c;
+            float reach = radius * 1.45f;
+            if (Math.hypot(x - cx, y - cy) <= Math.max(Ui.dp(getContext(), 38), reach)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    private TouchTarget findR3() {
+        for (TouchTarget t : targets) {
+            if (t.code == TouchTarget.R3_STICK) return t;
+        }
+        return null;
+    }
+
+    private TouchTarget hitTarget(float x, float y) {
+        boolean editable = canEditLayout();
+        TouchTarget r3 = findR3();
+        if (r3 != null && (!r3.hidden || editable)
+                && (!rightJoyHidden || editable)) {
+            float radius = r3.radius * screenRect.height();
+            float cx = screenRect.left + r3.x * screenRect.width();
+            float cy = screenRect.top + r3.y * screenRect.height();
+            float reach = radius * (editable ? 1.35f : 1.15f);
+            if (Math.hypot(x - cx, y - cy) <= Math.max(Ui.dp(getContext(), 38), reach)) {
+                return r3;
+            }
+        }
+        for (int i = targets.size() - 1; i >= 0; i--) {
+            TouchTarget t = targets.get(i);
+            if (t.code == TouchTarget.R3_STICK) continue;
+            if (stickEnabled && isDpad(t.code)) continue;
+            if (buttonsHidden && !layoutEditing) continue;
+            if (t.hidden && !editable) continue;
+            float radius = t.radius * screenRect.height();
+            float cx = screenRect.left + t.x * screenRect.width();
+            float cy = screenRect.top + t.y * screenRect.height();
+            float reach = radius * (editable ? 1.35f : 1.15f);
+            if (Math.hypot(x - cx, y - cy) <= Math.max(Ui.dp(getContext(), 38), reach)) {
+                return t;
+            }
         }
         return null;
     }
@@ -408,311 +503,306 @@ final class TouchMapEditorView extends View {
         screenRect.set(left, top, left + w, top + h);
     }
 
-    private TouchTarget hit(float x, float y) {
-        TouchTarget best = null;
-        float bestDist = Float.MAX_VALUE;
-        TouchTarget r3 = null;
-        for (TouchTarget t : targets) {
-            if (t.code == TouchTarget.R3_STICK) {
-                r3 = t;
-                continue;
-            }
-            if (stickEnabled && isDpad(t.code)) continue;
-            if (buttonsHidden && !layoutEditing) continue;
-            float radius = t.radius * screenRect.height();
-            float cx = screenRect.left + t.x * screenRect.width();
-            float cy = screenRect.top + t.y * screenRect.height();
-            float dx = x - cx;
-            float dy = y - cy;
-            float d = (float) Math.sqrt(dx * dx + dy * dy);
-            float reach = radius * (layoutEditing ? 1.55f : 1.15f);
-            if (d < bestDist && d <= Math.max(Ui.dp(getContext(), 38), reach)) {
-                bestDist = d;
-                best = t;
+    private void snapshot(TouchTarget t, TouchCombo c) {
+        cancelTarget = t == null ? null : t.copy();
+        cancelCombo = c == null ? null : c.copy();
+        cancelStick = null;
+        cancelRight = null;
+    }
+
+    private void snapshotStick() {
+        cancelTarget = null;
+        cancelCombo = null;
+        cancelStick = stick.copy();
+        cancelRight = null;
+    }
+
+    private void snapshotRight() {
+        cancelTarget = null;
+        cancelCombo = null;
+        cancelStick = null;
+        cancelRight = right.zone.copy();
+    }
+
+    private void restoreSnapshot() {
+        if (cancelTarget != null) {
+            for (TouchTarget t : targets) {
+                if (t.code == cancelTarget.code) {
+                    t.x = cancelTarget.x;
+                    t.y = cancelTarget.y;
+                    t.radius = cancelTarget.radius;
+                    break;
+                }
             }
         }
-        return best;
+        if (cancelCombo != null) {
+            for (TouchCombo c : combos) {
+                if (c.key().equals(cancelCombo.key())) {
+                    c.x = cancelCombo.x;
+                    c.y = cancelCombo.y;
+                    c.radius = cancelCombo.radius;
+                    break;
+                }
+            }
+        }
+        if (cancelStick != null) {
+            stick.x = cancelStick.x;
+            stick.y = cancelStick.y;
+            stick.radius = cancelStick.radius;
+        }
+        if (cancelRight != null) {
+            right.zone.x = cancelRight.x;
+            right.zone.y = cancelRight.y;
+            right.zone.radius = cancelRight.radius;
+        }
+    }
+
+    private boolean stateChanged() {
+        if (cancelTarget != null) {
+            for (TouchTarget t : targets) {
+                if (t.code == cancelTarget.code) {
+                    return Math.abs(t.x - cancelTarget.x) > 0.0001f
+                            || Math.abs(t.y - cancelTarget.y) > 0.0001f
+                            || Math.abs(t.radius - cancelTarget.radius) > 0.0001f;
+                }
+            }
+        }
+        if (cancelCombo != null) {
+            for (TouchCombo c : combos) {
+                if (c.key().equals(cancelCombo.key())) {
+                    return Math.abs(c.x - cancelCombo.x) > 0.0001f
+                            || Math.abs(c.y - cancelCombo.y) > 0.0001f
+                            || Math.abs(c.radius - cancelCombo.radius) > 0.0001f;
+                }
+            }
+        }
+        if (cancelStick != null) {
+            return Math.abs(stick.x - cancelStick.x) > 0.0001f
+                    || Math.abs(stick.y - cancelStick.y) > 0.0001f
+                    || Math.abs(stick.radius - cancelStick.radius) > 0.0001f;
+        }
+        if (cancelRight != null) {
+            return Math.abs(right.zone.x - cancelRight.x) > 0.0001f
+                    || Math.abs(right.zone.y - cancelRight.y) > 0.0001f
+                    || Math.abs(right.zone.radius - cancelRight.radius) > 0.0001f;
+        }
+        return false;
+    }
+
+    private boolean hasActiveDrag() {
+        return dragged != null || resizing != null || draggedCombo != null
+                || resizingCombo != null || draggingStick || draggingRight
+                || resizingStick || resizingRight;
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        boolean editable = canEditLayout();
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 if (screenRect.width() <= 0) computeScreenRect();
                 if (buttonsHidden && !layoutEditing) return false;
-                draggingStick = false;
-                draggingRight = false;
-                draggedCombo = null;
-                resizing = null;
-                resizingCombo = null;
-                resizingStick = false;
-                resizingRight = false;
-                if (stickEnabled) {
-                    float cx = screenRect.left + stick.x * screenRect.width();
-                    float cy = screenRect.top + stick.y * screenRect.height();
-                    float dx = event.getX() - cx;
-                    float dy = event.getY() - cy;
-                    float dist = (float) Math.hypot(dx, dy);
-                    float stickReach = stickRadiusPx() * (layoutEditing ? 1.55f : 1f);
-                    if (dist <= Math.max(Ui.dp(getContext(), 46), stickReach)) {
-                        if (layoutEditing) {
-                            selectedJoy = TouchTarget.LEFT_JOY;
-                            selectedCombo = null;
-                            selected = null;
-                            if (listener != null) {
-                                listener.onJoystickSelected(TouchTarget.LEFT_JOY);
-                            }
-                        }
-                        if (layoutEditing && dist > stickRadiusPx() * 0.64f) {
-                            resizingStick = true;
-                        } else {
-                            draggingStick = true;
-                        }
-                        dragged = null;
-                        downX = event.getX();
-                        downY = event.getY();
-                        getParent().requestDisallowInterceptTouchEvent(true);
-                        Haptics.tick(this);
-                        invalidate();
-                        return true;
-                    }
+                clearTransient();
+                activePointerId = event.getPointerId(0);
+                downX = event.getX();
+                downY = event.getY();
+                if (!editable) {
+                    activePointerId = INVALID_POINTER;
+                    return false;
                 }
-                if (layoutEditing && right.usesTouchZone()) {
-                    float rcx = screenRect.left + right.zone.x * screenRect.width();
-                    float rcy = screenRect.top + right.zone.y * screenRect.height();
-                    float rd = (float) Math.hypot(event.getX() - rcx,
-                            event.getY() - rcy);
-                    float rr = rightRadiusPx();
-                    if (rd <= Math.max(Ui.dp(getContext(), 46), rr * 1.55f)
-                            && rd > rr * 0.64f) {
-                        if (layoutEditing) {
-                            selectedJoy = TouchTarget.RIGHT_JOY;
-                            selectedCombo = null;
-                            selected = null;
-                            if (listener != null) {
-                                listener.onJoystickSelected(TouchTarget.RIGHT_JOY);
-                            }
-                        }
-                        resizingRight = true;
-                        dragged = null;
-                        draggedCombo = null;
-                        downX = event.getX();
-                        downY = event.getY();
-                        getParent().requestDisallowInterceptTouchEvent(true);
-                        Haptics.tick(this);
-                        invalidate();
-                        return true;
-                    }
-                }
-                draggedCombo = hitCombo(event.getX(), event.getY());
+                // Visual top-down hit order: combos, then targets/R3, then right
+                // stick, then left stick. Sticks no longer swallow buttons above.
+                draggedCombo = hitCombo(downX, downY);
                 if (draggedCombo != null) {
-                    if (layoutEditing) {
-                        selectedCombo = draggedCombo;
-                        selectedJoy = -1;
-                        selected = null;
-                        if (listener != null) {
-                            listener.onComboSelected(draggedCombo);
-                        }
+                    snapshot(null, draggedCombo);
+                    selectedCombo = draggedCombo;
+                    selectedJoy = -1;
+                    selected = null;
+                    if (listener != null) listener.onComboSelected(draggedCombo);
+                    float ccx = screenRect.left + draggedCombo.x * screenRect.width();
+                    float ccy = screenRect.top + draggedCombo.y * screenRect.height();
+                    float cd = (float) Math.hypot(downX - ccx, downY - ccy);
+                    if (cd > draggedCombo.radius * screenRect.height() * 0.72f) {
+                        resizingCombo = draggedCombo;
+                        draggedCombo = null;
                     }
-                    if (layoutEditing) {
-                        float ccx = screenRect.left + draggedCombo.x * screenRect.width();
-                        float ccy = screenRect.top + draggedCombo.y * screenRect.height();
-                        float cd = (float) Math.hypot(event.getX() - ccx,
-                                event.getY() - ccy);
-                        if (cd > draggedCombo.radius * screenRect.height() * 0.64f) {
-                            resizingCombo = draggedCombo;
-                            draggedCombo = null;
-                        }
-                    }
-                    downX = event.getX();
-                    downY = event.getY();
-                    getParent().requestDisallowInterceptTouchEvent(true);
-                    Haptics.tick(this);
-                    invalidate();
+                    beginDrag();
                     return true;
                 }
-                dragged = hit(event.getX(), event.getY());
+                dragged = hitTarget(downX, downY);
                 if (dragged != null) {
-                    if (layoutEditing) {
-                        selected = dragged;
-                        selectedJoy = -1;
-                        selectedCombo = null;
-                        if (listener != null) listener.onTargetSelected(dragged);
-                    }
-                    downX = event.getX();
-                    downY = event.getY();
+                    snapshot(dragged, null);
+                    selected = dragged;
+                    selectedJoy = -1;
+                    selectedCombo = null;
+                    if (listener != null) listener.onTargetSelected(dragged);
                     float rcx = screenRect.left + dragged.x * screenRect.width();
                     float rcy = screenRect.top + dragged.y * screenRect.height();
-                    float dp = (float) Math.hypot(event.getX() - rcx, event.getY() - rcy);
-                    if (layoutEditing && dragged.code != TouchTarget.R3_STICK
-                            && dp > dragged.radius * screenRect.height() * 0.64f) {
+                    float dp = (float) Math.hypot(downX - rcx, downY - rcy);
+                    float rr = (dragged.code == TouchTarget.R3_STICK
+                            ? dragged.radius : dragged.radius) * screenRect.height();
+                    if (dp > rr * 0.72f) {
                         resizing = dragged;
                         dragged = null;
                     }
-                    getParent().requestDisallowInterceptTouchEvent(true);
-                    Haptics.tick(this);
-                    invalidate();
+                    beginDrag();
                     return true;
                 }
-                if (right.usesTouchZone()) {
-                    float rx = screenRect.left + right.zone.x * screenRect.width();
-                    float ry = screenRect.top + right.zone.y * screenRect.height();
-                    float rdx = event.getX() - rx;
-                    float rdy = event.getY() - ry;
-                    float rd = (float) Math.hypot(rdx, rdy);
-                    float rightReach = rightRadiusPx() * (layoutEditing ? 1.55f : 1f);
-                    if (rd <= Math.max(Ui.dp(getContext(), 46), rightReach)) {
-                        if (layoutEditing) {
-                            selectedJoy = TouchTarget.RIGHT_JOY;
-                            selectedCombo = null;
-                            selected = null;
-                            if (listener != null) {
-                                listener.onJoystickSelected(TouchTarget.RIGHT_JOY);
-                            }
-                        }
-                        if (layoutEditing && rd > rightRadiusPx() * 0.64f) {
-                            resizingRight = true;
-                        } else {
-                            draggingRight = true;
-                        }
-                        dragged = null;
-                        downX = event.getX();
-                        downY = event.getY();
-                        getParent().requestDisallowInterceptTouchEvent(true);
-                        Haptics.tick(this);
-                        invalidate();
+                if (right.usesTouchZone() && right.mode != RightStick.MOUSE
+                        && (!rightJoyHidden || layoutEditing)) {
+                    float rcx = screenRect.left + right.zone.x * screenRect.width();
+                    float rcy = screenRect.top + right.zone.y * screenRect.height();
+                    float rd = (float) Math.hypot(downX - rcx, downY - rcy);
+                    float rr = rightRadiusPx();
+                    if (rd <= Math.max(Ui.dp(getContext(), 46), rr * 1.35f)) {
+                        snapshotRight();
+                        selectedJoy = TouchTarget.RIGHT_JOY;
+                        selectedCombo = null;
+                        selected = null;
+                        if (listener != null) listener.onJoystickSelected(TouchTarget.RIGHT_JOY);
+                        if (rd > rr * 0.64f) resizingRight = true;
+                        else draggingRight = true;
+                        beginDrag();
                         return true;
                     }
                 }
+                if (stickEnabled && (!leftJoyHidden || layoutEditing)) {
+                    float cx = screenRect.left + stick.x * screenRect.width();
+                    float cy = screenRect.top + stick.y * screenRect.height();
+                    float dist = (float) Math.hypot(downX - cx, downY - cy);
+                    float stickReach = stickRadiusPx() * 1.35f;
+                    if (dist <= Math.max(Ui.dp(getContext(), 46), stickReach)) {
+                        snapshotStick();
+                        selectedJoy = TouchTarget.LEFT_JOY;
+                        selectedCombo = null;
+                        selected = null;
+                        if (listener != null) listener.onJoystickSelected(TouchTarget.LEFT_JOY);
+                        if (dist > stickRadiusPx() * 0.64f) resizingStick = true;
+                        else draggingStick = true;
+                        beginDrag();
+                        return true;
+                    }
+                }
+                activePointerId = INVALID_POINTER;
                 return false;
-            case MotionEvent.ACTION_MOVE:
+            case MotionEvent.ACTION_POINTER_DOWN:
+                return activePointerId != INVALID_POINTER;
+            case MotionEvent.ACTION_MOVE: {
+                if (activePointerId == INVALID_POINTER) return false;
+                int index = event.findPointerIndex(activePointerId);
+                if (index < 0) return true;
+                float x = event.getX(index);
+                float y = event.getY(index);
                 if (resizingStick) {
                     float cx = screenRect.left + stick.x * screenRect.width();
                     float cy = screenRect.top + stick.y * screenRect.height();
-                    float r = (float) Math.hypot(event.getX() - cx,
-                            event.getY() - cy) / Math.max(1f, screenRect.height());
-                    stick.radius = Math.max(0.06f, Math.min(0.30f, r));
+                    float r = (float) Math.hypot(x - cx, y - cy)
+                            / Math.max(1f, screenRect.height());
+                    stick.radius = TouchStick.clampRadius(r);
                     invalidate();
                     return true;
                 }
                 if (resizingRight) {
                     float cx = screenRect.left + right.zone.x * screenRect.width();
                     float cy = screenRect.top + right.zone.y * screenRect.height();
-                    float r = (float) Math.hypot(event.getX() - cx,
-                            event.getY() - cy) / Math.max(1f, screenRect.height());
-                    right.zone.radius = Math.max(0.06f, Math.min(0.30f, r));
+                    float r = (float) Math.hypot(x - cx, y - cy)
+                            / Math.max(1f, screenRect.height());
+                    right.zone.radius = TouchStick.clampRadius(r);
                     invalidate();
                     return true;
                 }
                 if (resizingCombo != null) {
                     float cx = screenRect.left + resizingCombo.x * screenRect.width();
                     float cy = screenRect.top + resizingCombo.y * screenRect.height();
-                    float r = (float) Math.hypot(event.getX() - cx,
-                            event.getY() - cy) / Math.max(1f, screenRect.height());
+                    float r = (float) Math.hypot(x - cx, y - cy)
+                            / Math.max(1f, screenRect.height());
                     resizingCombo.radius = TouchCombo.clampRadius(r);
                     invalidate();
                     return true;
                 }
                 if (draggingStick) {
-                    stick.set((event.getX() - screenRect.left) / screenRect.width(),
-                            (event.getY() - screenRect.top) / screenRect.height());
+                    stick.set((x - screenRect.left) / screenRect.width(),
+                            (y - screenRect.top) / screenRect.height());
                     invalidate();
                     return true;
                 }
                 if (draggingRight) {
-                    right.zone.set((event.getX() - screenRect.left) / screenRect.width(),
-                            (event.getY() - screenRect.top) / screenRect.height());
+                    right.zone.set((x - screenRect.left) / screenRect.width(),
+                            (y - screenRect.top) / screenRect.height());
                     invalidate();
                     return true;
                 }
                 if (resizing != null) {
                     float cx = screenRect.left + resizing.x * screenRect.width();
                     float cy = screenRect.top + resizing.y * screenRect.height();
-                    float radius = (float) Math.hypot(event.getX() - cx,
-                            event.getY() - cy) / Math.max(1f, screenRect.height());
-                    resizing.radius = TouchTarget.clampRadius(radius);
+                    float radius = (float) Math.hypot(x - cx, y - cy)
+                            / Math.max(1f, screenRect.height());
+                    resizing.radius = TouchTarget.clampRadius(radius, resizing.code);
                     invalidate();
                     return true;
                 }
                 if (draggedCombo != null) {
                     draggedCombo.x = Math.max(0.02f, Math.min(0.98f,
-                            (event.getX() - screenRect.left) / screenRect.width()));
+                            (x - screenRect.left) / screenRect.width()));
                     draggedCombo.y = Math.max(0.02f, Math.min(0.98f,
-                            (event.getY() - screenRect.top) / screenRect.height()));
+                            (y - screenRect.top) / screenRect.height()));
                     invalidate();
                     return true;
                 }
-                if (dragged == null) return false;
-                dragged.set((event.getX() - screenRect.left) / screenRect.width(),
-                        (event.getY() - screenRect.top) / screenRect.height());
-                invalidate();
+                if (dragged != null) {
+                    dragged.set((x - screenRect.left) / screenRect.width(),
+                            (y - screenRect.top) / screenRect.height());
+                    invalidate();
+                    return true;
+                }
                 return true;
-            case MotionEvent.ACTION_UP:
+            }
+            case MotionEvent.ACTION_POINTER_UP: {
+                int pointerIndex = event.getActionIndex();
+                int pointerId = event.getPointerId(pointerIndex);
+                if (pointerId != activePointerId) return true;
+                return finishGesture(event.getX(pointerIndex), event.getY(pointerIndex), false);
+            }
+            case MotionEvent.ACTION_UP: {
+                if (activePointerId == INVALID_POINTER) return false;
+                int index = event.findPointerIndex(activePointerId);
+                float x = index >= 0 ? event.getX(index) : event.getX();
+                float y = index >= 0 ? event.getY(index) : event.getY();
+                return finishGesture(x, y, false);
+            }
             case MotionEvent.ACTION_CANCEL:
-                if (resizingStick || resizingRight || resizingCombo != null) {
-                    resizingStick = false;
-                    resizingRight = false;
-                    resizingCombo = null;
-                    getParent().requestDisallowInterceptTouchEvent(false);
+                if (activePointerId != INVALID_POINTER) {
+                    restoreSnapshot();
+                    boolean had = hasActiveDrag();
+                    clearTransient();
                     invalidate();
-                    if (listener != null) listener.onLayoutMoved(true);
-                    return true;
+                    return had;
                 }
-                if (draggingStick) {
-                    boolean moved = Math.abs(event.getX() - downX) > Ui.dp(getContext(), 2)
-                            || Math.abs(event.getY() - downY) > Ui.dp(getContext(), 2);
-                    draggingStick = false;
-                    getParent().requestDisallowInterceptTouchEvent(false);
-                    invalidate();
-                    if (moved && listener != null) {
-                        Haptics.click(this);
-                        listener.onLayoutMoved(true);
-                    }
-                    return true;
-                }
-                if (draggingRight) {
-                    boolean moved = Math.abs(event.getX() - downX) > Ui.dp(getContext(), 2)
-                            || Math.abs(event.getY() - downY) > Ui.dp(getContext(), 2);
-                    draggingRight = false;
-                    getParent().requestDisallowInterceptTouchEvent(false);
-                    invalidate();
-                    if (moved && listener != null) {
-                        Haptics.click(this);
-                        listener.onLayoutMoved(true);
-                    }
-                    return true;
-                }
-                if (resizing != null) {
-                    resizing = null;
-                    getParent().requestDisallowInterceptTouchEvent(false);
-                    invalidate();
-                    if (listener != null) listener.onLayoutMoved(true);
-                    return true;
-                }
-                if (draggedCombo != null) {
-                    boolean moved = Math.abs(event.getX() - downX) > Ui.dp(getContext(), 2)
-                            || Math.abs(event.getY() - downY) > Ui.dp(getContext(), 2);
-                    draggedCombo = null;
-                    getParent().requestDisallowInterceptTouchEvent(false);
-                    invalidate();
-                    if (moved && listener != null) {
-                        Haptics.click(this);
-                        listener.onLayoutMoved(true);
-                    }
-                    return true;
-                }
-                if (dragged == null) return false;
-                boolean moved = Math.abs(event.getX() - downX) > Ui.dp(getContext(), 2)
-                        || Math.abs(event.getY() - downY) > Ui.dp(getContext(), 2);
-                dragged = null;
-                getParent().requestDisallowInterceptTouchEvent(false);
-                invalidate();
-                if (moved && listener != null) {
-                    Haptics.click(this);
-                    listener.onLayoutMoved(true);
-                }
-                return true;
+                return false;
         }
         return super.onTouchEvent(event);
+    }
+
+    private void beginDrag() {
+        if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+        Haptics.tick(this);
+        invalidate();
+    }
+
+    private boolean finishGesture(float x, float y, boolean cancel) {
+        if (cancel) {
+            restoreSnapshot();
+        }
+        boolean moved = Math.abs(x - downX) > Ui.dp(getContext(), 2)
+                || Math.abs(y - downY) > Ui.dp(getContext(), 2);
+        boolean changed = stateChanged();
+        boolean had = hasActiveDrag();
+        clearTransient();
+        invalidate();
+        if (!cancel && (moved || changed) && had && listener != null) {
+            Haptics.click(this);
+            listener.onLayoutMoved(true);
+        }
+        return true;
     }
 }

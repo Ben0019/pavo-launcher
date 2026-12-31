@@ -7,6 +7,7 @@ import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.Shader;
 import android.graphics.SweepGradient;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 
@@ -39,6 +40,45 @@ final class ColorWheel extends View {
         rim.setStrokeWidth(Ui.dpf(c, 1.5f));
         rim.setColor(0x66FFFFFF);
         marker.setStyle(Paint.Style.FILL);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setClickable(true);
+    }
+
+    @Override
+    public boolean performClick() {
+        super.performClick();
+        hue = (hue + 30f) % 360f;
+        if (saturation < 0.05f) saturation = 1f;
+        invalidate();
+        if (listener != null) listener.onColorChanged(getColour());
+        return true;
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        boolean handled = true;
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                hue = (hue - 5f + 360f) % 360f;
+                break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                hue = (hue + 5f) % 360f;
+                break;
+            case KeyEvent.KEYCODE_DPAD_UP:
+                saturation = Math.min(1f, saturation + 0.08f);
+                break;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                saturation = Math.max(0f, saturation - 0.08f);
+                break;
+            default:
+                handled = false;
+                break;
+        }
+        if (!handled) return super.onKeyDown(keyCode, event);
+        invalidate();
+        if (listener != null) listener.onColorChanged(getColour());
+        return true;
     }
 
     void setListener(Listener l) {
@@ -57,6 +97,14 @@ final class ColorWheel extends View {
     void setValue(float v) {
         value = Math.max(0f, Math.min(1f, v));
         invalidate();
+    }
+
+    /** Nudge hue/saturation from controller or keyboard navigation. */
+    void nudge(float hueDelta, float saturationDelta) {
+        hue = (hue + hueDelta + 360f) % 360f;
+        saturation = Math.max(0f, Math.min(1f, saturation + saturationDelta));
+        invalidate();
+        if (listener != null) listener.onColorChanged(getColour());
     }
 
     float value() {

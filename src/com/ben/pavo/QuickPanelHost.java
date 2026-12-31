@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.Toast;
 
@@ -23,7 +24,8 @@ final class QuickPanelHost {
     private static WindowManager.LayoutParams params;
     private static WindowManager windowManager;
     private static boolean onAccessibility;
-    private static boolean opening;
+    private static volatile boolean opening;
+    private static volatile int generation;
 
     private QuickPanelHost() {}
 
@@ -34,6 +36,10 @@ final class QuickPanelHost {
     /** Controller shortcut: open the panel, or close it when it is already up. */
     static void toggleFromShortcut(Context host) {
         if (panel != null) {
+            dismiss();
+            return;
+        }
+        if (opening) {
             dismiss();
             return;
         }
@@ -62,31 +68,72 @@ final class QuickPanelHost {
                     Toast.LENGTH_LONG).show();
             return;
         }
+        // Quick controls are modal relative to the floating drawer.
+        PavoA11yService.dismissAccessibilityDrawer();
+        PavoInputService.hideFloatingDrawerForModal();
+        final int gen = ++generation;
         opening = true;
-        final Context app = host.getApplicationContext();
+        final Context app = host.getApplicationContext() != null
+                ? host.getApplicationContext() : host;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                Backdrop backdrop = ScreenCaptureBackdrop.captureSharp(app);
-                if (backdrop == null) backdrop = BuiltInBackdrop.copy();
-                if (backdrop == null) backdrop = WallpaperBackdrop.captureSharp(app);
+                Backdrop backdrop = null;
+                try {
+                    if (gen == generation && opening) {
+                        backdrop = ScreenCaptureBackdrop.captureSharp(app, 900L,
+                                new ScreenCaptureBackdrop.Cancel() {
+                                    @Override
+                                    public boolean cancelled() {
+                                        return gen != generation || !opening;
+                                    }
+                                });
+                    }
+                    if (backdrop == null && gen == generation && opening) {
+                        backdrop = WallpaperBackdrop.captureSharp(app);
+                    }
+                } catch (Throwable ignored) {
+                }
                 final Backdrop sampled = backdrop;
                 MAIN.post(new Runnable() {
                     @Override
                     public void run() {
-                        showNow(host, sampled);
+                        if (gen != generation || !opening || panel != null) {
+                            recycleBackdrop(sampled);
+                            return;
+                        }
+                        opening = false;
+                        Backdrop finalBackdrop = sampled;
+                        if (finalBackdrop == null) finalBackdrop = BuiltInBackdrop.copy();
+                        showNow(host, gen, finalBackdrop);
                     }
                 });
             }
         }, "aurora-quick-capture").start();
     }
 
-    private static void showNow(Context host, Backdrop backdrop) {
-        opening = false;
-        if (panel != null) return;
+    private static void showNow(Context host, int gen, Backdrop backdrop) {
+        if (gen != generation || panel != null) {
+            recycleBackdrop(backdrop);
+            return;
+        }
+        if (!Settings.canDrawOverlays(host) && !PavoA11yService.hasAccessibility()) {
+            recycleBackdrop(backdrop);
+            return;
+        }
         WindowManager wm = (WindowManager) host.getSystemService(Context.WINDOW_SERVICE);
-        if (wm == null) return;
+        if (wm == null) {
+            recycleBackdrop(backdrop);
+            return;
+        }
+        // Re-check exclusivity right before attaching: another surface may have
+        // opened while the backdrop capture was in flight.
+        if (PavoA11yService.isFloatingDrawerVisible()) {
+            PavoA11yService.dismissAccessibilityDrawer();
+            PavoInputService.hideFloatingDrawerForModal();
+        }
         Context ui = Ui.adaptiveContext(host);
+        if (ui == null) ui = host;
         QuickPanelView view = new QuickPanelView(ui, backdrop,
                 new QuickPanelView.Listener() {
                     @Override
@@ -110,22 +157,24 @@ final class QuickPanelHost {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
         boolean added = false;
+        boolean addedOnA11y = false;
         if (PavoA11yService.hasAccessibility()) {
             added = PavoA11yService.addAccessibilityOverlay(view, lp);
-            onAccessibility = added;
+            addedOnA11y = added;
         }
         if (!added) {
             lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
             try {
                 wm.addView(view, lp);
                 added = true;
-                onAccessibility = false;
+                addedOnA11y = false;
             } catch (Throwable ignored) {
                 added = false;
             }
         }
         if (!added) {
             view.closeNow();
+            recycleBackdrop(backdrop);
             LToast.makeText(host, "Could not open quick controls",
                     Toast.LENGTH_SHORT).show();
             return;
@@ -133,6 +182,7 @@ final class QuickPanelHost {
         panel = view;
         params = lp;
         windowManager = wm;
+        onAccessibility = addedOnA11y;
         // Take the controller and nudge the performance overlay aside.
         PavoInputService.setQuickPanelOpen(host, true);
         PerfOverlayService.shiftForQuickPanel(true, view.occupiedWidthPx());
@@ -140,17 +190,22 @@ final class QuickPanelHost {
     }
 
     static void dismiss() {
+        // Invalidate any in-flight capture/attach generation first.
+        generation++;
+        opening = false;
         QuickPanelView view = panel;
         WindowManager wm = windowManager;
+        boolean accessibility = onAccessibility;
         panel = null;
         params = null;
         windowManager = null;
+        onAccessibility = false;
         PavoInputService.setQuickPanelOpen(null, false);
         PerfOverlayService.shiftForQuickPanel(false, 0);
         TouchMapService.notifyModalOverlayChanged();
         if (view == null) return;
         view.closeNow();
-        if (onAccessibility) {
+        if (accessibility) {
             PavoA11yService.removeAccessibilityOverlay(view);
         } else if (wm != null) {
             try {
@@ -158,6 +213,27 @@ final class QuickPanelHost {
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    /** The accessibility layer removed a window out from under us. */
+    static void onOverlayLost(View view) {
+        if (view == null || view != panel) return;
+        panel = null;
+        params = null;
+        windowManager = null;
         onAccessibility = false;
+        if (view instanceof QuickPanelView) {
+            ((QuickPanelView) view).closeNow();
+        }
+        PavoInputService.setQuickPanelOpen(null, false);
+        PerfOverlayService.shiftForQuickPanel(false, 0);
+        TouchMapService.notifyModalOverlayChanged();
+    }
+
+    private static void recycleBackdrop(Backdrop backdrop) {
+        if (backdrop != null && backdrop.bitmap != null
+                && !backdrop.bitmap.isRecycled()) {
+            try { backdrop.bitmap.recycle(); } catch (Throwable ignored) {}
+        }
     }
 }

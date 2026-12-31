@@ -3,6 +3,7 @@ package com.ben.pavo;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
+import android.app.Activity;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -21,6 +22,7 @@ import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.List;
@@ -75,13 +77,20 @@ final class Menu {
             touchY = loc[1] + anchor.getHeight() / 2f;
         }
         DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        int gap = Ui.dp(c, 6);
+        int edge = Ui.dp(c, 12);
         int x = loc[0] + anchor.getWidth() / 2 - panel.width / 2;
-        int y = loc[1] + anchor.getHeight() + Ui.dp(c, 6);
+        x = clamp(x, edge, Math.max(edge, dm.widthPixels - edge - panel.width));
+        int y = loc[1] + anchor.getHeight() + gap;
         boolean above = false;
-        if (y + panel.height > dm.heightPixels) {
-            y = loc[1] - panel.height - Ui.dp(c, 6);
+        if (y + panel.height > dm.heightPixels - edge) {
+            y = loc[1] - panel.height - gap;
             above = true;
         }
+        // On short/landscape screens a menu can be taller than the space on
+        // either side of the anchor. Keep it fully inside the display and let
+        // its ScrollView handle the overflow instead of drawing off-screen.
+        y = clamp(y, edge, Math.max(edge, dm.heightPixels - edge - panel.height));
         panel.show(anchor.getRootView(), c, x, y, above, touchX, touchY);
         return panel.popup;
     }
@@ -101,6 +110,7 @@ final class Menu {
         Panel panel = build(c, backdrop, accent, title, entries, focusable);
         DisplayMetrics dm = c.getResources().getDisplayMetrics();
         int gap = Ui.dp(c, 10);
+        int edge = Ui.dp(c, 12);
         // Open just beside the touch point instead of directly under the finger.
         int px = x + gap;
         int py = y + gap;
@@ -108,12 +118,18 @@ final class Menu {
         if (px + panel.width > dm.widthPixels - gap) {
             px = x - panel.width - gap;
         }
-        if (py + panel.height > dm.heightPixels - gap) {
+        if (py + panel.height > dm.heightPixels - edge) {
             py = y - panel.height - gap;
             above = true;
         }
+        px = clamp(px, edge, Math.max(edge, dm.widthPixels - edge - panel.width));
+        py = clamp(py, edge, Math.max(edge, dm.heightPixels - edge - panel.height));
         panel.show(parent, c, px, py, above, touchX, touchY);
         return panel.popup;
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     private static Panel build(Context c, Backdrop backdrop, int accent, String title,
@@ -126,9 +142,8 @@ final class Menu {
         card.setSheenStrength(0.9f);
         Prefs prefs = new Prefs(c);
         card.setSurfaceAlpha(prefs.menuTransparency() / 100f);
-        // The app drawer's darker glass.
-        card.setBackdropSaturation(prefs.drawerSaturation() / 100f);
-        card.setBackdropDarkness(prefs.drawerBackdropDarkness() / 100f);
+        card.setBackdropSaturation(prefs.menuSaturation() / 100f);
+        card.setBackdropDarkness(prefs.menuBackdropDarkness() / 100f);
         card.setDeepBackdrop(true);
         card.setPadding(Ui.dp(c, 8), Ui.dp(c, 8), Ui.dp(c, 8), Ui.dp(c, 8));
         card.setMinimumWidth(Ui.dp(c, 210));
@@ -186,6 +201,8 @@ final class Menu {
             }
         });
 
+        final LinearLayout content = new LinearLayout(c);
+        content.setOrientation(LinearLayout.VERTICAL);
         if (title != null && !title.isEmpty()) {
             TextView t = new LTextView(c);
             t.setText(title);
@@ -197,7 +214,7 @@ final class Menu {
             t.setMaxLines(1);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
             t.setMinimumWidth(Ui.dp(c, 210));
-            card.addView(t);
+            content.addView(t);
         }
 
         for (final Entry e : entries) {
@@ -216,16 +233,40 @@ final class Menu {
                     Haptics.click(row);
                     popup.dismiss();
                     if (e.enabled && e.action != null) {
-                        new Handler(Looper.getMainLooper()).postDelayed(e.action, 80);
+                        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                            @Override public void run() {
+                                if (c instanceof Activity) {
+                                    Activity activity = (Activity) c;
+                                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                                }
+                                e.action.run();
+                            }
+                        }, 80);
                     }
                 }
             });
-            card.addView(row, new LinearLayout.LayoutParams(
+            content.addView(row, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+        ScrollView scroll = new ScrollView(c);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setFillViewport(false);
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        int maxH = Math.max(Ui.dp(c, 120), dm.heightPixels - Ui.dp(c, 32));
         card.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int measuredW = card.getMeasuredWidth();
+        if (card.getMeasuredHeight() > maxH) {
+            card.measure(View.MeasureSpec.makeMeasureSpec(measuredW, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+        }
         return new Panel(popup, root, card,
                 card.getMeasuredWidth(), card.getMeasuredHeight());
     }

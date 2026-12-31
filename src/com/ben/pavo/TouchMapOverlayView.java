@@ -61,6 +61,25 @@ final class TouchMapOverlayView extends View {
         joystick = new JoystickArt(context);
     }
 
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        releaseBackdrop();
+    }
+
+    void releaseBackdrop() {
+        glassShader = null;
+        glassPaint.setShader(null);
+        Backdrop old = backdrop;
+        backdrop = null;
+        if (old != null && old.bitmap != null && !old.bitmap.isRecycled()) {
+            try {
+                old.bitmap.recycle();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     void setBackdrop(Backdrop backdrop) {
         this.backdrop = backdrop;
         if (backdrop != null && backdrop.bitmap != null
@@ -145,7 +164,17 @@ final class TouchMapOverlayView extends View {
                     w - Ui.dp(getContext(), 16),
                     Ui.dp(getContext(), 26), text);
             text.setTextAlign(Paint.Align.CENTER);
-        } else if (right.usesTouchZone() && right.mode != RightStick.AIM) {
+        } else if (right.mode == RightStick.AIM) {
+            // Draw the same horizontal swipe range the native AIM helper uses.
+            float cx = right.zone.x * w;
+            float cy = right.zone.y * h;
+            float half = right.zone.radius * h;
+            stickPaint.setColor(withAlpha(0xFF8BE9FF,
+                    Math.round(0xAA * rightJoyAlpha)));
+            stickPaint.setStrokeWidth(Ui.dp(getContext(), 1.8f));
+            canvas.drawLine(cx - half, cy, cx + half, cy, stickPaint);
+            canvas.drawCircle(cx, cy, Ui.dp(getContext(), 4), stickPaint);
+        } else if (right.usesTouchZone()) {
             int color = right.mode == RightStick.MOBA ? 0xFFB99CFF
                     : (right.mode == RightStick.JOYSTICK ? 0xFF8BE9FF : 0xFFFFC857);
             joystick.draw(canvas, right.zone.x * w, right.zone.y * h,
@@ -177,7 +206,7 @@ final class TouchMapOverlayView extends View {
         }
 
         if (r3 != null && !r3.hidden && !rightJoyHidden) {
-            float rr = (right.mode == RightStick.OFF ? 0.16f : right.zone.radius) * h;
+            float rr = r3.radius * h;
             joystick.draw(canvas, r3.x * w, r3.y * h, rr, 0xFFFFC857,
                     Math.min(r3.alpha, rightJoyAlpha),
                     Loc.s(getContext(), "R3 STICK"), false);

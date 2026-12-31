@@ -11,6 +11,7 @@ import android.graphics.RenderEffect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
@@ -84,6 +85,20 @@ public final class PerfLogActivity extends PavoGlassActivity {
     private long lastListHaptic;
     private long lastDetailHaptic;
     private Dialog optionsDialog;
+    private Dialog confirmDialog;
+    private TextView clearButton;
+    private TextView closeButton;
+    private TextView detailCloseButton;
+    private TextView detailDeleteButton;
+    private int headerFocus; // 0 = list, 1 = clear all, 2 = close
+    private boolean rowDeleteFocused;
+    private boolean detailDeleteFocus;
+    private final Runnable storeListener = new Runnable() {
+        @Override
+        public void run() {
+            if (!isFinishing() && !isDestroyed()) refresh();
+        }
+    };
     private boolean logLongFired;
     private boolean logLongEligible;
     private long lastOptionsStickAt;
@@ -154,9 +169,12 @@ public final class PerfLogActivity extends PavoGlassActivity {
         accent = ThemeColors.accent();
         instance = this;
         prefs = new Prefs(this);
-        store = new PerfLogStore(this);
+        store = PerfLogStore.get(this);
         buildUi();
+        store.addChangeListener(storeListener);
+        store.whenLoaded(storeListener);
         hideBars();
+        cleanupConfiguredLogs();
         PerfOverlayService.flushCurrentSession();
         // Fill the existing sessions before the first frame is drawn. The delayed
         // refresh below still picks up the session that was just flushed.
@@ -176,6 +194,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         perfLogVisible = true;
         hideBars();
         hidePerformanceOverlay();
+        cleanupConfiguredLogs();
         PerfOverlayService.flushCurrentSession();
         // Show the saved cards on the first visible frame; the delayed pass only
         // catches the session that was just flushed.
@@ -197,17 +216,46 @@ public final class PerfLogActivity extends PavoGlassActivity {
         handler.removeCallbacks(finishPerfLogCapture);
         stopListScroll();
         stopDetailScroll();
+        dismissDialogs();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        if (store != null) store.removeChangeListener(storeListener);
+        dismissDialogs();
         handler.removeCallbacksAndMessages(null);
+        if (detailOverlay != null) {
+            if (detailOverlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) detailOverlay.getParent()).removeView(detailOverlay);
+            }
+            detailOverlay = null;
+        }
+        if (mainCard != null) mainCard.animate().cancel();
         if (instance == this) {
             instance = null;
             perfLogVisible = false;
         }
         super.onDestroy();
+    }
+
+    private void dismissDialogs() {
+        if (optionsDialog != null) {
+            Dialog d = optionsDialog;
+            optionsDialog = null;
+            try {
+                d.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (confirmDialog != null) {
+            Dialog d = confirmDialog;
+            confirmDialog = null;
+            try {
+                d.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     static boolean isVisible() {
@@ -220,7 +268,9 @@ public final class PerfLogActivity extends PavoGlassActivity {
         activity.runOnUiThread(new Runnable() {
             @Override
             public void run() {
-                if (activity.detailOverlay == null) activity.showLogOptions();
+                if (activity.detailOverlay == null && activity.confirmDialog == null) {
+                    activity.showLogOptions();
+                }
             }
         });
     }
@@ -290,10 +340,25 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 }
                 return true;
             }
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (down && event.getRepeatCount() == 0) {
+                    detailDeleteFocus = code == KeyEvent.KEYCODE_DPAD_RIGHT;
+                    updateDetailFocus();
+                    Haptics.tick(detailOverlay);
+                }
+                return true;
+            }
             if (code == KeyEvent.KEYCODE_BUTTON_A || code == KeyEvent.KEYCODE_DPAD_CENTER
-                    || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
-                    || code == KeyEvent.KEYCODE_DPAD_LEFT
-                    || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                if (down && event.getRepeatCount() == 0) {
+                    if (detailDeleteFocus && detailDeleteButton != null) {
+                        detailDeleteButton.performClick();
+                    } else if (detailCloseButton != null) {
+                        detailCloseButton.performClick();
+                    } else {
+                        hideDetail();
+                    }
+                }
                 return true;
             }
             return super.dispatchKeyEvent(event);
@@ -308,7 +373,13 @@ public final class PerfLogActivity extends PavoGlassActivity {
             if (down && event.getRepeatCount() == 0) {
                 logLongFired = false;
                 logLongEligible = false;
-                if (!entries.isEmpty()) {
+                if (headerFocus == 1 && clearButton != null) {
+                    clearButton.performClick();
+                } else if (headerFocus == 2 && closeButton != null) {
+                    closeButton.performClick();
+                } else if (rowDeleteFocused) {
+                    deleteFocusedLog();
+                } else if (!entries.isEmpty()) {
                     if (listFocusIndex < 0) {
                         focusLogAt(0, true);
                     } else {
@@ -318,7 +389,10 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 }
             } else if (!down) {
                 handler.removeCallbacks(logOptionsLongPress);
-                if (!logLongFired && logLongEligible) openSelectedLog();
+                if (!logLongFired && logLongEligible && headerFocus == 0
+                        && !rowDeleteFocused) {
+                    openSelectedLog();
+                }
                 logLongEligible = false;
             }
             return true;
@@ -328,16 +402,51 @@ public final class PerfLogActivity extends PavoGlassActivity {
                     && (event.getSource() & InputDevice.SOURCE_JOYSTICK) != 0) {
                 return true;
             }
+            int dir = code == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
             if (down) {
-                if (event.getRepeatCount() == 0) {
-                    startListScroll(code == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1, true);
+                if (headerFocus != 0) {
+                    if (event.getRepeatCount() == 0) {
+                        // Returning down from the header focuses the list again.
+                        setHeaderFocus(0);
+                        if (!entries.isEmpty()) {
+                            focusLogAt(listFocusIndex < 0 ? 0 : listFocusIndex, true);
+                        }
+                    }
+                    return true;
                 }
+                if (dir < 0 && listFocusIndex == 0) {
+                    if (event.getRepeatCount() == 0) focusHeader(1);
+                    return true;
+                }
+                if (rowDeleteFocused) {
+                    rowDeleteFocused = false;
+                    refreshLogRowStyles();
+                }
+                if (event.getRepeatCount() == 0) startListScroll(dir, true);
             } else {
                 stopListScroll();
             }
             return true;
         }
         if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            if (!down) return true;
+            if (headerFocus != 0) {
+                if (headerFocus == 1 && code == KeyEvent.KEYCODE_DPAD_RIGHT) focusHeader(2);
+                else if (headerFocus == 2 && code == KeyEvent.KEYCODE_DPAD_LEFT) focusHeader(1);
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (!entries.isEmpty() && listFocusIndex >= 0) {
+                    rowDeleteFocused = true;
+                    refreshLogRowStyles();
+                    Haptics.tick(list);
+                }
+            } else if (rowDeleteFocused) {
+                rowDeleteFocused = false;
+                refreshLogRowStyles();
+            } else if (!entries.isEmpty()) {
+                focusHeader(1);
+            }
             return true;
         }
         return super.dispatchKeyEvent(event);
@@ -355,6 +464,13 @@ public final class PerfLogActivity extends PavoGlassActivity {
             if (detailOverlay != null) {
                 if (Math.abs(y) >= 0.45f) startDetailScroll(y > 0 ? 1 : -1, false);
                 else stopDetailScroll();
+                return true;
+            }
+            if (headerFocus != 0) {
+                if (y > 0.45f) {
+                    setHeaderFocus(0);
+                    if (!entries.isEmpty()) focusLogAt(listFocusIndex < 0 ? 0 : listFocusIndex, true);
+                }
                 return true;
             }
             if (!entries.isEmpty()) {
@@ -375,10 +491,67 @@ public final class PerfLogActivity extends PavoGlassActivity {
         return super.dispatchTouchEvent(event);
     }
 
+    private void focusHeader(int which) {
+        stopListScroll();
+        headerFocus = which == 1 ? 1 : which == 2 ? 2 : 0;
+        rowDeleteFocused = false;
+        if (headerFocus == 1 && clearButton != null) clearButton.requestFocus();
+        else if (headerFocus == 2 && closeButton != null) closeButton.requestFocus();
+        refreshHeaderFocus();
+        refreshLogRowStyles();
+        View target = headerFocus == 1 ? clearButton : closeButton;
+        if (target != null) Haptics.tick(target);
+    }
+
+    private void setHeaderFocus(int which) {
+        headerFocus = which == 1 ? 1 : which == 2 ? 2 : 0;
+        refreshHeaderFocus();
+        if (headerFocus == 0 && list != null) list.requestFocus();
+    }
+
+    private void refreshHeaderFocus() {
+        if (clearButton != null) {
+            clearButton.setBackground(headerFocus == 1
+                    ? Ui.focusRing(this, dp(12))
+                    : Ui.rounded(0x22FF5C6C, dp(12), 0x66FF5C6C, dp(1)));
+        }
+        if (closeButton != null) {
+            closeButton.setBackground(headerFocus == 2
+                    ? Ui.focusRing(this, dp(12)) : null);
+        }
+    }
+
+    private void deleteFocusedLog() {
+        if (entries.isEmpty() || listFocusIndex < 0 || listFocusIndex >= entries.size()) {
+            rowDeleteFocused = false;
+            return;
+        }
+        PerfLogEntry e = entries.get(listFocusIndex);
+        rowDeleteFocused = false;
+        Haptics.click(list);
+        store.delete(e.id);
+        refresh();
+    }
+
+    private void updateDetailFocus() {
+        if (detailCloseButton != null) {
+            detailCloseButton.setBackground(!detailDeleteFocus
+                    ? Ui.focusRing(this, dp(12)) : null);
+        }
+        if (detailDeleteButton != null) {
+            detailDeleteButton.setBackground(detailDeleteFocus
+                    ? Ui.focusRing(this, dp(12))
+                    : Ui.rounded(0x22FF5C6C, dp(12), 0x66FF5C6C, dp(1)));
+        }
+    }
+
     private void startListScroll(int dir, boolean restart) {
         if (dir == 0 || entries.isEmpty()) return;
         if (!restart && listHoldDir == dir) return;
         stopListScroll();
+        headerFocus = 0;
+        rowDeleteFocused = false;
+        refreshHeaderFocus();
         listHoldDir = dir;
         listHoldTicks = 0;
         if (listFocusIndex < 0) {
@@ -443,6 +616,14 @@ public final class PerfLogActivity extends PavoGlassActivity {
             row.setBackground(position == listFocusIndex
                     ? Ui.focusRing(PerfLogActivity.this, dp(14))
                     : Ui.rounded(0x14FFFFFF, dp(14), 0x26FFFFFF, dp(1)));
+            Object tag = row.getTag();
+            if (tag instanceof RowHolder) {
+                RowHolder h = (RowHolder) tag;
+                if (h.delete != null) {
+                    h.delete.setBackground(rowDeleteFocused && position == listFocusIndex
+                            ? Ui.focusRing(PerfLogActivity.this, dp(10)) : null);
+                }
+            }
         }
     }
 
@@ -543,29 +724,38 @@ public final class PerfLogActivity extends PavoGlassActivity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("PERFORMANCE LOG", 19f, TEXT, false);
+        TextView title = text(Loc.s(this, "PERFORMANCE LOG"), 19f, TEXT, false);
         title.setTypeface(Fonts.display());
         title.setLetterSpacing(0.04f);
         titles.addView(title);
-        TextView subtitle = text("Saved sessions · delete any entry or clear all", 10f, MUTED, false);
+        TextView subtitle = text(Loc.s(this, "Saved sessions · delete any entry or clear all"), 10f, MUTED, false);
         subtitle.setPadding(0, dp(3), 0, 0);
         titles.addView(subtitle);
         header.addView(titles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView clear = text("CLEAR ALL", 10f, StatusColors.ALERT, false);
-        clear.setPadding(dp(12), dp(7), dp(12), dp(7));
+        TextView clear = text(Loc.s(this, "CLEAR ALL"), 10f, StatusColors.ALERT, false);
+        clear.setPadding(dp(12), dp(9), dp(12), dp(9));
+        clear.setMinHeight(dp(40));
         clear.setBackground(Ui.rounded(0x22FF5C6C, dp(12), 0x66FF5C6C, dp(1)));
-        clear.setFocusable(false);
+        clear.setFocusable(true);
+        clear.setFocusableInTouchMode(true);
         clear.setDefaultFocusHighlightEnabled(false);
+        clear.setContentDescription(Loc.s(this, "CLEAR ALL"));
         clear.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
-                store.clear();
-                refresh();
+                showConfirmClearAll();
             }
         });
+        clear.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean focused) {
+                refreshHeaderFocus();
+            }
+        });
+        clearButton = clear;
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.rightMargin = dp(10);
@@ -574,15 +764,26 @@ public final class PerfLogActivity extends PavoGlassActivity {
         TextView close = text("\u00d7", 24f, 0xCCFFFFFF, false);
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
-        close.setPadding(dp(10), 0, dp(2), 0);
-        close.setFocusable(false);
+        close.setMinWidth(dp(44));
+        close.setMinHeight(dp(44));
+        close.setPadding(dp(10), 0, dp(10), 0);
+        close.setFocusable(true);
+        close.setFocusableInTouchMode(true);
         close.setDefaultFocusHighlightEnabled(false);
+        close.setContentDescription(Loc.s(this, "Close"));
         close.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 finishAnimated();
             }
         });
+        close.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean focused) {
+                refreshHeaderFocus();
+            }
+        });
+        closeButton = close;
         header.addView(close);
         card.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -621,23 +822,40 @@ public final class PerfLogActivity extends PavoGlassActivity {
     }
 
     private void refresh() {
-        store.load();
-        cleanupConfiguredLogs();
+        if (store == null || adapter == null) return;
         entries.clear();
         entries.addAll(store.entries());
+        if (entries.isEmpty()) {
+            listFocusIndex = -1;
+            rowDeleteFocused = false;
+        } else if (listFocusIndex >= entries.size()) {
+            listFocusIndex = entries.size() - 1;
+        }
         adapter.notifyDataSetChanged();
-        if (entries.isEmpty()) listFocusIndex = -1;
-        else if (listFocusIndex >= entries.size()) listFocusIndex = entries.size() - 1;
         boolean empty = entries.isEmpty();
         emptyView.setVisibility(empty ? View.VISIBLE : View.GONE);
         list.setVisibility(empty ? View.GONE : View.VISIBLE);
+        refreshLogRowStyles();
+        refreshHeaderFocus();
     }
 
     private void cleanupConfiguredLogs() {
-        store.cleanupAll(prefs.perfCleanupHours());
+        if (store != null) store.cleanupAll(prefs.perfCleanupHours());
+    }
+
+    private static final class RowHolder {
+        LinearLayout row;
+        TextView app;
+        TextView meta;
+        TextView metrics;
+        TextView delete;
+        LogGraph graph;
     }
 
     private final class LogAdapter extends BaseAdapter {
+        private final SimpleDateFormat metaFormat =
+                new SimpleDateFormat("MMM d, HH:mm", Loc.displayLocale(PerfLogActivity.this));
+
         @Override
         public int getCount() {
             return entries.size();
@@ -656,46 +874,40 @@ public final class PerfLogActivity extends PavoGlassActivity {
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             final PerfLogEntry e = entries.get(position);
-            LinearLayout row = new LinearLayout(PerfLogActivity.this);
-            row.setOrientation(LinearLayout.VERTICAL);
-            row.setPadding(dp(14), dp(10), dp(10), dp(10));
-            row.setFocusable(false);
-            row.setFocusableInTouchMode(false);
-            row.setDefaultFocusHighlightEnabled(false);
+            RowHolder h;
+            if (convertView instanceof LinearLayout && convertView.getTag() instanceof RowHolder) {
+                h = (RowHolder) convertView.getTag();
+            } else {
+                h = buildRowHolder();
+                convertView = h.row;
+                convertView.setTag(h);
+            }
+            final RowHolder holder = h;
+            LinearLayout row = holder.row;
             row.setBackground(position == listFocusIndex
                     ? Ui.focusRing(PerfLogActivity.this, dp(14))
                     : Ui.rounded(0x14FFFFFF, dp(14), 0x26FFFFFF, dp(1)));
 
-            LinearLayout head = new LinearLayout(PerfLogActivity.this);
-            head.setOrientation(LinearLayout.HORIZONTAL);
-            head.setGravity(Gravity.CENTER_VERTICAL);
-            TextView app = text(e.appLabel == null || e.appLabel.isEmpty()
-                    ? e.pkg : e.appLabel, 15f, TEXT, false);
-            app.setTypeface(Fonts.uiMedium());
-            head.addView(app, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView delete = text("\u00d7", 20f, StatusColors.ALERT, false);
-            delete.setGravity(Gravity.CENTER);
-            delete.setPadding(dp(10), dp(2), dp(4), dp(2));
-            delete.setContentDescription("Delete this log");
-            delete.setOnClickListener(new View.OnClickListener() {
+            holder.app.setText(e.appLabel == null || e.appLabel.isEmpty()
+                    ? e.pkg : e.appLabel);
+            final long entryId = e.id;
+            holder.delete.setBackground(rowDeleteFocused && position == listFocusIndex
+                    ? Ui.focusRing(PerfLogActivity.this, dp(10)) : null);
+            holder.delete.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     Haptics.click(v);
-                    store.delete(e.id);
+                    rowDeleteFocused = false;
+                    store.delete(entryId);
                     refresh();
                 }
             });
-            head.addView(delete);
-            row.addView(head);
 
-            SimpleDateFormat fmt = new SimpleDateFormat("MMM d, HH:mm",
-                    Loc.displayLocale(PerfLogActivity.this));
             String pkg = e.pkg == null ? "" : e.pkg;
-            TextView meta = text(pkg + "  ·  " + fmt.format(new Date(e.startMs))
-                    + "  ·  " + formatDuration(e.durationMs), 9.5f, 0x77FFFFFF, true);
-            meta.setPadding(0, dp(2), 0, dp(5));
-            row.addView(meta);
+            String emu = e.emulatorLabel == null ? "" : e.emulatorLabel.trim();
+            if (!emu.isEmpty()) pkg = emu + (pkg.isEmpty() ? "" : "  ·  " + pkg);
+            holder.meta.setText(pkg + "  ·  " + metaFormat.format(new Date(e.startMs))
+                    + "  ·  " + formatDuration(e.durationMs));
 
             SpannableStringBuilder metrics = new SpannableStringBuilder();
             addColored(metrics, Loc.s(PerfLogActivity.this, "FPS  ").trim() + "  ",
@@ -710,30 +922,34 @@ public final class PerfLogActivity extends PavoGlassActivity {
                     PerfOverlayView.fpsColor(e.maxFps), true);
             addColored(metrics, "\n" + Loc.s(PerfLogActivity.this, "\nCPU  ").trim() + "  ",
                     MUTED, false);
-            addColored(metrics, Math.round(e.maxCpuTemp) + "\u00b0  ",
+            addColored(metrics, e.maxCpuTemp > 0
+                            ? Math.round(e.maxCpuTemp) + "\u00b0  " : "\u2014  ",
                     PerfOverlayView.heat((e.maxCpuTemp - 32f) / 55f), true);
             addColored(metrics, e.avgCpuUsage + "%  ", PerfOverlayView.heat(e.avgCpuUsage / 100f), true);
             addColored(metrics, Loc.s(PerfLogActivity.this, "GPU  ").trim() + "  ",
                     MUTED, false);
-            addColored(metrics, Math.round(e.maxGpuTemp) + "\u00b0  ",
+            addColored(metrics, e.maxGpuTemp > 0
+                            ? Math.round(e.maxGpuTemp) + "\u00b0  " : "\u2014  ",
                     PerfOverlayView.heat((e.maxGpuTemp - 32f) / 55f), true);
             addColored(metrics, e.avgGpuUsage + "%  ", PerfOverlayView.heat(e.avgGpuUsage / 100f), true);
             addColored(metrics, Loc.s(PerfLogActivity.this, "power ").trim() + " "
                             + fmtPower(e.avgPowerW) + " / "
                             + Loc.s(PerfLogActivity.this, " / peak ").trim() + " "
                             + fmtPower(e.peakPowerW),
-                    PerfOverlayView.heat(e.peakPowerW / 9f), true);
+                    PerfOverlayView.powerHeat(e.peakPowerW), true);
             addColored(metrics, "\n" + Loc.s(PerfLogActivity.this, "\nthrottle ").trim() + " ",
                     MUTED, false);
             addColored(metrics, Loc.s(PerfLogActivity.this, e.throttle),
                     throttleColor(e.throttle), true);
             addColored(metrics, "  " + Loc.s(PerfLogActivity.this, "  battery ").trim() + " ",
                     MUTED, false);
-            addColored(metrics, String.format(Locale.US, "%.1f%%", e.batteryUsedPct),
-                    PerfOverlayView.heat(Math.min(1f, e.batteryUsedPct / 18f)), true);
-            if (e.batteryEnd >= 0) {
-                addColored(metrics, " (" + (e.batteryStart >= 0 ? e.batteryStart + "\u2192" : "")
-                        + e.batteryEnd + "%)", 0x99FFFFFF, true);
+            if (e.batteryStart >= 0 && e.batteryEnd >= 0) {
+                addColored(metrics, String.format(Locale.US, "%.1f%%", e.batteryUsedPct),
+                        PerfOverlayView.heat(Math.min(1f, e.batteryUsedPct / 18f)), true);
+                addColored(metrics, " (" + e.batteryStart + "\u2192" + e.batteryEnd + "%)",
+                        0x99FFFFFF, true);
+            } else {
+                addColored(metrics, "\u2014", MUTED, true);
             }
             if (e.batteryUsedMah > 0) {
                 addColored(metrics, String.format(Locale.US,
@@ -746,17 +962,9 @@ public final class PerfLogActivity extends PavoGlassActivity {
             addColored(metrics, "  " + Loc.s(PerfLogActivity.this, "  sys ").trim()
                             + " " + e.memPercent + "%",
                     MUTED, true);
-            TextView metricView = text(metrics, 10.5f, TEXT, true);
-            metricView.setLineSpacing(0f, 1.18f);
-            row.addView(metricView);
-
-            LogGraph graph = new LogGraph(PerfLogActivity.this);
-            graph.setHistory(e.history, e.cpuTempHistory, e.gpuTempHistory,
-                    e.cpuUsageHistory, e.gpuUsageHistory);
-            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(160));
-            glp.topMargin = dp(6);
-            row.addView(graph, glp);
+            holder.metrics.setText(metrics);
+            holder.graph.setHistory(e.history, e.cpuTempHistory, e.gpuTempHistory,
+                    e.cpuUsageHistory, e.gpuUsageHistory, e.startMs, e.endMs);
 
             row.setContentDescription((e.appLabel == null ? e.pkg : e.appLabel)
                     + Loc.s(PerfLogActivity.this, " — tap for detailed metrics"));
@@ -764,11 +972,61 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 @Override
                 public void onClick(View v) {
                     listFocusIndex = position;
+                    rowDeleteFocused = false;
                     Haptics.click(row);
                     showDetail(e, row);
                 }
             });
             return row;
+        }
+
+        private RowHolder buildRowHolder() {
+            RowHolder h = new RowHolder();
+            LinearLayout row = new LinearLayout(PerfLogActivity.this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(14), dp(10), dp(10), dp(10));
+            row.setFocusable(false);
+            row.setFocusableInTouchMode(false);
+            row.setDefaultFocusHighlightEnabled(false);
+
+            LinearLayout head = new LinearLayout(PerfLogActivity.this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            TextView app = text("", 15f, TEXT, false);
+            app.setTypeface(Fonts.uiMedium());
+            head.addView(app, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView delete = text("\u00d7", 20f, StatusColors.ALERT, false);
+            delete.setGravity(Gravity.CENTER);
+            delete.setMinWidth(dp(40));
+            delete.setMinHeight(dp(40));
+            delete.setPadding(dp(10), dp(4), dp(6), dp(4));
+            delete.setContentDescription(Loc.s(PerfLogActivity.this, "Delete this log"));
+            head.addView(delete, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.addView(head);
+
+            TextView meta = text("", 9.5f, 0x77FFFFFF, true);
+            meta.setPadding(0, dp(2), 0, dp(5));
+            row.addView(meta);
+
+            TextView metrics = text("", 10.5f, TEXT, true);
+            metrics.setLineSpacing(0f, 1.18f);
+            row.addView(metrics);
+
+            LogGraph graph = new LogGraph(PerfLogActivity.this);
+            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(160));
+            glp.topMargin = dp(6);
+            row.addView(graph, glp);
+
+            h.row = row;
+            h.app = app;
+            h.meta = meta;
+            h.metrics = metrics;
+            h.delete = delete;
+            h.graph = graph;
+            return h;
         }
     }
 
@@ -822,7 +1080,6 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         detailScroll = scroll;
         scroll.setFocusable(true);
-        scroll.setFocusable(true);
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -832,7 +1089,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("SESSION DETAILS", 10f, accent, false);
+        TextView title = text(Loc.s(this, "SESSION DETAILS"), 10f, accent, false);
         title.setLetterSpacing(0.14f);
         title.setTypeface(Fonts.uiMedium());
         header.addView(title, new LinearLayout.LayoutParams(
@@ -840,8 +1097,13 @@ public final class PerfLogActivity extends PavoGlassActivity {
         TextView close = text("\u00d7", 22f, 0xCCFFFFFF, false);
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
-        close.setPadding(dp(9), 0, dp(4), 0);
-        close.setContentDescription("Close details");
+        close.setMinWidth(dp(44));
+        close.setMinHeight(dp(44));
+        close.setPadding(dp(9), 0, dp(9), 0);
+        close.setFocusable(true);
+        close.setFocusableInTouchMode(true);
+        close.setDefaultFocusHighlightEnabled(false);
+        close.setContentDescription(Loc.s(this, "Close details"));
         close.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -849,6 +1111,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 hideDetail();
             }
         });
+        detailCloseButton = close;
         header.addView(close);
         content.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -860,7 +1123,12 @@ public final class PerfLogActivity extends PavoGlassActivity {
         content.addView(app);
         SimpleDateFormat full = new SimpleDateFormat("MMM d, yyyy · HH:mm:ss",
                 Loc.displayLocale(this));
-        TextView meta = text((e.pkg == null ? "" : e.pkg) + "\n"
+        String detailSrc = e.pkg == null ? "" : e.pkg;
+        String detailEmu = e.emulatorLabel == null ? "" : e.emulatorLabel.trim();
+        if (!detailEmu.isEmpty()) {
+            detailSrc = detailEmu + (detailSrc.isEmpty() ? "" : "  ·  " + detailSrc);
+        }
+        TextView meta = text(detailSrc + "\n"
                 + full.format(new Date(e.startMs)) + "  ·  " + formatDuration(e.durationMs),
                 9.5f, DETAIL_LABEL, true);
         meta.setPadding(0, dp(2), 0, dp(8));
@@ -872,7 +1140,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         TextView avg = text(String.valueOf(e.avgFps), 44f,
                 PerfOverlayView.fpsColor(e.avgFps), true);
         fpsHead.addView(avg);
-        TextView fpsUnit = text("  avg fps", 11f, DETAIL_MUTED, false);
+        TextView fpsUnit = text(Loc.s(this, "  avg fps"), 11f, DETAIL_MUTED, false);
         fpsUnit.setPadding(0, 0, 0, dp(8));
         fpsHead.addView(fpsUnit);
         fpsHead.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
@@ -885,7 +1153,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
 
         LogGraph graph = new LogGraph(this);
         graph.setHistory(e.history, e.cpuTempHistory, e.gpuTempHistory,
-                e.cpuUsageHistory, e.gpuUsageHistory);
+                e.cpuUsageHistory, e.gpuUsageHistory, e.startMs, e.endMs);
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(270));
         glp.topMargin = dp(8);
@@ -913,6 +1181,13 @@ public final class PerfLogActivity extends PavoGlassActivity {
         addDetailCell(power2, "THROTTLE", Loc.s(this, e.throttle),
                 throttleColor(e.throttle));
         addDetailCell(power2, "FPS SAMPLES", String.valueOf(e.fpsSamples), 0xE6FFFFFF);
+        LinearLayout power3 = detailRow(content);
+        addDetailCell(power3, "AVERAGE FAN",
+                e.avgFanDuty >= 0 ? e.avgFanDuty + "%" : "\u2014",
+                e.avgFanDuty >= 0 ? PerfOverlayView.heat(e.avgFanDuty / 100f) : 0x55FFFFFF);
+        addDetailCell(power3, "PEAK FAN",
+                e.maxFanDuty >= 0 ? e.maxFanDuty + "%" : "\u2014",
+                e.maxFanDuty >= 0 ? PerfOverlayView.heat(e.maxFanDuty / 100f) : 0x55FFFFFF);
 
         addDetailSection(content, "BATTERY & MEMORY");
         LinearLayout batt = detailRow(content);
@@ -955,9 +1230,13 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         detailOverlay = overlay;
         detailSource = source;
+        updateDetailFocus();
         overlay.postDelayed(new Runnable() {
             @Override public void run() {
+                if (detailOverlay != overlay) return;
                 ReadableText.apply(overlay);
+                if (detailCloseButton != null) detailCloseButton.requestFocus();
+                updateDetailFocus();
             }
         }, 90L);
 
@@ -998,11 +1277,9 @@ public final class PerfLogActivity extends PavoGlassActivity {
 
     private void setMainCardBlurred(boolean blurred) {
         if (mainCard == null) return;
-        if (Build.VERSION.SDK_INT >= 31) {
-            mainCard.setRenderEffect(blurred
-                    ? RenderEffect.createBlurEffect(dp(3f), dp(3f), Shader.TileMode.CLAMP)
-                    : null);
-        }
+        // Dim the card slightly behind modal content without a full-card
+        // RenderEffect blur (no blur cost, no backdrop bitmap churn).
+        mainCard.setRenderEffect(null);
         mainCard.animate().alpha(blurred ? 0.72f : 1f)
                 .setDuration(blurred ? 190L : 240L).start();
     }
@@ -1017,6 +1294,9 @@ public final class PerfLogActivity extends PavoGlassActivity {
         detailCard = null;
         detailScroll = null;
         detailSource = null;
+        detailCloseButton = null;
+        detailDeleteButton = null;
+        detailDeleteFocus = false;
         if (detailScrim != null) {
             detailScrim.animate().alpha(0f).setDuration(190)
                     .setInterpolator(new DecelerateInterpolator(1.5f)).start();
@@ -1056,8 +1336,187 @@ public final class PerfLogActivity extends PavoGlassActivity {
         }, 250L);
     }
 
+    private void showConfirmClearAll() {
+        if (confirmDialog != null || optionsDialog != null || entries.isEmpty()) return;
+        final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setCanceledOnTouchOutside(true);
+
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(0x99070A12);
+        overlay.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                dialog.dismiss();
+            }
+        });
+        Backdrop logBackdrop = mainCard != null ? mainCard.getBackdrop() : null;
+        final GlassPanel card = new GlassPanel(this, logBackdrop, accent,
+                0x4D0B0E14, 26, true);
+        card.setFrosted(logBackdrop == null);
+        card.setClearGlass(true);
+        card.setClearBodyAlpha(0x14);
+        card.setLiquidClear(true);
+        card.setRimWidthDp(1.3f);
+        card.setSheenStrength(0.9f);
+        card.setBackdropSaturation(prefs.builtinSaturation() / 100f);
+        card.setBackdropDarkness(prefs.builtinBackdropDarkness() / 100f);
+        card.setDeepBackdrop(true);
+        card.setLiquidEffect(true);
+        card.setSurfaceAlpha(Math.max(0.9f, prefs.builtinTransparency() / 100f));
+        card.setClickable(true);
+        card.setPadding(dp(22), dp(18), dp(22), dp(16));
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        int cardW = Math.min(dp(420), sw - dp(48));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        overlay.addView(card, cardLp);
+
+        TextView title = text(Loc.s(this, "DELETE ITEM(S)?"), 12f, accent, false);
+        title.setTypeface(Fonts.uiMedium());
+        title.setLetterSpacing(0.12f);
+        card.addView(title);
+        TextView message = text(Loc.s(this, "This cannot be undone."), 12f, 0xE6FFFFFF, false);
+        message.setPadding(0, dp(8), 0, dp(14));
+        card.addView(message);
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView cancel = text(Loc.s(this, "Cancel"), 10f, 0xE6FFFFFF, false);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setPadding(dp(14), dp(11), dp(14), dp(11));
+        cancel.setMinHeight(dp(44));
+        cancel.setFocusable(true);
+        cancel.setFocusableInTouchMode(true);
+        cancel.setDefaultFocusHighlightEnabled(false);
+        cancel.setBackground(Ui.rounded(0x18FFFFFF, dp(12), 0x33FFFFFF, dp(1)));
+        final TextView delete = text(Loc.s(this, "CLEAR ALL"), 10f, StatusColors.ALERT, false);
+        delete.setGravity(Gravity.CENTER);
+        delete.setPadding(dp(14), dp(11), dp(14), dp(11));
+        delete.setMinHeight(dp(44));
+        delete.setFocusable(true);
+        delete.setFocusableInTouchMode(true);
+        delete.setDefaultFocusHighlightEnabled(false);
+        delete.setBackground(Ui.rounded(0x22FF5C6C, dp(12), 0x66FF5C6C, dp(1)));
+        buttons.addView(cancel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        delLp.leftMargin = dp(8);
+        buttons.addView(delete, delLp);
+        card.addView(buttons);
+
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                dialog.dismiss();
+            }
+        });
+        delete.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                store.clear();
+                refresh();
+                dialog.dismiss();
+            }
+        });
+        cancel.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean focused) {
+                v.setBackground(focused ? Ui.focusRing(PerfLogActivity.this, dp(12))
+                        : Ui.rounded(0x18FFFFFF, dp(12), 0x33FFFFFF, dp(1)));
+                if (focused) Haptics.tick(v);
+            }
+        });
+        delete.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean focused) {
+                v.setBackground(focused ? Ui.focusRing(PerfLogActivity.this, dp(12))
+                        : Ui.rounded(0x22FF5C6C, dp(12), 0x66FF5C6C, dp(1)));
+                if (focused) Haptics.tick(v);
+            }
+        });
+        dialog.setOnKeyListener(new Dialog.OnKeyListener() {
+            @Override
+            public boolean onKey(android.content.DialogInterface d, int keyCode, KeyEvent event) {
+                boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+                if (keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (down && event.getRepeatCount() == 0) dialog.dismiss();
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_BUTTON_A
+                        || keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                        || keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if (down && event.getRepeatCount() == 0) {
+                        View focused = dialog.getCurrentFocus();
+                        if (focused == delete) delete.performClick();
+                        else cancel.performClick();
+                    }
+                    return true;
+                }
+                if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                        || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    if (down && event.getRepeatCount() == 0) {
+                        if (dialog.getCurrentFocus() == delete) cancel.requestFocus();
+                        else delete.requestFocus();
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+        dialog.setOnDismissListener(new Dialog.OnDismissListener() {
+            @Override
+            public void onDismiss(android.content.DialogInterface d) {
+                if (confirmDialog == d) confirmDialog = null;
+                setMainCardBlurred(false);
+                hideBars();
+            }
+        });
+        confirmDialog = dialog;
+        setMainCardBlurred(true);
+        dialog.setContentView(overlay);
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                    | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            lp.height = WindowManager.LayoutParams.MATCH_PARENT;
+            lp.dimAmount = 0f;
+            window.setAttributes(lp);
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+            window.getDecorView().setBackgroundColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false);
+                WindowInsetsController controller = window.getDecorView()
+                        .getWindowInsetsController();
+                if (controller != null) {
+                    controller.hide(WindowInsets.Type.systemBars());
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+            }
+        }
+        cancel.post(new Runnable() {
+            @Override
+            public void run() {
+                if (confirmDialog == dialog) cancel.requestFocus();
+            }
+        });
+    }
+
     private void showLogOptions() {
-        if (optionsDialog != null) return;
+        if (optionsDialog != null || confirmDialog != null) return;
         final int[] retention = {prefs.perfCleanupHours()};
         final int[] transparency = {prefs.builtinTransparency()};
 
@@ -1074,19 +1533,12 @@ public final class PerfLogActivity extends PavoGlassActivity {
             }
         });
 
-        // Same liquid material as the launcher's menus: sample the log sheet
-        // behind this dialog, then lens, darken and rim it.
-        // Reuse the home capture the log sheet already samples, so this popup
-        // looks like the launcher menus instead of picking up the green chart.
+        // Reuse the home capture the log sheet already samples. Never capture
+        // the view hierarchy on the main thread here; fall back to frosted glass.
         Backdrop logBackdrop = mainCard != null ? mainCard.getBackdrop() : null;
-        if (logBackdrop == null) {
-            try {
-                logBackdrop = Backdrop.capture(rootView, 8);
-            } catch (Throwable ignored) {
-            }
-        }
         final GlassPanel card = new GlassPanel(this, logBackdrop, accent,
                 0x4D0B0E14, 26, true);
+        card.setFrosted(logBackdrop == null);
         card.setClearGlass(true);
         card.setClearBodyAlpha(0x14);
         card.setLiquidClear(true);
@@ -1120,7 +1572,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("LOG OPTIONS", 10f, accent, false);
+        TextView title = text(Loc.s(this, "LOG OPTIONS"), 10f, accent, false);
         title.setLetterSpacing(0.14f);
         title.setTypeface(Fonts.uiMedium());
         header.addView(title, new LinearLayout.LayoutParams(
@@ -1128,7 +1580,10 @@ public final class PerfLogActivity extends PavoGlassActivity {
         TextView close = text("\u00d7", 22f, 0xCCFFFFFF, false);
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
-        close.setPadding(dp(8), 0, dp(2), 0);
+        close.setMinWidth(dp(44));
+        close.setMinHeight(dp(44));
+        close.setPadding(dp(8), 0, dp(8), 0);
+        close.setContentDescription(Loc.s(this, "Close"));
         close.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1141,12 +1596,13 @@ public final class PerfLogActivity extends PavoGlassActivity {
         card.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView subtitle = text("Apply to every saved performance session.", 12f, MUTED, false);
+        TextView subtitle = text(Loc.s(this, "Apply to every saved performance session."),
+                12f, MUTED, false);
         subtitle.setPadding(0, dp(4), 0, dp(8));
         card.addView(subtitle);
 
         addDetailSection(card, "AUTO-CLEAN ALL LOGS");
-        TextView retentionHint = text("Delete saved sessions for every app older than the selected age. Off keeps every session.",
+        TextView retentionHint = text(Loc.s(this, "Delete saved sessions for every app older than the selected age. Off keeps every session."),
                 10.5f, MUTED, false);
         retentionHint.setPadding(0, dp(2), 0, dp(7));
         card.addView(retentionHint);
@@ -1160,7 +1616,6 @@ public final class PerfLogActivity extends PavoGlassActivity {
             final int value = values[i];
             final TextView chip = text(labels[i], 10f, TEXT, true);
             chip.setGravity(Gravity.CENTER);
-            chip.setFocusable(true);
             chip.setFocusable(true);
             chip.setDefaultFocusHighlightEnabled(false);
             chip.setPadding(dp(7), dp(6), dp(7), dp(6));
@@ -1203,7 +1658,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         LinearLayout transparencyRow = new LinearLayout(this);
         transparencyRow.setOrientation(LinearLayout.HORIZONTAL);
         transparencyRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView transparencyLabel = text("Log glass", 12f, 0xE6FFFFFF, false);
+        TextView transparencyLabel = text(Loc.s(this, "Log glass"), 12f, 0xE6FFFFFF, false);
         transparencyRow.addView(transparencyLabel, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         final TextView transparencyValue = text(transparency[0] + "%", 10f, accent, true);
@@ -1214,7 +1669,6 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         final SeekBar transparencyBar = new SeekBar(this);
-        transparencyBar.setFocusable(true);
         transparencyBar.setFocusable(true);
         transparencyBar.setMax(80);
         transparencyBar.setProgress(Math.max(0, transparency[0] - 20));
@@ -1254,7 +1708,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 if (focused) Haptics.tick(v);
             }
         });
-        TextView transparencyHint = text("Applies to both the log list and session detail cards.",
+        TextView transparencyHint = text(Loc.s(this, "Applies to both the log list and session detail cards."),
                 10.5f, MUTED, false);
         transparencyHint.setPadding(0, dp(2), 0, 0);
         card.addView(transparencyHint);
@@ -1282,14 +1736,15 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         mapLp.topMargin = dp(4);
         card.addView(mapButton, mapLp);
-        TextView mapHint = text("Hold the mapped button while in Perf Logs to open this popup.",
+        TextView mapHint = text(Loc.s(this, "Hold the mapped button while in Perf Logs to open this popup."),
                 10.5f, MUTED, false);
         mapHint.setPadding(0, dp(4), 0, 0);
         card.addView(mapHint);
 
-        TextView done = text("DONE", 10f, 0xFF061015, false);
+        TextView done = text(Loc.s(this, "DONE"), 10f, 0xFF061015, false);
         done.setGravity(Gravity.CENTER);
-        done.setPadding(dp(16), dp(9), dp(16), dp(9));
+        done.setMinHeight(dp(44));
+        done.setPadding(dp(16), dp(11), dp(16), dp(11));
         done.setBackground(Ui.rounded(accent, dp(12)));
         done.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1347,21 +1802,13 @@ public final class PerfLogActivity extends PavoGlassActivity {
         dialog.setOnDismissListener(new Dialog.OnDismissListener() {
             @Override
             public void onDismiss(android.content.DialogInterface d) {
-                optionsDialog = null;
+                if (optionsDialog == d) optionsDialog = null;
                 setMainCardBlurred(false);
                 refreshLogRowStyles();
                 hideBars();
             }
         });
         optionsDialog = dialog;
-        dialog.setOnKeyListener(new android.content.DialogInterface.OnKeyListener() {
-            @Override
-            public boolean onKey(android.content.DialogInterface d, int keyCode, KeyEvent event) {
-                return (keyCode == KeyEvent.KEYCODE_DPAD_LEFT
-                        || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
-                        && dialog.getCurrentFocus() == transparencyBar;
-            }
-        });
         setMainCardBlurred(true);
         dialog.setContentView(overlay);
         dialog.show();
@@ -1490,7 +1937,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
 
     private void attachOptionFocus(final View view, final boolean accent) {
         view.setFocusable(true);
-        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
         view.setDefaultFocusHighlightEnabled(false);
         view.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override
@@ -1537,7 +1984,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setPadding(0, dp(2), dp(16), dp(2));
-        TextView name = text(label, 9f, DETAIL_MUTED, false);
+        TextView name = text(Loc.s(this, label), 9f, DETAIL_MUTED, false);
         name.setLetterSpacing(0.08f);
         cell.addView(name);
         TextView v = text(value, 15f, color, true);
@@ -1548,7 +1995,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
     }
 
     private void addDetailSection(LinearLayout parent, String title) {
-        TextView t = text(title, 9f, DETAIL_LABEL, false);
+        TextView t = text(Loc.s(this, title), 9f, DETAIL_LABEL, false);
         t.setLetterSpacing(0.14f);
         t.setTypeface(Fonts.uiMedium());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -1635,6 +2082,9 @@ public final class PerfLogActivity extends PavoGlassActivity {
         private float downScroll;
         private boolean horizontalDrag;
         private int contentWidthPx;
+        private long startMs;
+        private long endMs;
+        private final SimpleDateFormat timeFormat;
 
         LogGraph(android.content.Context c) {
             super(c);
@@ -1651,21 +2101,59 @@ public final class PerfLogActivity extends PavoGlassActivity {
             legend.setTextSize(dp(7.8f));
             axis.setTypeface(Fonts.ui());
             axis.setTextSize(dp(6.4f));
+            timeFormat = new SimpleDateFormat("HH:mm:ss",
+                    Loc.displayLocale(c));
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         }
 
         void setHistory(List<Integer> history, List<Integer> cpuHistory,
                         List<Integer> gpuHistory, List<Integer> cpuUsage,
                         List<Integer> gpuUsage) {
+            setHistory(history, cpuHistory, gpuHistory, cpuUsage, gpuUsage, 0L, 0L);
+        }
+
+        void setHistory(List<Integer> history, List<Integer> cpuHistory,
+                        List<Integer> gpuHistory, List<Integer> cpuUsage,
+                        List<Integer> gpuUsage, long start, long end) {
+            if (startMs != start && start > 0L) scrollX = 0f;
             values = toArray(history);
             cpuValues = toArray(cpuHistory);
             gpuValues = toArray(gpuHistory);
             cpuUse = toArray(cpuUsage);
             gpuUse = toArray(gpuUsage);
-            int samples = Math.max(Math.max(values.length, cpuValues.length),
-                    Math.max(gpuValues.length, Math.max(cpuUse.length, gpuUse.length)));
+            startMs = start;
+            endMs = end;
+            int samples = sampleCount();
             contentWidthPx = Math.round(Math.max(1, samples - 1) * dp(16));
             scrollX = clampScroll(scrollX);
+            updateContentDescription();
             invalidate();
+        }
+
+        private void updateContentDescription() {
+            Context c = getContext();
+            String desc = Loc.s(c, "FPS GRAPH");
+            if (values.length > 0) {
+                int sum = 0;
+                int min = Integer.MAX_VALUE;
+                int max = 0;
+                for (int v : values) {
+                    sum += v;
+                    min = Math.min(min, v);
+                    max = Math.max(max, v);
+                }
+                desc += "  " + Loc.s(c, "AVG ").trim() + " " + Math.round(sum / (float) values.length)
+                        + "  " + Loc.s(c, "MIN ").trim() + " " + min
+                        + "  " + Loc.s(c, "MAX ").trim() + " " + max;
+            }
+            if (cpuValues.length > 0 || gpuValues.length > 0) {
+                int maxCpu = 0;
+                for (int v : cpuValues) maxCpu = Math.max(maxCpu, v);
+                int maxGpu = 0;
+                for (int v : gpuValues) maxGpu = Math.max(maxGpu, v);
+                desc += "  CPU " + maxCpu + "\u00b0  GPU " + maxGpu + "\u00b0";
+            }
+            setContentDescription(desc);
         }
 
         private int[] toArray(List<Integer> list) {
@@ -1677,7 +2165,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
         private float plotLeft() { return dp(30); }
         private float plotRight() { return Math.max(plotLeft() + 1, getWidth() - dp(32)); }
         private float plotTop() { return dp(29); }
-        private float plotBottom() { return Math.max(plotTop() + 1, getHeight() - dp(5)); }
+        private float plotBottom() { return Math.max(plotTop() + 1, getHeight() - dp(18)); }
         private float maxScroll() {
             return Math.max(0, contentWidthPx - (plotRight() - plotLeft()));
         }
@@ -1809,14 +2297,39 @@ public final class PerfLogActivity extends PavoGlassActivity {
                 float x = left + i * step - scrollX;
                 if (x >= left && x <= right) canvas.drawLine(x, top, x, bottom, grid);
             }
-            drawFps(canvas, values, fpsColor, left, top, bottom, step, scrollX);
+            // Right-align each series to the newest sample so FPS (recorded only
+            // when valid) lines up with the CPU/GPU samples on the same time axis.
+            drawFps(canvas, values, fpsColor, left, top, bottom, step, scrollX,
+                    samples - values.length);
             drawTemp(canvas, cpuValues, cpuColor, minTemp, maxTemp,
-                    left, top, bottom, step, scrollX);
+                    left, top, bottom, step, scrollX, samples - cpuValues.length);
             drawTemp(canvas, gpuValues, gpuColor, minTemp, maxTemp,
-                    left, top, bottom, step, scrollX);
-            drawUsage(canvas, cpuUse, cpuUseColor, left, top, bottom, step, scrollX);
-            drawUsage(canvas, gpuUse, gpuUseColor, left, top, bottom, step, scrollX);
+                    left, top, bottom, step, scrollX, samples - gpuValues.length);
+            drawUsage(canvas, cpuUse, cpuUseColor, left, top, bottom, step, scrollX,
+                    samples - cpuUse.length);
+            drawUsage(canvas, gpuUse, gpuUseColor, left, top, bottom, step, scrollX,
+                    samples - gpuUse.length);
             canvas.restore();
+
+            // Visible time range at the left/right plot edges.
+            if (startMs > 0L && endMs > startMs && samples > 1 && step > 0f) {
+                long duration = endMs - startMs;
+                float totalPx = (samples - 1) * step;
+                if (totalPx > 0f) {
+                    float f0 = Math.max(0f, Math.min(1f, scrollX / totalPx));
+                    float f1 = Math.max(0f, Math.min(1f,
+                            (scrollX + visibleWidth) / totalPx));
+                    long t0 = startMs + Math.round(duration * f0);
+                    long t1 = startMs + Math.round(duration * f1);
+                    axis.setTextAlign(Paint.Align.LEFT);
+                    canvas.drawText(Loc.number(getContext(), timeFormat.format(new Date(t0))),
+                            left, h - dp(4), axis);
+                    axis.setTextAlign(Paint.Align.RIGHT);
+                    canvas.drawText(Loc.number(getContext(), timeFormat.format(new Date(t1))),
+                            right, h - dp(4), axis);
+                    axis.setTextAlign(Paint.Align.LEFT);
+                }
+            }
 
             // Scroll affordance: a tiny track along the bottom edge.
             if (content > visibleWidth + 1f) {
@@ -1848,7 +2361,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
 
         private void drawFps(Canvas c, int[] data, int color,
                              float left, float top, float bottom,
-                             float step, float scroll) {
+                             float step, float scroll, int offset) {
             if (data.length < 2) return;
             int max = 60;
             for (int v : data) max = Math.max(max, v);
@@ -1856,7 +2369,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
             path.reset();
             fillPath.reset();
             for (int i = 0; i < data.length; i++) {
-                float x = xAt(i, left, step, scroll);
+                float x = xAt(i + offset, left, step, scroll);
                 float y = bottom - Math.min(data[i], max) / (float) max * (bottom - top);
                 if (i == 0) {
                     path.moveTo(x, y);
@@ -1867,7 +2380,7 @@ public final class PerfLogActivity extends PavoGlassActivity {
                     fillPath.lineTo(x, y);
                 }
             }
-            fillPath.lineTo(xAt(data.length - 1, left, step, scroll), bottom);
+            fillPath.lineTo(xAt(data.length - 1 + offset, left, step, scroll), bottom);
             fillPath.close();
             fill.setShader(new LinearGradient(0, top, 0, bottom,
                     (color & 0x00FFFFFF) | 0x44000000,
@@ -1880,14 +2393,14 @@ public final class PerfLogActivity extends PavoGlassActivity {
 
         private void drawTemp(Canvas c, int[] data, int color, int min, int max,
                               float left, float top, float bottom,
-                              float step, float scroll) {
+                              float step, float scroll, int offset) {
             if (data.length < 2 || max <= min) return;
             path.reset();
             boolean started = false;
             for (int i = 0; i < data.length; i++) {
                 int v = data[i];
                 if (v <= 0) { started = false; continue; }
-                float x = xAt(i, left, step, scroll);
+                float x = xAt(i + offset, left, step, scroll);
                 float y = bottom - (Math.max(min, Math.min(max, v)) - min)
                         / (float) (max - min) * (bottom - top);
                 if (!started) { path.moveTo(x, y); started = true; }
@@ -1901,11 +2414,11 @@ public final class PerfLogActivity extends PavoGlassActivity {
 
         private void drawUsage(Canvas c, int[] data, int color,
                                float left, float top, float bottom,
-                               float step, float scroll) {
+                               float step, float scroll, int offset) {
             if (data.length < 2) return;
             path.reset();
             for (int i = 0; i < data.length; i++) {
-                float x = xAt(i, left, step, scroll);
+                float x = xAt(i + offset, left, step, scroll);
                 float y = bottom - Math.max(0, Math.min(100, data[i])) / 100f * (bottom - top);
                 if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
             }

@@ -1,5 +1,6 @@
 package com.ben.pavo;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -7,6 +8,8 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
@@ -18,6 +21,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.Log;
 import android.widget.Toast;
 
 import java.io.File;
@@ -27,12 +31,13 @@ import java.util.Locale;
 public final class ScreenRecorderService extends Service {
     static final String ACTION_START = "com.ben.pavo.action.SR_START";
     static final String ACTION_STOP = "com.ben.pavo.action.SR_STOP";
-    static final String ACTION_STATE = "com.ben.pavo.action.SR_STATE";
     static final String EXTRA_RESULT_CODE = "sr_result_code";
     static final String EXTRA_RESULT_DATA = "sr_result_data";
     static final String EXTRA_CONFIG = "sr_config";
 
     private static final String CHANNEL_ID = "aurora_screen_record";
+    private static final String TOUCH_PREFS = "screen_recorder_touch";
+    private static final String TAG = "PavoRecorderService";
     private static final int NOTIFICATION_ID = 4301;
     private static final int COLOR = 0xFFFF3D3D;
 
@@ -41,17 +46,20 @@ public final class ScreenRecorderService extends Service {
     private static volatile long startedAt;
     private static volatile String lastSavedPath;
     private static volatile String lastError;
+    private static volatile String activePath;
     private volatile String targetPackage;
     private volatile String targetLabel;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private ScreenRecorderEngine engine;
-    private MediaProjection projection;
-    private ScreenRecorderConfig config;
+    private volatile ScreenRecorderEngine engine;
+    private volatile MediaProjection projection;
+    private MediaProjection.Callback projectionCallback;
+    private volatile ScreenRecorderConfig config;
     private String notificationText = "Preparing\u2026";
     private int previousShowTouches = -1;
     private boolean touchesChanged;
     private ScreenRecorderOverlay overlay;
+    private boolean overlayUnavailable;
     private boolean paused;
     private long pausedAt;
     private long pausedTotal;
@@ -59,6 +67,7 @@ public final class ScreenRecorderService extends Service {
     private boolean micAudioOn;
     private boolean started;
     private boolean stopping;
+    private volatile boolean destroyed;
 
     static boolean isRecording() {
         return recording;
@@ -80,10 +89,18 @@ public final class ScreenRecorderService extends Service {
         return lastError;
     }
 
+    /** Absolute path of the file currently being recorded or saved, or null. */
+    static String activePath() {
+        return activePath;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         createChannel();
+        // If a previous process died mid-recording, put the user's touch-dot
+        // setting back before starting a new session.
+        restoreTouchDots();
     }
 
     @Override
@@ -95,7 +112,7 @@ public final class ScreenRecorderService extends Service {
             return START_NOT_STICKY;
         }
         if (!ACTION_START.equals(action)) return START_NOT_STICKY;
-        if (started) return START_STICKY;
+        if (started) return START_NOT_STICKY;
 
         Intent configIntent = Build.VERSION.SDK_INT >= 33
                 ? intent.getParcelableExtra(EXTRA_CONFIG, Intent.class)
@@ -110,28 +127,55 @@ public final class ScreenRecorderService extends Service {
             return START_NOT_STICKY;
         }
 
+        destroyed = false;
+        ScreenRecorderCompactor.resetCancel();
         started = true;
+        stopping = false;
         recording = true;
         saving = false;
+        overlayUnavailable = false;
+        activePath = null;
+        targetPackage = null;
+        targetLabel = null;
         startedAt = System.currentTimeMillis();
         lastSavedPath = null;
         lastError = null;
-        startForegroundCompat();
-
+        previousShowTouches = -1;
+        touchesChanged = false;
+        paused = false;
+        pausedAt = 0L;
+        pausedTotal = 0L;
         try {
+            boolean micFgsAllowed = startForegroundCompat();
+            if (!micFgsAllowed && config.micAudio) {
+                config = new ScreenRecorderConfig(config.mode, config.quality,
+                        config.resolution, config.format, config.fps, config.bitrateKbps,
+                        config.deviceAudio, false, config.showTouches,
+                        config.hideControls, config.compactAfterSave,
+                        config.width, config.height, config.densityDpi);
+                LToast.makeText(this,
+                        "Microphone is unavailable while recording in the background.",
+                        Toast.LENGTH_LONG).show();
+            }
             MediaProjectionManager manager =
                     (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
             projection = manager == null ? null
                     : manager.getMediaProjection(resultCode, data);
             if (projection == null) throw new IllegalStateException("Projection unavailable");
-            projection.registerCallback(new MediaProjection.Callback() {
+            projectionCallback = new MediaProjection.Callback() {
                 @Override
                 public void onStop() {
                     main.post(new Runnable() {
                         @Override public void run() { stopRecording(false); }
                     });
                 }
-            }, main);
+                @Override
+                public void onCapturedContentResize(int width, int height) {
+                    ScreenRecorderEngine current = engine;
+                    if (current != null) current.onCapturedContentResize(width, height);
+                }
+            };
+            projection.registerCallback(projectionCallback, main);
 
             resolveRecordingTarget();
             if (config.showTouches) applyTouchDots(true);
@@ -150,24 +194,47 @@ public final class ScreenRecorderService extends Service {
                         }
                         @Override public void onError(final String message) {
                             main.post(new Runnable() {
-                                @Override public void run() { fail(message); }
+                                @Override public void run() {
+                                    if (destroyed || stopping) return;
+                                    fail(message);
+                                }
                             });
                         }
                     });
             engine.start();
-            deviceAudioOn = config.deviceAudio;
-            micAudioOn = config.micAudio;
-            paused = false;
-            pausedAt = 0L;
-            pausedTotal = 0L;
+            activePath = engine.outputFile() == null ? null
+                    : engine.outputFile().getAbsolutePath();
+            deviceAudioOn = config.deviceAudio && engine.hasDeviceAudio();
+            micAudioOn = config.micAudio && engine.hasMicAudio();
             overlay = new ScreenRecorderOverlay(this);
-            overlay.show(new ScreenRecorderOverlay.Listener() {
-                @Override public void onPauseResume() { togglePause(); }
-                @Override public void onStop() { stopRecording(true); }
-                @Override public void onToggleDevice() { toggleDeviceAudio(); }
-                @Override public void onToggleMic() { toggleMicAudio(); }
-                @Override public void onScreenshot() { takeScreenshot(); }
-            }, deviceAudioOn, micAudioOn, config.hideControls);
+            final ScreenRecorderOverlay.Listener overlayListener =
+                    new ScreenRecorderOverlay.Listener() {
+                        @Override public void onPauseResume() { togglePause(); }
+                        @Override public void onStop() { stopRecording(true); }
+                        @Override public void onToggleDevice() { toggleDeviceAudio(); }
+                        @Override public void onToggleMic() { toggleMicAudio(); }
+                        @Override public void onScreenshot() { takeScreenshot(); }
+                        @Override public void onControlsVisibilityUnsupported() {
+                            LToast.makeText(ScreenRecorderService.this,
+                                    "Controls may appear in this recording on this device.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    };
+            boolean overlayShown = false;
+            try {
+                overlayShown = overlay.show(overlayListener, deviceAudioOn, micAudioOn,
+                        config.hideControls);
+            } catch (Throwable t) {
+                Log.w(TAG, "Overlay creation failed", t);
+            }
+            if (!overlayShown) {
+                Log.w(TAG, "Overlay permission missing; controls available from notification");
+                overlay = null;
+                overlayUnavailable = true;
+                LToast.makeText(this,
+                        "Overlay controls unavailable; use the notification to stop recording.",
+                        Toast.LENGTH_LONG).show();
+            }
             notificationText = "Recording";
             updateNotification();
             main.removeCallbacks(ticker);
@@ -175,19 +242,47 @@ public final class ScreenRecorderService extends Service {
         } catch (Throwable t) {
             fail(t.getMessage() == null ? "Could not start recording." : t.getMessage());
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
-    private void startForegroundCompat() {
+    /**
+     * Starts the foreground service. Returns false if the microphone FGS type
+     * was refused and the service had to continue with projection-only type.
+     */
+    private boolean startForegroundCompat() {
         Notification n = buildNotification("Preparing\u2026");
         int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
-        if (config != null && config.micAudio) {
-            type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-        }
+        boolean wantsMic = config != null && config.micAudio
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED;
+        if (wantsMic) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
         try {
             startForeground(NOTIFICATION_ID, n, type);
+            return true;
+        } catch (Throwable first) {
+            Log.w(TAG, "Could not start foreground with microphone type", first);
+            if (wantsMic) {
+                try {
+                    startForeground(NOTIFICATION_ID, n,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                    return false;
+                } catch (Throwable second) {
+                    throw new IllegalStateException(
+                            "Could not start foreground recording service.", second);
+                }
+            }
+            throw new IllegalStateException(
+                    "Could not start foreground recording service.", first);
+        }
+    }
+
+    private void switchToSavingForeground() {
+        try {
+            startForeground(NOTIFICATION_ID,
+                    buildNotification(Loc.s(this, "Saving recording\u2026")),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } catch (Throwable t) {
-            startForeground(NOTIFICATION_ID, n);
+            Log.w(TAG, "Could not switch to dataSync foreground type", t);
         }
     }
 
@@ -215,14 +310,15 @@ public final class ScreenRecorderService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         b.setSmallIcon(R.drawable.ic_stat_recording)
-                .setContentTitle("Pavo screen recording")
-                .setContentText(text)
+                .setContentTitle(Loc.s(this, "Pavo screen recording"))
+                .setContentText(Loc.s(this, text))
                 .setContentIntent(content)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setColor(COLOR)
-                .addAction(android.R.drawable.ic_media_pause, "Stop", stopPi);
+                .addAction(android.R.drawable.ic_media_pause,
+                        Loc.s(this, "STOP"), stopPi);
         return b.build();
     }
 
@@ -231,15 +327,31 @@ public final class ScreenRecorderService extends Service {
         if (nm == null) return;
         String text = notificationText;
         if (recording) {
+            ScreenRecorderEngine current = engine;
+            if (current != null) {
+                // Keep the overlay toggles truthful if a source failed at runtime.
+                if (deviceAudioOn && !current.hasDeviceAudio()) deviceAudioOn = false;
+                if (micAudioOn && !current.hasMicAudio()) micAudioOn = false;
+            }
             long secs = elapsedSeconds();
-            text = String.format(Locale.US, "%s  %02d:%02d",
-                    paused ? "Paused" : "Recording", secs / 60L, secs % 60L);
+            String clock = String.format(Locale.US, "%02d:%02d",
+                    secs / 60L, secs % 60L);
+            if (paused) {
+                text = String.format(Locale.US, Loc.s(this, "PAUSED %1$s"), clock);
+            } else {
+                text = String.format(Locale.US, "%s  %s",
+                        Loc.s(this, "Recording"), clock);
+            }
+            if (overlayUnavailable) text += "  \u00b7  " + Loc.s(this, "No overlay");
             if (overlay != null) {
                 overlay.update(paused, deviceAudioOn, micAudioOn, secs);
             }
         }
-        nm.notify(NOTIFICATION_ID, buildNotification(text));
-        sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()));
+        try {
+            nm.notify(NOTIFICATION_ID, buildNotification(text));
+        } catch (Throwable t) {
+            Log.w(TAG, "Could not update recording notification", t);
+        }
     }
 
     private final Runnable ticker = new Runnable() {
@@ -259,37 +371,71 @@ public final class ScreenRecorderService extends Service {
         }
     }
 
-    private void writeShowTouches(int value) {
-        boolean sent = PServer.available()
-                && PServer.run("settings put system show_touches " + value);
-        if (!sent) {
-            try {
-                Settings.System.putInt(getContentResolver(), "show_touches", value);
-            } catch (Throwable ignored) {}
+    private boolean writeShowTouches(int value) {
+        try {
+            if (PServer.available()
+                    && PServer.run("settings put system show_touches " + value)) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            return Settings.System.putInt(getContentResolver(), "show_touches", value);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
-    private void applyTouchDots(boolean enable) {
+    private synchronized void applyTouchDots(boolean enable) {
         try {
             if (previousShowTouches < 0) previousShowTouches = readShowTouches();
             int target = enable ? 1 : 0;
             if (previousShowTouches == target && !touchesChanged) return;
-            writeShowTouches(target);
-            touchesChanged = previousShowTouches != target;
+            if (writeShowTouches(target)) {
+                boolean changed = previousShowTouches != target;
+                touchesChanged = changed;
+                SharedPreferences sp = getSharedPreferences(TOUCH_PREFS, MODE_PRIVATE);
+                if (changed) {
+                    sp.edit().putBoolean("pending", true)
+                            .putInt("previous", previousShowTouches).apply();
+                } else {
+                    sp.edit().putBoolean("pending", false).remove("previous").apply();
+                }
+            }
         } catch (Throwable ignored) {}
     }
 
     /** Put the user's original "show touches" setting back when recording ends. */
-    private void restoreTouchDots() {
-        if (!touchesChanged) {
-            previousShowTouches = -1;
-            return;
-        }
+    private synchronized void restoreTouchDots() {
+        int previous = previousShowTouches;
+        boolean changed = touchesChanged;
         try {
-            writeShowTouches(previousShowTouches < 0 ? 0 : previousShowTouches);
-        } catch (Throwable ignored) {}
-        touchesChanged = false;
-        previousShowTouches = -1;
+            SharedPreferences sp = getSharedPreferences(TOUCH_PREFS, MODE_PRIVATE);
+            if (!changed && sp.getBoolean("pending", false)) {
+                previous = sp.getInt("previous", 0);
+                changed = true;
+            }
+            if (!changed) {
+                touchesChanged = false;
+                previousShowTouches = -1;
+                return;
+            }
+            if (previous < 0) previous = 0;
+            if (writeShowTouches(previous)) {
+                touchesChanged = false;
+                previousShowTouches = -1;
+                sp.edit().putBoolean("pending", false).remove("previous").apply();
+            } else {
+                // Keep the pending restore persisted so the next service start
+                // can try again instead of silently losing the user's setting.
+                touchesChanged = true;
+                previousShowTouches = previous;
+            }
+        } catch (Throwable ignored) {
+            if (changed) {
+                touchesChanged = true;
+                if (previous >= 0) previousShowTouches = previous;
+            }
+        }
     }
 
     /** The launcher keeps touch dots off unless a recorder session is running. */
@@ -327,6 +473,11 @@ public final class ScreenRecorderService extends Service {
     }
 
     private void toggleDeviceAudio() {
+        if (engine != null && !engine.hasDeviceAudio()) {
+            LToast.makeText(this, "System audio is not active for this recording",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         deviceAudioOn = !deviceAudioOn;
         if (engine != null) engine.setDeviceAudioEnabled(deviceAudioOn);
         if (overlay != null) overlay.update(paused, deviceAudioOn, micAudioOn, elapsedSeconds());
@@ -335,6 +486,11 @@ public final class ScreenRecorderService extends Service {
     }
 
     private void toggleMicAudio() {
+        if (engine != null && !engine.hasMicAudio()) {
+            LToast.makeText(this, "Microphone is not active for this recording",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         micAudioOn = !micAudioOn;
         if (engine != null) engine.setMicAudioEnabled(micAudioOn);
         if (overlay != null) overlay.update(paused, deviceAudioOn, micAudioOn, elapsedSeconds());
@@ -345,7 +501,7 @@ public final class ScreenRecorderService extends Service {
     private void takeScreenshot() {
         final File dir = new File(Environment.getExternalStoragePublicDirectory(
                 Environment.DIRECTORY_PICTURES), "Pavo Screenshots");
-        final String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss",
+        final String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss_SSS",
                 Locale.US).format(new java.util.Date());
         final File file = new File(dir, "Aurora_" + stamp + ".png");
         final boolean[] hidden = {false};
@@ -365,7 +521,7 @@ public final class ScreenRecorderService extends Service {
                 main.postDelayed(new Runnable() {
                     @Override public void run() {
                         if (hidden[0] && overlay != null) overlay.setVisible(true);
-                        if (ok && file.isFile()) {
+                        if (ok && file.isFile() && file.length() > 0L) {
                             MediaScannerConnection.scanFile(ScreenRecorderService.this,
                                     new String[]{file.getAbsolutePath()},
                                     new String[]{"image/png"}, null);
@@ -385,12 +541,27 @@ public final class ScreenRecorderService extends Service {
         return "'" + value.replace("'", "'\\''") + "'";
     }
 
+    private static void deleteQuietly(File file) {
+        if (file == null) return;
+        try {
+            if (file.isFile()) file.delete();
+        } catch (Throwable ignored) {}
+    }
+
     private void fail(String message) {
+        if (destroyed) return;
         main.removeCallbacksAndMessages(null);
         if (overlay != null) { overlay.hide(); overlay = null; }
         lastError = message == null ? "Recording failed." : message;
         recording = false;
         saving = false;
+        stopping = true;
+        started = false;
+        paused = false;
+        pausedAt = 0L;
+        pausedTotal = 0L;
+        activePath = null;
+        overlayUnavailable = false;
         notificationText = "Recording failed";
         LToast.makeText(this, lastError, Toast.LENGTH_LONG).show();
         final ScreenRecorderEngine current = engine;
@@ -398,10 +569,17 @@ public final class ScreenRecorderService extends Service {
         if (current != null) {
             new Thread(new Runnable() {
                 @Override public void run() {
-                    try { current.stop(); } catch (Throwable ignored) {}
+                    File file = null;
+                    try { file = current.stop(); } catch (Throwable ignored) {}
+                    // A failed session must not leave a partial file behind.
+                    if (file != null && file.isFile()) deleteQuietly(file);
                 }
             }, "sr-fail-release").start();
         }
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+            else stopForeground(true);
+        } catch (Throwable ignored) {}
         stopSelf();
     }
 
@@ -415,56 +593,122 @@ public final class ScreenRecorderService extends Service {
         recording = false;
         if (overlay != null) { overlay.hide(); overlay = null; }
         saving = true;
-        notificationText = "Saving\u2026";
+        notificationText = "Saving recording\u2026";
         main.removeCallbacks(ticker);
         updateNotification();
         final ScreenRecorderEngine current = engine;
+        final ScreenRecorderConfig cfg = config;
         new Thread(new Runnable() {
             @Override public void run() {
                 File result = null;
                 String error = null;
+                String notice = null;
                 try {
                     if (current != null) result = current.stop();
                 } catch (Throwable t) {
                     error = t.getMessage() == null ? "Could not save recording." : t.getMessage();
                 }
-                if (result != null) {
-                    result = renameRecording(result, config);
-                    final File raw = result;
-                    if (config == null || (!config.isWebm() && !config.isAvi())) {
-                        main.post(new Runnable() {
-                            @Override public void run() {
-                                notificationText = "Compacting video\u2026";
-                                updateNotification();
-                            }
-                        });
-                        result = ScreenRecorderCompactor.compact(
-                                ScreenRecorderService.this, raw,
-                                new ScreenRecorderCompactor.Listener() {
-                                    @Override public void onProgress(final int percent) {
-                                        main.post(new Runnable() {
-                                            @Override public void run() {
-                                                notificationText = "Compacting "
-                                                        + Math.max(0, Math.min(100, percent)) + "%";
-                                                updateNotification();
-                                            }
-                                        });
+                if (destroyed) return;
+                try {
+                    // Capture is over: release the projection, touch dots and
+                    // foreground service type before the encoding pass begins.
+                    releaseCaptureForSaving();
+                    if (result == null && current != null) {
+                        deleteQuietly(current.outputFile());
+                    }
+                    if (result == null) {
+                        if (error == null) error = "No recording file was created.";
+                    } else {
+                        result = renameRecording(result, cfg);
+                        if (result == null || !result.isFile() || result.length() <= 0L) {
+                            deleteQuietly(result);
+                            result = null;
+                            if (error == null) error = "No recording file was created.";
+                        } else {
+                            activePath = result.getAbsolutePath();
+                            lastSavedPath = activePath;
+                            if (cfg == null || (cfg.compactAfterSave
+                                    && !cfg.isWebm() && !cfg.isAvi())) {
+                                final File raw = result;
+                                main.post(new Runnable() {
+                                    @Override public void run() {
+                                        notificationText = "Compacting video\u2026";
+                                        updateNotification();
                                     }
                                 });
+                                try {
+                                    result = ScreenRecorderCompactor.compact(
+                                            ScreenRecorderService.this, raw,
+                                            new ScreenRecorderCompactor.Listener() {
+                                                @Override public void onProgress(
+                                                        final int percent) {
+                                                    if (stopping) return;
+                                                    main.post(new Runnable() {
+                                                        @Override public void run() {
+                                                            if (stopping) return;
+                                                            notificationText = "Compacting "
+                                                                    + Math.max(0,
+                                                                    Math.min(100, percent)) + "%";
+                                                            updateNotification();
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "Compaction failed", t);
+                                }
+                                if (destroyed) return;
+                                String outcome = ScreenRecorderCompactor.lastOutcome();
+                                if (!"compacted".equals(outcome)
+                                        && !"kept_original".equals(outcome)
+                                        && !"skipped".equals(outcome)) {
+                                    Log.w(TAG, "Compaction skipped: " + outcome);
+                                    if ("failed".equals(outcome)
+                                            || "timed_out".equals(outcome)
+                                            || "unavailable".equals(outcome)) {
+                                        notice = "Recording saved; compaction skipped.";
+                                    }
+                                }
+                            }
+                            if (result == null || !result.isFile() || result.length() <= 0L) {
+                                if (error == null) error = "The recording file is empty.";
+                            } else {
+                                lastSavedPath = result.getAbsolutePath();
+                                activePath = lastSavedPath;
+                                try {
+                                    MediaScannerConnection.scanFile(ScreenRecorderService.this,
+                                            new String[]{result.getAbsolutePath()},
+                                            new String[]{cfg == null ? "video/mp4"
+                                                    : cfg.mimeType()}, null);
+                                } catch (Throwable ignored) {}
+                            }
+                        }
                     }
-                    lastSavedPath = result.getAbsolutePath();
-                    MediaScannerConnection.scanFile(ScreenRecorderService.this,
-                            new String[]{result.getAbsolutePath()},
-                            new String[]{config == null ? "video/mp4" : config.mimeType()}, null);
-                } else if (error == null) {
-                    error = "No recording file was created.";
+                } catch (Throwable t) {
+                    Log.e(TAG, "Could not finish saving recording", t);
+                    if (error == null) {
+                        error = t.getMessage() == null
+                                ? "Could not save recording." : t.getMessage();
+                    }
+                    if (result == null && current != null) {
+                        deleteQuietly(current.outputFile());
+                    }
+                }
+                if (destroyed) {
+                    activePath = null;
+                    return;
                 }
                 if (error != null) lastError = error;
                 final String finalError = error;
+                final String finalNotice = notice;
                 main.post(new Runnable() {
                     @Override public void run() {
+                        if (destroyed) return;
                         if (finalError != null) {
                             LToast.makeText(ScreenRecorderService.this, finalError,
+                                    Toast.LENGTH_LONG).show();
+                        } else if (finalNotice != null) {
+                            LToast.makeText(ScreenRecorderService.this, finalNotice,
                                     Toast.LENGTH_LONG).show();
                         } else {
                             LToast.makeText(ScreenRecorderService.this,
@@ -477,12 +721,32 @@ public final class ScreenRecorderService extends Service {
         }, "sr-stop").start();
     }
 
+    private void releaseProjection() {
+        MediaProjection p = projection;
+        projection = null;
+        MediaProjection.Callback cb = projectionCallback;
+        projectionCallback = null;
+        if (p != null) {
+            if (cb != null) {
+                try { p.unregisterCallback(cb); } catch (Throwable ignored) {}
+            }
+            try { p.stop(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void releaseCaptureForSaving() {
+        restoreTouchDots();
+        releaseProjection();
+        engine = null;
+        switchToSavingForeground();
+    }
+
     private void resolveRecordingTarget() {
         if (config == null || config.mode != ScreenRecorderConfig.MODE_SINGLE_APP) return;
         for (int i = 1; i <= 6; i++) {
             main.postDelayed(new Runnable() {
                 @Override public void run() {
-                    if (!recording && !saving) return;
+                    if (!recording || destroyed || targetPackage != null) return;
                     ForegroundApp.request(ScreenRecorderService.this);
                     String pkg = ForegroundApp.read(ScreenRecorderService.this);
                     if (pkg == null || pkg.isEmpty()
@@ -505,6 +769,8 @@ public final class ScreenRecorderService extends Service {
 
     private File renameRecording(File file, ScreenRecorderConfig cfg) {
         if (file == null || !file.isFile() || cfg == null) return file;
+        File parent = file.getParentFile();
+        if (parent == null) return file;
         String prefix;
         if (cfg.mode == ScreenRecorderConfig.MODE_SINGLE_APP) {
             prefix = targetLabel != null && !targetLabel.trim().isEmpty()
@@ -518,10 +784,10 @@ public final class ScreenRecorderService extends Service {
         if (prefix.length() > 42) prefix = prefix.substring(0, 42);
         String name = file.getName();
         String stamp = name.startsWith("Aurora_") ? name.substring(7) : name;
-        File dest = new File(file.getParentFile(), prefix + "_" + stamp);
+        File dest = new File(parent, prefix + "_" + stamp);
         int i = 2;
         while (dest.exists()) {
-            dest = new File(file.getParentFile(), prefix + "_" + i + "_" + stamp);
+            dest = new File(parent, prefix + "_" + i + "_" + stamp);
             i++;
         }
         try {
@@ -533,26 +799,71 @@ public final class ScreenRecorderService extends Service {
     private void cleanup() {
         if (overlay != null) { overlay.hide(); overlay = null; }
         restoreTouchDots();
-        if (projection != null) {
-            try { projection.stop(); } catch (Throwable ignored) {}
-            projection = null;
-        }
+        releaseProjection();
         engine = null;
+        activePath = null;
     }
 
     private void finishService() {
+        main.removeCallbacksAndMessages(null);
+        recording = false;
         saving = false;
+        stopping = false;
+        started = false;
+        paused = false;
+        pausedAt = 0L;
+        pausedTotal = 0L;
+        activePath = null;
+        overlayUnavailable = false;
         notificationText = "Saved";
         cleanup();
-        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
-        else stopForeground(true);
-        sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()));
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+            else stopForeground(true);
+        } catch (Throwable ignored) {}
+        stopSelf();
+    }
+
+    @Override
+    public void onTimeout(int startId) {
+        handleForegroundTimeout();
+    }
+
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        handleForegroundTimeout();
+    }
+
+    private void handleForegroundTimeout() {
+        ScreenRecorderCompactor.cancelActive();
+        if (recording) {
+            stopRecording(false);
+            return;
+        }
+        if (saving) {
+            // Let the save thread finish with the original file; the active
+            // compaction process was cancelled above.
+            stopping = true;
+            return;
+        }
+        stopping = true;
+        started = false;
+        recording = false;
+        saving = false;
+        activePath = null;
+        cleanup();
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+            else stopForeground(true);
+        } catch (Throwable ignored) {}
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         main.removeCallbacksAndMessages(null);
+        ScreenRecorderCompactor.cancelActive();
         final ScreenRecorderEngine current = engine;
         cleanup();
         if (current != null) {
@@ -564,6 +875,18 @@ public final class ScreenRecorderService extends Service {
             }, "sr-destroy-release").start();
         }
         recording = false;
+        saving = false;
+        stopping = false;
+        started = false;
+        paused = false;
+        pausedAt = 0L;
+        pausedTotal = 0L;
+        activePath = null;
+        overlayUnavailable = false;
+        try {
+            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+            else stopForeground(true);
+        } catch (Throwable ignored) {}
         super.onDestroy();
     }
 

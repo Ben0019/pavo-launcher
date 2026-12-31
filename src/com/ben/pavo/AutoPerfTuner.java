@@ -228,6 +228,7 @@ final class AutoPerfTuner {
 
     // Marginal-FPS probe state (1=gpu, 2=eff, 3=perf, 4=gpu_min)
     private int lastProbeRail;
+    private int lastProbeSteps = 1;
     private int probeFpsBefore;
     private long lastProbeMs;
     private final long[] probeCoolUntil = new long[5];
@@ -276,6 +277,7 @@ final class AutoPerfTuner {
         fps30Since = fps40Since = fps90Since = 0L;
         lastUp = lastDown = lastThermal = stableSince = 0L;
         lastProbeRail = 0;
+        lastProbeSteps = 1;
         probeFpsBefore = 0;
         lastProbeMs = 0L;
         Arrays.fill(probeCoolUntil, 0L);
@@ -582,19 +584,30 @@ final class AutoPerfTuner {
         boolean hotGpu = !in.bypassSoftThrottle && gpuHot >= 820;
         boolean hardHot = !in.bypassHardLimit
                 && (tempSmooth >= 900 || cpuMax >= 1090 || thermalPressure
-                        || in.thermalStatus >= 4 || in.tempFailsafe);
+                        || in.thermalStatus >= 3 || in.tempFailsafe);
 
         boolean changed = false;
 
         // 5b) Marginal-FPS ("diminishing returns") 1.5 s probe verification.
         if (lastProbeRail != 0 && now - lastProbeMs >= 1500L) {
             int r = lastProbeRail;
+            int steps = Math.max(1, lastProbeSteps);
             lastProbeRail = 0;
+            lastProbeSteps = 1;
             if (gameRendering && fpsSmooth < probeFpsBefore + 15) {
-                if (r == 4 && gpuMinIdx > 0) { gpuMinIdx--; changed = true; }
-                else if (r == 3 && split && perfIdx > perfFloor) { perfIdx--; changed = true; }
-                else if (r == 2 && effFreqs.length > 0 && effIdx > effFloor) { effIdx--; changed = true; }
-                else if (r == 1 && gpuCanSave()) { gpuIdx--; changed = true; }
+                if (r == 4 && gpuMinIdx > 0) {
+                    gpuMinIdx = Math.max(0, gpuMinIdx - steps);
+                    changed = true;
+                } else if (r == 3 && split && perfIdx > perfFloor) {
+                    perfIdx = Math.max(perfFloor, perfIdx - steps);
+                    changed = true;
+                } else if (r == 2 && effFreqs.length > 0 && effIdx > effFloor) {
+                    effIdx = Math.max(effFloor, effIdx - steps);
+                    changed = true;
+                } else if (r == 1 && gpuCanSave()) {
+                    gpuIdx = Math.max(gpuFloor, gpuIdx - steps);
+                    changed = true;
+                }
                 if (changed) {
                     probeCoolUntil[r] = now + 10_000L;
                     lastDown = now;
@@ -660,6 +673,18 @@ final class AutoPerfTuner {
                     perfIdx--;
                     changed = true;
                     reason = "thermal C6-";
+                } else if (hardHot && gpuFreqs.length > 0 && gpuIdx > 0) {
+                    gpuIdx--;
+                    changed = true;
+                    reason = "thermal GPU--";
+                } else if (hardHot && split && perfIdx > 0) {
+                    perfIdx--;
+                    changed = true;
+                    reason = "thermal C6--";
+                } else if (hardHot && effFreqs.length > 0 && effIdx > 0) {
+                    effIdx--;
+                    changed = true;
+                    reason = "thermal C0--";
                 }
                 if (changed) {
                     lastThermal = now;
@@ -682,20 +707,24 @@ final class AutoPerfTuner {
                 if (gpuCapped && gpuLoad >= 600 && gpuHot < 790
                         && gpuCanUp() && now >= probeCoolUntil[1]) {
                     int steps = (severeMiss && gpuIdx < gpuKneeIdx) ? 2 : 1;
+                    int before = gpuIdx;
                     for (int s = 0; s < steps && gpuCanUp(); s++) gpuIdx++;
                     boostedRail = 1;
                     if (gpuIdx > gpuKneeIdx) {
                         lastProbeRail = 1;
+                        lastProbeSteps = Math.max(1, gpuIdx - before);
                         probeFpsBefore = fpsSmooth;
                         lastProbeMs = now;
                     }
                 } else if (c6Capped && split && perfIdx < c6EnvIdx
                         && now >= probeCoolUntil[3]) {
                     int steps = (severeMiss && perfIdx < c6KneeIdx) ? 2 : 1;
+                    int before = perfIdx;
                     for (int s = 0; s < steps && perfIdx < c6EnvIdx; s++) perfIdx++;
                     boostedRail = 3;
                     if (perfIdx > c6KneeIdx) {
                         lastProbeRail = 3;
+                        lastProbeSteps = Math.max(1, perfIdx - before);
                         probeFpsBefore = fpsSmooth;
                         lastProbeMs = now;
                     }
@@ -790,6 +819,46 @@ final class AutoPerfTuner {
                 }
             } else {
                 reason = "FPS locked";
+            }
+        } else if (gameRendering && fpsCur <= 0) {
+            // A foreground game with no FPS telemetry must not fall into the
+            // UI/non-game branch. Use load and saturation to stay in game mode.
+            int c0Knee = idxForFrac(effFreqs, 0.696f);
+            int c6Knee = split ? idxForFrac(perfFreqs, 0.760f) : 0;
+            int gpuKnee = idxForFrac(gpuFreqs, 0.552f);
+            int c6GameEnv = split ? idxForFrac(perfFreqs,
+                    (tempSmooth < 780 && cpuMax < 1030) ? 0.950f
+                            : (tempSmooth < 820 && cpuMax < 1050) ? 0.815f
+                            : 0.760f) : 0;
+            if (!hardHot && gpuCapped && gpuLoad >= 600 && gpuIdx < gpuKnee && gpuCanUp()) {
+                gpuIdx++;
+                changed = true;
+                lastUp = now;
+                reason = "game boost GPU (no FPS)";
+            } else if (!hardHot && split && c6Capped && perfIdx < c6GameEnv
+                    && perfIdx < perfFreqs.length - 1) {
+                perfIdx++;
+                changed = true;
+                lastUp = now;
+                reason = "game boost C6 (no FPS)";
+            } else if (!hardHot && c0Capped && effIdx < c0Knee
+                    && effIdx < effFreqs.length - 1) {
+                effIdx++;
+                changed = true;
+                lastUp = now;
+                reason = "game boost C0 (no FPS)";
+            } else {
+                reason = "game (no FPS telemetry)";
+            }
+            // Keep rails at or above the game knees while load remains high.
+            if (gpuLoad >= 600 && gpuIdx < gpuKnee && !hardHot) {
+                gpuIdx = gpuKnee; changed = true;
+            }
+            if (split && perfAvgS >= 550 && perfIdx < c6Knee && !hardHot) {
+                perfIdx = c6Knee; changed = true;
+            }
+            if (effAvgS >= 550 && effIdx < c0Knee && !hardHot) {
+                effIdx = c0Knee; changed = true;
             }
         } else {
             // 8) IDLE / UI / NON-GAME (v15 static-screen idle + calm +1 OPP UI burst/relax).

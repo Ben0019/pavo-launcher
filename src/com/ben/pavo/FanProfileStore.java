@@ -3,6 +3,7 @@ package com.ben.pavo;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Persists fan-only overrides for individual applications. */
@@ -11,14 +12,20 @@ final class FanProfileStore {
     private static final String APP_PREFIX = "app:";
 
     private final SharedPreferences sp;
+    private final Context app;
 
     FanProfileStore(Context c) {
-        sp = c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        app = c.getApplicationContext();
+        sp = app.getSharedPreferences(FILE, Context.MODE_PRIVATE);
     }
 
     FanProfile app(String pkg) {
         if (pkg == null || pkg.isEmpty()) return null;
-        return FanProfile.decode(sp.getString(APP_PREFIX + pkg, null));
+        try {
+            return FanProfile.decode(sp.getString(APP_PREFIX + pkg, null));
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     void setApp(String pkg, FanProfile profile) {
@@ -31,25 +38,40 @@ final class FanProfileStore {
         sp.edit().remove(APP_PREFIX + pkg).apply();
     }
 
-    boolean hasOverrides() {
-        for (String key : sp.getAll().keySet()) {
-            if (key.startsWith(APP_PREFIX)) return true;
+    /** Valid decodable overrides; corrupt/unsupported entries are ignored and pruned. */
+    Map<String, FanProfile> validOverrides() {
+        Map<String, FanProfile> out = new LinkedHashMap<>();
+        SharedPreferences.Editor prune = null;
+        for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+            String key = e.getKey();
+            if (key == null || !key.startsWith(APP_PREFIX)) continue;
+            FanProfile profile = null;
+            if (e.getValue() instanceof String) {
+                profile = FanProfile.decode((String) e.getValue());
+            }
+            if (profile != null) {
+                out.put(key.substring(APP_PREFIX.length()), profile);
+            } else {
+                if (prune == null) prune = sp.edit();
+                prune.remove(key);
+            }
         }
-        return false;
+        if (prune != null) prune.apply();
+        return out;
+    }
+
+    boolean hasOverrides() {
+        return !validOverrides().isEmpty();
     }
 
     int overrideCount() {
-        int count = 0;
-        for (Map.Entry<String, ?> e : sp.getAll().entrySet()) {
-            if (e.getKey().startsWith(APP_PREFIX)) count++;
-        }
-        return count;
+        return validOverrides().size();
     }
 
     void clearOverrides() {
         SharedPreferences.Editor edit = sp.edit();
         for (String key : sp.getAll().keySet()) {
-            if (key.startsWith(APP_PREFIX)) edit.remove(key);
+            if (key != null && key.startsWith(APP_PREFIX)) edit.remove(key);
         }
         edit.apply();
     }

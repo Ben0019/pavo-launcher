@@ -253,7 +253,11 @@ final class AutoPerfDevice {
         if (context == null) return;
         ForegroundApp.request(context);
         String pkg = ForegroundApp.read(context);
-        if (pkg == null || pkg.isEmpty()) return;
+        if (pkg == null || pkg.isEmpty()) {
+            foregroundPkg = "";
+            foregroundGame = false;
+            return;
+        }
         if (pkg.equals(foregroundPkg)) return;
         foregroundPkg = pkg;
         Boolean cached = gameCache.get(pkg);
@@ -405,9 +409,19 @@ final class AutoPerfDevice {
     }
 
     private void readBattery() {
-        String t = readLine("/sys/class/power_supply/battery/temp");
-        if (t == null) t = readLine("/sys/class/qcom-battery/temp");
-        batteryTemp = 0f;
+        String t = null;
+        String[] tempPaths = {
+                "/sys/class/power_supply/battery/temp",
+                "/sys/class/qcom-battery/temp"
+        };
+        for (String path : tempPaths) {
+            if (!new File(path).exists()) continue;
+            t = readLine(path);
+            if (t != null) break;
+        }
+        // Missing battery temperature must not look like 0 C (which disables
+        // the battery thermal emergency); use a mild ambient fail-safe.
+        batteryTemp = 30f;
         if (t != null) {
             try {
                 int raw = Integer.parseInt(t.trim());
@@ -437,9 +451,13 @@ final class AutoPerfDevice {
         if (ROOT_ONLY.contains(path)) return null;
         if (multiLine) {
             try (FileInputStream in = new FileInputStream(path)) {
+                java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
                 byte[] data = new byte[4096];
-                int n = in.read(data);
-                if (n > 0) return new String(data, 0, n, "UTF-8");
+                int n;
+                while ((n = in.read(data)) > 0 && buf.size() < 16384) {
+                    buf.write(data, 0, n);
+                }
+                if (buf.size() > 0) return new String(buf.toByteArray(), "UTF-8");
             } catch (Throwable ignored) {
                 ROOT_ONLY.add(path);
             }
@@ -459,6 +477,6 @@ final class AutoPerfDevice {
         if (direct != null) return direct;
         if (!PServer.available()) return null;
         String out = PerfTuner.Root.run("cat " + path + " 2>/dev/null");
-        return out == null || out.isEmpty() ? null : out.trim();
+        return out == null || out.isEmpty() || out.startsWith("cat:") ? null : out.trim();
     }
 }

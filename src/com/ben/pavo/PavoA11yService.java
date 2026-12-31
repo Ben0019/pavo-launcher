@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
@@ -32,7 +33,10 @@ import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -214,7 +218,11 @@ public final class PavoA11yService extends AccessibilityService {
 
     private AppDrawerOverlayView drawerOverlay;
     private WindowManager.LayoutParams drawerOverlayParams;
+    private WindowManager drawerOverlayWindowManager;
     private boolean drawerOpening;
+    private boolean drawerHiding;
+    private volatile boolean destroyed;
+    private volatile int drawerCaptureGeneration;
     private RecentsOverlayView recentsOverlay;
     private WindowManager.LayoutParams recentsOverlayParams;
     private BroadcastReceiver recentsReceiver;
@@ -266,6 +274,16 @@ public final class PavoA11yService extends AccessibilityService {
     private int drawerHatDir = -1;
     private long drawerHoldStartedAt;
     private int drawerHoldDir = -1;
+    private boolean drawerSelectDown;
+    private boolean drawerSelectLongFired;
+    private final Runnable drawerSelectLongPress = new Runnable() {
+        @Override
+        public void run() {
+            if (!drawerSelectDown || drawerOverlay == null) return;
+            drawerSelectLongFired = true;
+            drawerOverlay.onControllerLongSelect();
+        }
+    };
     private float perfMenuStickX;
     private float perfMenuStickY;
     private int perfMenuStickAxis;
@@ -305,10 +323,10 @@ public final class PavoA11yService extends AccessibilityService {
     private final Runnable drawerFastRepeat = new Runnable() {
         @Override
         public void run() {
-            if (!drawerOverlayVisible || drawerFastHeld < 0) return;
-            noteDrawerHold(drawerFastHeld);
+            if (!drawerOverlayVisible || drawerFastHeld < 2) return;
+            if (drawerOverlay == null) return;
             int steps = Math.abs(drawerFastY) > 0.60f ? 2 : 1;
-            moveFloatingDrawer(drawerFastHeld, steps);
+            drawerOverlay.onControllerScroll(drawerFastHeld == 2 ? -1 : 1, steps);
             main.postDelayed(this, 28L);
         }
     };
@@ -603,6 +621,10 @@ public final class PavoA11yService extends AccessibilityService {
         }
     }
 
+    private static final Object OVERLAY_LOCK = new Object();
+    /** Every overlay added through the trusted accessibility layer, keyed to its owner. */
+    private static final Map<View, WindowManager> ACCESSIBILITY_OVERLAYS = new HashMap<>();
+
     /**
      * Trusted overlays owned by the accessibility service are not blocked by apps that
      * hide non-system overlays, and are above application overlays.
@@ -616,6 +638,9 @@ public final class PavoA11yService extends AccessibilityService {
             lp.type = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY;
             lp.format = PixelFormat.TRANSLUCENT;
             wm.addView(view, lp);
+            synchronized (OVERLAY_LOCK) {
+                ACCESSIBILITY_OVERLAYS.put(view, wm);
+            }
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -623,17 +648,130 @@ public final class PavoA11yService extends AccessibilityService {
     }
 
     static void removeAccessibilityOverlay(View view) {
-        PavoA11yService s = instance;
-        if (s == null || view == null) return;
-        try {
-            WindowManager wm = (WindowManager) s.getSystemService(WINDOW_SERVICE);
-            if (wm != null) wm.removeView(view);
-        } catch (Throwable ignored) {
+        if (view == null) return;
+        WindowManager wm = null;
+        synchronized (OVERLAY_LOCK) {
+            wm = ACCESSIBILITY_OVERLAYS.remove(view);
         }
+        if (wm == null) {
+            PavoA11yService s = instance;
+            if (s != null) {
+                try {
+                    wm = (WindowManager) s.getSystemService(WINDOW_SERVICE);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (wm == null) {
+            try {
+                Context c = view.getContext();
+                if (c != null) wm = (WindowManager) c.getSystemService(WINDOW_SERVICE);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (wm == null) return;
+        try {
+            wm.removeView(view);
+        } catch (Throwable ignored) {
+            try {
+                wm.removeViewImmediate(view);
+            } catch (Throwable ignored2) {
+            }
+        }
+    }
+
+    /** Remove every tracked accessibility window independently of the static instance. */
+    private static void removeAllAccessibilityOverlays() {
+        Map<View, WindowManager> snapshot;
+        synchronized (OVERLAY_LOCK) {
+            snapshot = new HashMap<>(ACCESSIBILITY_OVERLAYS);
+            ACCESSIBILITY_OVERLAYS.clear();
+        }
+        boolean hadDrawer = false;
+        for (Map.Entry<View, WindowManager> entry : snapshot.entrySet()) {
+            View view = entry.getKey();
+            WindowManager wm = entry.getValue();
+            if (view == null) continue;
+            try {
+                if (wm != null) wm.removeView(view);
+            } catch (Throwable ignored) {
+                try {
+                    if (wm != null) wm.removeViewImmediate(view);
+                } catch (Throwable ignored2) {
+                }
+            }
+            if (view instanceof QuickPanelView) {
+                QuickPanelHost.onOverlayLost(view);
+            } else if (view instanceof AppDrawerOverlayView) {
+                hadDrawer = true;
+            }
+        }
+        if (hadDrawer) {
+            PavoInputService.onAccessibilityServiceLost();
+        }
+    }
+
+    /**
+     * Route raw controller events from PavoInputService to an accessibility-owned
+     * drawer when the latter is the active drawer surface.
+     */
+    static boolean handleAccessibilityDrawerRawKey(String key, boolean down,
+                                                   boolean up, boolean repeat) {
+        PavoA11yService s = instance;
+        if (s == null || s.drawerOverlay == null || !drawerOverlayVisible) return false;
+        return s.handleDrawerControllerKey(key, down, up, repeat);
+    }
+
+    static boolean handleAccessibilityDrawerRawAxis(int code, int value) {
+        PavoA11yService s = instance;
+        if (s == null || s.drawerOverlay == null || !drawerOverlayVisible) return false;
+        if (code == 16) {
+            s.drawerHatX = value;
+            s.updateDrawerHat();
+            return true;
+        }
+        if (code == 17) {
+            s.drawerHatY = value;
+            s.updateDrawerHat();
+            return true;
+        }
+        if (code == 5) {
+            float v = Math.max(-1f, Math.min(1f, value / 32767f));
+            s.drawerFastY = v;
+            s.updateDrawerFast();
+            return true;
+        }
+        if (code == 0 || code == 1) {
+            float v = Math.max(-1f, Math.min(1f, value / 32767f));
+            if (code == 0) s.drawerStickX = v;
+            else s.drawerStickY = v;
+            s.updateDrawerStick();
+            return true;
+        }
+        return false;
+    }
+
+    /** Close the accessibility-owned drawer from either service. */
+    static void dismissAccessibilityDrawer() {
+        final PavoA11yService s = instance;
+        if (s == null) return;
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                s.cancelPendingDrawerCapture();
+                s.hideDrawerOverlay();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else s.main.post(r);
     }
 
     /** Short press: open the drawer, close it, or close only its style card. */
     private void toggleDrawerOverlay() {
+        if (drawerOpening) {
+            cancelPendingDrawerCapture();
+            return;
+        }
         if (drawerOverlay != null) {
             if (drawerOverlay.isStyleVisible()) {
                 Haptics.key(drawerOverlay);
@@ -646,6 +784,18 @@ public final class PavoA11yService extends AccessibilityService {
         showDrawerOverlay(false);
     }
 
+    private void cancelPendingDrawerCapture() {
+        drawerCaptureGeneration++;
+        drawerOpening = false;
+    }
+
+    private void recycleBackdrop(Backdrop backdrop) {
+        if (backdrop != null && backdrop.bitmap != null
+                && !backdrop.bitmap.isRecycled()) {
+            try { backdrop.bitmap.recycle(); } catch (Throwable ignored) {}
+        }
+    }
+
     /** Long press: show the style card while the physical button is still held. */
     private void showDrawerStyleFromShortcut() {
         if (drawerOverlay != null) {
@@ -656,33 +806,57 @@ public final class PavoA11yService extends AccessibilityService {
     }
 
     private void showDrawerOverlay(final boolean showStyle) {
-        if (drawerOpening || drawerOverlay != null) return;
-        if (!Settings.canDrawOverlays(this)) {
-            LToast.makeText(this, "Allow Pavo to display over other apps first",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
+        if (destroyed || !connected || drawerOpening || drawerOverlay != null) return;
         WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         if (wm == null) return;
+        // Accessibility overlays are trusted and do not require the app-overlay
+        // permission; keep other modal surfaces mutually exclusive.
+        QuickPanelHost.dismiss();
+        PavoInputService.hideFloatingDrawerForModal();
+        final int gen = ++drawerCaptureGeneration;
         drawerOpening = true;
+        final Context app = getApplicationContext() != null
+                ? getApplicationContext() : this;
         // Capture a sharp sample before attaching the overlay, so the side
         // drawer card can run the real glass shader. The capture runs off the
-        // main thread and the overlay is shown as soon as it is ready.
+        // main thread with a cancellation token checked before attaching.
         new Thread(new Runnable() {
             @Override
             public void run() {
-                Backdrop backdrop = ScreenCaptureBackdrop.captureSharp(PavoA11yService.this);
-                if (backdrop == null) backdrop = BuiltInBackdrop.copy();
-                if (backdrop == null) backdrop = WallpaperBackdrop.captureSharp(PavoA11yService.this);
+                Backdrop backdrop = null;
+                try {
+                    if (gen == drawerCaptureGeneration && connected && !destroyed) {
+                        backdrop = ScreenCaptureBackdrop.captureSharp(app, 900L,
+                                new ScreenCaptureBackdrop.Cancel() {
+                                    @Override
+                                    public boolean cancelled() {
+                                        return destroyed || !connected
+                                                || gen != drawerCaptureGeneration;
+                                    }
+                                });
+                    }
+                    if (backdrop == null && gen == drawerCaptureGeneration
+                            && connected && !destroyed) {
+                        backdrop = WallpaperBackdrop.captureSharp(app);
+                    }
+                } catch (Throwable ignored) {
+                }
                 final Backdrop sampled = backdrop;
-                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                main.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (drawerOverlay == null) {
-                            showDrawerOverlayNow(showStyle, sampled);
-                        } else {
-                            drawerOpening = false;
+                        if (destroyed || !connected || gen != drawerCaptureGeneration) {
+                            recycleBackdrop(sampled);
+                            return;
                         }
+                        drawerOpening = false;
+                        if (drawerOverlay != null) {
+                            recycleBackdrop(sampled);
+                            return;
+                        }
+                        Backdrop finalBackdrop = sampled;
+                        if (finalBackdrop == null) finalBackdrop = BuiltInBackdrop.copy();
+                        showDrawerOverlayNow(showStyle, finalBackdrop);
                     }
                 });
             }
@@ -690,12 +864,19 @@ public final class PavoA11yService extends AccessibilityService {
     }
 
     private void showDrawerOverlayNow(final boolean showStyle, final Backdrop backdrop) {
-        if (drawerOverlay != null) return;
+        if (destroyed || !connected || drawerOverlay != null) {
+            recycleBackdrop(backdrop);
+            return;
+        }
         WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        if (wm == null) return;
+        if (wm == null) {
+            recycleBackdrop(backdrop);
+            return;
+        }
         PerformanceTunerActivity.onSidebarDrawerOpened();
 
-        AppDrawerOverlayView view = new AppDrawerOverlayView(uiContext,
+        Context drawerContext = uiContext != null ? uiContext : this;
+        final AppDrawerOverlayView view = new AppDrawerOverlayView(drawerContext,
                 new AppDrawerOverlayView.Listener() {
                     @Override
                     public void onDismiss() {
@@ -742,27 +923,38 @@ public final class PavoA11yService extends AccessibilityService {
             wm.addView(view, lp);
             drawerOverlay = view;
             drawerOverlayParams = lp;
+            drawerOverlayWindowManager = wm;
             drawerOverlayVisible = true;
+            drawerOpening = false;
             PavoInputService.setAccessibilityDrawerOpen(this, true);
             ControllerRemapManager.setDrawerL3R3Blocked(this, true);
             TouchMapService.notifyModalOverlayChanged();
             setDrawerMotionEvents(true);
             resetDrawerNav();
-            drawerOverlay.post(new Runnable() {
+            view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(View v) {
+                }
+
+                @Override
+                public void onViewDetachedFromWindow(View v) {
+                    if (!drawerHiding && drawerOverlay == v) hideDrawerOverlay();
+                }
+            });
+            view.post(new Runnable() {
                 @Override
                 public void run() {
-                    if (drawerOverlay != null) {
-                        if (drawerMapperMode) drawerOverlay.requestFocus();
-                        drawerOverlay.resetControllerFocus();
-                        drawerOverlay.ensureControllerSelection();
-                    }
+                    if (drawerOverlay != view || destroyed) return;
+                    if (drawerMapperMode) view.requestFocus();
+                    view.resetControllerFocus();
+                    view.ensureControllerSelection();
                 }
             });
             if (showStyle) {
-                drawerOverlay.post(new Runnable() {
+                view.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (drawerOverlay != null) drawerOverlay.showStyleOverlay();
+                        if (drawerOverlay == view) view.showStyleOverlay();
                     }
                 });
             }
@@ -770,7 +962,10 @@ public final class PavoA11yService extends AccessibilityService {
             drawerOpening = false;
             drawerOverlay = null;
             drawerOverlayParams = null;
+            drawerOverlayWindowManager = null;
             drawerOverlayVisible = false;
+            view.setScreenBackdrop(null);
+            recycleBackdrop(backdrop);
             setDrawerMotionEvents(false);
             resetDrawerNav();
             LToast.makeText(this, "Could not open the floating app drawer",
@@ -782,55 +977,84 @@ public final class PavoA11yService extends AccessibilityService {
      * The drawer starts non-focusable so it never pauses or switches the foreground app.
      * Search temporarily makes the accessibility overlay focusable so the IME can attach.
      */
-    /**
-     * The drawer starts non-focusable so it never pauses or switches the foreground app.
-     * Search temporarily makes the accessibility overlay focusable so the IME can attach.
-     */
-    private void setDrawerFocusable(boolean focus) {
-        if (drawerOverlay == null || drawerOverlayParams == null) return;
+    private void setDrawerFocusable(final boolean focus) {
+        if (drawerOverlay == null || drawerOverlayParams == null || destroyed) return;
+        final AppDrawerOverlayView view = drawerOverlay;
         if (drawerMapperMode || focus) {
             drawerOverlayParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         } else {
             drawerOverlayParams.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         }
-        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        WindowManager wm = drawerOverlayWindowManager;
+        if (wm == null) wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         if (wm != null) {
             try {
-                wm.updateViewLayout(drawerOverlay, drawerOverlayParams);
+                wm.updateViewLayout(view, drawerOverlayParams);
             } catch (Throwable ignored) {
             }
         }
-        drawerOverlay.post(new Runnable() {
+        view.post(new Runnable() {
             @Override
             public void run() {
-                if (drawerOverlay == null) return;
-                if (focus) drawerOverlay.focusSearchField();
-                else if (drawerMapperMode) drawerOverlay.requestFocus();
+                if (drawerOverlay != view || destroyed) return;
+                if (focus) view.focusSearchField();
+                else if (drawerMapperMode) view.requestFocus();
             }
         });
     }
 
     private void hideDrawerOverlay() {
+        cancelPendingDrawerCapture();
+        if (drawerHiding) return;
         AppDrawerOverlayView view = drawerOverlay;
-        drawerOverlay = null;
-        drawerOpening = false;
-        drawerOverlayParams = null;
-        drawerOverlayVisible = false;
+        WindowManager wm = drawerOverlayWindowManager;
+        if (view == null) {
+            drawerOpening = false;
+            drawerOverlayParams = null;
+            drawerOverlayWindowManager = null;
+            if (drawerOverlayVisible) {
+                drawerOverlayVisible = false;
+                PavoInputService.setAccessibilityDrawerOpen(this, false);
+                ControllerRemapManager.setDrawerL3R3Blocked(this, false);
+                TouchMapService.notifyModalOverlayChanged();
+                drawerMapperMode = false;
+                setDrawerMotionEvents(false);
+                resetDrawerNav();
+            }
+            return;
+        }
+        drawerHiding = true;
+        try {
+            try {
+                view.dismissKeyboard();
+            } catch (Throwable ignored) {
+            }
+            WindowManager remover = wm != null ? wm
+                    : (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (remover != null) {
+                try {
+                    remover.removeView(view);
+                } catch (Throwable ignored) {
+                    try {
+                        remover.removeViewImmediate(view);
+                    } catch (Throwable ignored2) {
+                    }
+                }
+            }
+        } finally {
+            if (drawerOverlay == view) drawerOverlay = null;
+            drawerOverlayParams = null;
+            drawerOverlayWindowManager = null;
+            drawerOverlayVisible = false;
+            drawerOpening = false;
+            drawerHiding = false;
+        }
         PavoInputService.setAccessibilityDrawerOpen(this, false);
         ControllerRemapManager.setDrawerL3R3Blocked(this, false);
         TouchMapService.notifyModalOverlayChanged();
         drawerMapperMode = false;
         setDrawerMotionEvents(false);
         resetDrawerNav();
-        if (view == null) return;
-        view.dismissKeyboard();
-        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        if (wm != null) {
-            try {
-                wm.removeView(view);
-            } catch (Throwable ignored) {
-            }
-        }
     }
 
     private long lastRemapWatchdogAt;
@@ -985,6 +1209,16 @@ public final class PavoA11yService extends AccessibilityService {
                     triggerRgbWake();
                 } else if (android.content.Intent.ACTION_SCREEN_OFF.equals(action)) {
                     RgbService.onScreenOff();
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            cancelPendingDrawerCapture();
+                            hideDrawerOverlay();
+                            hideRecentsOverlay();
+                            if (QuickPanelHost.isVisible()) QuickPanelHost.dismiss();
+                            PavoInputService.onScreenOff();
+                        }
+                    });
                 }
             }
         };
@@ -1008,9 +1242,22 @@ public final class PavoA11yService extends AccessibilityService {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (drawerOverlay != null) {
+            try {
+                drawerOverlay.dispatchConfigurationChanged(newConfig);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (QuickPanelHost.isVisible()) QuickPanelHost.dismiss();
+    }
+
+    @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        destroyed = false;
         connected = true;
         uiContext = Ui.adaptiveContext(this);
         new Thread(new Runnable() {
@@ -1018,17 +1265,28 @@ public final class PavoA11yService extends AccessibilityService {
                 AudioEq.apply(getApplicationContext());
             }
         }, "pavo-eq").start();
-        // Host the fan loop here: an accessibility binding keeps the process
-        // alive without a foreground service or a persistent notification.
-        Prefs fanPrefs = new Prefs(this);
-        int fanMode = fanPrefs.fanAppMode();
-        if (fanPrefs.autoPerfEnabled()) {
-            AutoPerfService.start(this);
-        } else if (FanProfile.isLoopMode(fanPrefs, fanMode)) {
-            FanControl.start(this);
-        }
+        // Host the fan loop and tuner services here: an accessibility binding
+        // keeps the process alive without a foreground service or a persistent
+        // notification. Reconcile saved Auto/tuner state on connect.
         ServiceNotifications.cancelPersistent(this);
         RgbService.dropForegroundRow();
+        try {
+            if (new Prefs(this).autoPerfEnabled()) AutoPerfService.start(this);
+        } catch (Throwable ignored) {
+        }
+        final Context hostApp = getApplicationContext();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    TuneControl.reconcile(hostApp);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    FanControl.reconcile(hostApp);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "pavo-a11y-reconcile").start();
         registerScreenOn();
         registerAudioPlayback();
         startWatchdog();
@@ -1113,6 +1371,27 @@ public final class PavoA11yService extends AccessibilityService {
         // the editor so the outline can show them.
         if (visual != null && (raw == 102 || raw == 158)) return true;
 
+        // The drawer window is normally non-focusable so it never steals focus
+        // from the running game; intercept Back/Home at the accessibility layer
+        // so those system keys still dismiss it.
+        if (drawerOverlayVisible || PavoInputService.isFloatingDrawerVisible()) {
+            int keyCode = event.getKeyCode();
+            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_HOME) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN
+                        && event.getRepeatCount() == 0) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            cancelPendingDrawerCapture();
+                            if (drawerOverlay != null) hideDrawerOverlay();
+                            PavoInputService.dismissFloatingDrawerForSystemKey();
+                        }
+                    });
+                }
+                return true;
+            }
+        }
+
         if (raw == 306 || raw == 309) {
             String key = RootlessUinput.linuxLabel(raw);
             if (key != null && new Prefs(this).isControllerShortcut(key)) {
@@ -1132,6 +1411,7 @@ public final class PavoA11yService extends AccessibilityService {
         // The PServer input service reads analogue axes from the native socket.
         if (PavoInputService.isActive()) return;
         if (event == null || !drawerOverlayVisible || controllerRunning) return;
+        if (drawerOverlay != null && drawerMapperMode) return;
         int source = event.getSource();
         if ((source & InputDevice.SOURCE_JOYSTICK) == 0
                 && (source & InputDevice.SOURCE_GAMEPAD) == 0) return;
@@ -1171,7 +1451,9 @@ public final class PavoA11yService extends AccessibilityService {
     private void handleRootlessShortcut(int raw, boolean down, boolean up, boolean repeat) {
         String key = RootlessUinput.linuxLabel(raw);
         if (key == null) return;
-        if (drawerOverlayVisible && handleDrawerControllerKey(key, down, up, repeat)) return;
+        if (drawerOverlayVisible && !PavoInputService.isActive()
+                && !(drawerOverlay != null && drawerMapperMode)
+                && handleDrawerControllerKey(key, down, up, repeat)) return;
         Prefs prefs = new Prefs(this);
         if (PerfLogActivity.isVisible()) {
             String perfLogMapped = prefs.perfLogControllerRaw();
@@ -1290,7 +1572,9 @@ public final class PavoA11yService extends AccessibilityService {
     public boolean onUnbind(android.content.Intent intent) {
         stopWatchdog(false);
         stopControllerListener();
+        cancelPendingDrawerCapture();
         hideDrawerOverlay();
+        removeAllAccessibilityOverlays();
         hideRecentsOverlay();
         if (recentsReceiver != null) {
             try { unregisterReceiver(recentsReceiver); } catch (Throwable ignored) {}
@@ -1304,8 +1588,19 @@ public final class PavoA11yService extends AccessibilityService {
         drawerMappedDown = null;
         drawerLongFired = false;
         keyHandler.removeCallbacks(drawerLongPress);
+        boolean wasConnected = connected;
         connected = false;
-        FanControl.fallback(this);
+        PavoInputService.setAccessibilityDrawerOpen(this, false);
+        if (wasConnected) {
+            try {
+                ServiceNotifications.onAccessibilityDisconnected(this);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            FanControl.fallback(this);
+        } catch (Throwable ignored) {
+        }
         unregisterScreenOn();
         unregisterAudioPlayback();
         instance = null;
@@ -1318,9 +1613,12 @@ public final class PavoA11yService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         stopWatchdog(true);
         stopControllerListener();
+        cancelPendingDrawerCapture();
         hideDrawerOverlay();
+        removeAllAccessibilityOverlays();
         QuickPanelHost.dismiss();
         QuickPanelEdgeHandle.detach();
         keyHandler.removeCallbacksAndMessages(null);
@@ -1329,8 +1627,19 @@ public final class PavoA11yService extends AccessibilityService {
         drawerMappedDown = null;
         drawerLongFired = false;
         keyHandler.removeCallbacks(drawerLongPress);
+        boolean wasConnected = connected;
         connected = false;
-        FanControl.fallback(this);
+        PavoInputService.setAccessibilityDrawerOpen(this, false);
+        if (wasConnected) {
+            try {
+                ServiceNotifications.onAccessibilityDisconnected(this);
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            FanControl.fallback(this);
+        } catch (Throwable ignored) {
+        }
         unregisterScreenOn();
         unregisterAudioPlayback();
         instance = null;
@@ -1503,7 +1812,8 @@ public final class PavoA11yService extends AccessibilityService {
                     String prefix = target == CAPTURE_DRAWER ? "App drawer shortcut: "
                             : target == CAPTURE_PERFLOG ? "Perf Log popup shortcut: "
                             : "Controller shortcut: ";
-                    LToast.makeText(PavoA11yService.this, prefix + label,
+                    LToast.makeText(PavoA11yService.this,
+                            Loc.s(PavoA11yService.this, prefix) + label,
                             Toast.LENGTH_SHORT).show();
                 }
             });
@@ -1515,7 +1825,8 @@ public final class PavoA11yService extends AccessibilityService {
             return;
         }
 
-        if (drawerOverlayVisible
+        if (drawerOverlayVisible && !PavoInputService.isActive()
+                && !(drawerOverlay != null && drawerMapperMode)
                 && handleDrawerControllerKey(key, down, up, repeat)) {
             return;
         }
@@ -1655,12 +1966,24 @@ public final class PavoA11yService extends AccessibilityService {
         }
         if (select) {
             if (down && !repeat) {
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (drawerOverlay != null) drawerOverlay.onControllerSelect();
-                    }
-                });
+                drawerSelectDown = true;
+                drawerSelectLongFired = false;
+                main.removeCallbacks(drawerSelectLongPress);
+                main.postDelayed(drawerSelectLongPress,
+                        ViewConfiguration.getLongPressTimeout());
+            } else if (up) {
+                main.removeCallbacks(drawerSelectLongPress);
+                final boolean longFired = drawerSelectLongFired;
+                drawerSelectDown = false;
+                drawerSelectLongFired = false;
+                if (!longFired) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (drawerOverlay != null) drawerOverlay.onControllerSelect();
+                        }
+                    });
+                }
             }
             return true;
         }
@@ -1680,6 +2003,8 @@ public final class PavoA11yService extends AccessibilityService {
 
     private void parseAbsLine(String line) {
         if (!drawerOverlayVisible) return;
+        if (PavoInputService.isActive()
+                || (drawerOverlay != null && drawerMapperMode)) return;
         String[] p = line.trim().split("\\s+");
         int at = -1;
         for (int i = 0; i < p.length; i++) {
@@ -1910,7 +2235,7 @@ public final class PavoA11yService extends AccessibilityService {
 
     private void updateDrawerFast() {
         if (!drawerOverlayVisible) return;
-        if (Math.abs(drawerFastY) < 0.25f) {
+        if (Math.abs(drawerFastY) < 0.30f) {
             drawerFastHeld = -1;
             main.removeCallbacks(drawerFastRepeat);
             return;
@@ -1918,8 +2243,9 @@ public final class PavoA11yService extends AccessibilityService {
         int dir = drawerFastY < 0f ? 2 : 3;
         if (dir != drawerFastHeld) {
             drawerFastHeld = dir;
-            noteDrawerHold(dir);
-            moveFloatingDrawer(dir, 1);
+            if (drawerOverlay != null) {
+                drawerOverlay.onControllerScroll(dir == 2 ? -1 : 1, 1);
+            }
             main.removeCallbacks(drawerFastRepeat);
             main.postDelayed(drawerFastRepeat, 70L);
         }
@@ -1951,6 +2277,9 @@ public final class PavoA11yService extends AccessibilityService {
         resetDrawerStick();
         drawerHoldDir = -1;
         drawerHoldStartedAt = 0L;
+        main.removeCallbacks(drawerSelectLongPress);
+        drawerSelectDown = false;
+        drawerSelectLongFired = false;
     }
 
     private void clearDrawerHoldIfIdle() {

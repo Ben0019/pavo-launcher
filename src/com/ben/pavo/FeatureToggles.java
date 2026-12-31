@@ -1,6 +1,7 @@
 package com.ben.pavo;
 
 import android.content.Context;
+import android.provider.Settings;
 
 /**
  * The optional services and overlays Pavo can run. A fresh install leaves every
@@ -64,27 +65,9 @@ final class FeatureToggles {
             case TUNER: {
                 prefs.setTunerServicesEnabled(on);
                 if (on) {
-                    prefs.setPerfHoldEnabled(true);
                     startTuning(app);
                 } else {
-                    PerfTuneService.disable(app);
-                    PerAppTuneService.disable(app);
-                    final Context appCtx = app;
-                    new Thread(new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                Thread.sleep(300L);
-                            } catch (InterruptedException ignored) {
-                                Thread.currentThread().interrupt();
-                                return;
-                            }
-                            if (!PerfTuneService.isRunning()
-                                    && !ExternalTuner.ownsClocks(appCtx)) {
-                                PerfTuner.releaseClocksToSystem(appCtx);
-                            }
-                        }
-                    }, "pavo-untune").start();
+                    stopTuning(app);
                 }
                 if (onComplete != null) onComplete.run();
                 break;
@@ -92,11 +75,9 @@ final class FeatureToggles {
             case FAN: {
                 prefs.setFanControlEnabled(on);
                 if (on) {
-                    // Untouched STOCK stays system-controlled; a saved STOCK edit
-                    // opts into Pavo's curve loop.
-                    prefs.setFanAppMode(PerfTuner.FAN_SMART);
-                    if (prefs.hasFanStockCurve()) FanControl.start(app);
-                    else FanControl.handBack(app);
+                    // Preserve the user's saved fan mode and per-app profiles;
+                    // reconcile starts whatever is now active.
+                    FanControl.reconcile(app);
                 } else {
                     FanControl.release(app);
                 }
@@ -128,12 +109,14 @@ final class FeatureToggles {
                 break;
             }
             case SEPARATION: {
+                final boolean hadAuto = store.autoSeparation();
+                final boolean hadLimit = store.limitEnabled();
                 if (on) {
                     // Manual separation takes over from automatic rules. Let a
                     // running guard observe no active rule and stop itself
                     // without releasing this manual request.
-                    if (store.autoSeparation()) store.setAutoSeparation(false);
-                    if (store.limitEnabled()) store.setLimitEnabled(false);
+                    if (hadAuto) store.setAutoSeparation(false);
+                    if (hadLimit) store.setLimitEnabled(false);
                 }
                 store.setSeparated(on);
                 DeviceHealthController.requestSeparation(app, on,
@@ -141,6 +124,13 @@ final class FeatureToggles {
                             @Override public void onResult(DeviceHealthController.Result r) {
                                 if (!r.ok) {
                                     store.setSeparated(!on);
+                                    if (on) {
+                                        if (hadAuto) store.setAutoSeparation(true);
+                                        if (hadLimit) store.setLimitEnabled(true);
+                                        if (hadAuto || hadLimit) {
+                                            BatteryGuardService.armIfNeeded(app);
+                                        }
+                                    }
                                     LToast.makeText(app, r.message,
                                             android.widget.Toast.LENGTH_LONG).show();
                                 }
@@ -162,16 +152,39 @@ final class FeatureToggles {
                 break;
             }
             case HUD: {
-                prefs.setPerfOverlay(on);
-                if (on) PerfOverlayService.start(app);
-                else PerfOverlayService.stop(app);
+                if (on && !Settings.canDrawOverlays(app)) {
+                    LToast.makeText(app,
+                            "Allow Pavo to display over other apps first",
+                            android.widget.Toast.LENGTH_LONG).show();
+                } else {
+                    prefs.setPerfOverlay(on);
+                    if (on) PerfOverlayService.start(app);
+                    else PerfOverlayService.stop(app);
+                }
                 if (onComplete != null) onComplete.run();
                 break;
             }
             case DRAWER: {
-                prefs.setDrawerControllerRaw(on ? Prefs.DRAWER_SHORTCUT : "");
-                if (on && PavoInputService.shouldRun(app)) {
-                    PavoInputService.ensureStarted(app);
+                if (on) {
+                    String key = Prefs.DRAWER_SHORTCUT;
+                    if (key.equals(prefs.perfControllerRaw())) {
+                        prefs.setPerfControllerRaw("");
+                    }
+                    if (key.equals(prefs.perfLogControllerRaw())) {
+                        prefs.setPerfLogControllerRaw("");
+                    }
+                    if (key.equals(prefs.quickControllerRaw())) {
+                        prefs.setQuickControllerRaw("");
+                    }
+                    if (key.equals(prefs.recentsShortRaw())) {
+                        prefs.setRecentsShortRaw("");
+                    }
+                    prefs.setDrawerControllerRaw(key);
+                    if (PavoInputService.shouldRun(app)) {
+                        PavoInputService.ensureStarted(app);
+                    }
+                } else {
+                    prefs.setDrawerControllerRaw("");
                 }
                 if (onComplete != null) onComplete.run();
                 break;
@@ -182,22 +195,58 @@ final class FeatureToggles {
         }
     }
 
-    /** Balanced clocks are written off the main thread; they retry until PServer answers. */
+    /**
+     * Reconciles the tuner off the main thread: seeds Balanced only when no
+     * saved config exists and the user opted in, then lets TuneControl restore
+     * the saved profile, per-app overrides and HOLD preference. Auto and
+     * external tuners always win.
+     */
     private static void startTuning(final Context app) {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                Defaults.applyTuning(app);
-                Prefs prefs = new Prefs(app);
-                TuneConfig cfg = new TuneStore(app).global();
-                if (cfg != null && !PerfProfiles.STOCK.equals(cfg.profile)) {
-                    prefs.setTuneTargets(cfg.p0Max, cfg.p0Min, cfg.p0Gov,
-                            cfg.p6Max, cfg.p6Min, cfg.p6Gov, cfg.gpuMax, cfg.gpuMin);
+                try {
+                    Prefs prefs = new Prefs(app);
+                    if (prefs.autoPerfEnabled()) {
+                        TuneControl.reconcile(app);
+                        return;
+                    }
+                    if (new TuneStore(app).global() == null) {
+                        Defaults.applyTuning(app);
+                    }
+                    TuneControl.reconcile(app);
+                } catch (Throwable ignored) {
                 }
-                if (prefs.perfHoldEnabled()) PerfTuneService.start(app);
-                if (new TuneStore(app).hasOverrides()) PerAppTuneService.start(app);
             }
         }, "pavo-feature-tuner").start();
+    }
+
+    /** Stops tuner services, waits for their last write, then releases safely. */
+    private static void stopTuning(final Context app) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    PerfTuneService.disable(app);
+                    PerAppTuneService.disable(app);
+                    long deadline = android.os.SystemClock.uptimeMillis() + 3000L;
+                    while ((PerfTuneService.isRunning() || PerAppTuneService.isRunning())
+                            && android.os.SystemClock.uptimeMillis() < deadline) {
+                        try {
+                            Thread.sleep(20L);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    // Reconcile with the current switches: when still off this
+                    // clears targets and releases clocks through TuneControl;
+                    // Auto and external owners are never overwritten.
+                    TuneControl.reconcile(app);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "pavo-untune").start();
     }
 
 }

@@ -34,6 +34,7 @@ public final class PerAppTuneService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private boolean tickInFlight;
+    private volatile boolean destroyed;
     private boolean nodesPrepared;
     private boolean lastApplyOk;
     private boolean stockReleased;
@@ -94,6 +95,7 @@ public final class PerAppTuneService extends Service {
     public void onCreate() {
         super.onCreate();
         running = true;
+        destroyed = false;
         store = new TuneStore(this);
         prefs = new Prefs(this);
         createChannel();
@@ -118,16 +120,12 @@ public final class PerAppTuneService extends Service {
                 startForeground(NOTIFICATION_ID, notification("Global tuner settings"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
-            stopSelf();
+            stopAndRestoreGlobal();
             return START_NOT_STICKY;
         }
         if (ServiceNotifications.needsForeground(intent)) {
             startForeground(NOTIFICATION_ID, notification("Watching foreground apps"));
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
-        }
-        if (tunerVisible) return START_STICKY;
-        if (intent != null && ACTION_REFRESH.equals(intent.getAction())) {
-            lastAppliedKey = "";
         }
         schedule(0L);
         return START_STICKY;
@@ -136,6 +134,7 @@ public final class PerAppTuneService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        destroyed = true;
         main.removeCallbacksAndMessages(null);
         io.shutdownNow();
         super.onDestroy();
@@ -159,13 +158,19 @@ public final class PerAppTuneService extends Service {
             io.execute(new Runnable() {
                 @Override
                 public void run() {
-                    boolean stop = processOnce();
+                    boolean stop;
+                    try {
+                        stop = processOnce();
+                    } catch (Throwable t) {
+                        stop = false;
+                    }
+                    final boolean shouldStop = stop;
                     main.post(new Runnable() {
                         @Override
                         public void run() {
                             tickInFlight = false;
-                            if (!running) return;
-                            if (stop) stopSelf();
+                            if (!running || destroyed) return;
+                            if (shouldStop) stopSelf();
                             else schedule(POLL_MS);
                         }
                     });
@@ -176,30 +181,36 @@ public final class PerAppTuneService extends Service {
 
     /** @return true when the service should stop. */
     private boolean processOnce() {
+        if (destroyed) return true;
         if (!prefs.tunerServicesEnabled() || prefs.autoPerfEnabled()) return true;
         if (!store.hasOverrides()) {
-            applyGlobalOnce();
+            stopAndRestoreGlobal();
             return true;
         }
-        if (tunerVisible) return false;
         if (ExternalTuner.ownsClocks(this)) {
             // Re-apply in full once the game hands the clocks back.
             lastAppliedKey = "";
+            stockReleased = false;
+            lastApplyOk = false;
             return false;
         }
 
         String pkg = foregroundPackage();
+        TuneConfig override = pkg == null ? null : store.app(pkg);
         TuneConfig config;
         String label;
-        if (pkg != null && store.app(pkg) != null) {
-            config = store.app(pkg);
+        String contextKey;
+        if (override != null) {
+            config = override;
             label = pkg;
+            contextKey = "app:" + pkg;
         } else {
             config = globalConfig();
             label = "Global tuner settings";
+            contextKey = "global";
         }
         if (config == null) return false;
-        String key = pkg + "|" + config.encode();
+        String key = contextKey + "|" + config.encode();
         boolean full = !key.equals(lastAppliedKey) || !lastApplyOk;
         lastApplyOk = applyConfig(config, full);
         if (lastApplyOk) lastAppliedKey = key;
@@ -210,25 +221,25 @@ public final class PerAppTuneService extends Service {
     private TuneConfig globalConfig() {
         TuneConfig g = store.global();
         if (g != null) return g;
+        if (prefs.autoPerfEnabled()) return null;
         if (!PerfTuner.prepare()) return null;
         return store.globalOrInit(PerfTuner.readState(this), prefs);
-    }
-
-    private void applyGlobalOnce() {
-        TuneConfig global = globalConfig();
-        if (global == null) return;
-        if (!tunerVisible) applyConfig(global, true);
     }
 
     private void stopAndRestoreGlobal() {
         io.execute(new Runnable() {
             @Override
             public void run() {
-                applyGlobalOnce();
+                if (!destroyed && prefs.tunerServicesEnabled()
+                        && !prefs.autoPerfEnabled()
+                        && !ExternalTuner.ownsClocks(PerAppTuneService.this)
+                        && !store.hasOverrides()) {
+                    TuneControl.reconcile(PerAppTuneService.this);
+                }
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        stopSelf();
+                        if (!destroyed) stopSelf();
                     }
                 });
             }
@@ -242,35 +253,27 @@ public final class PerAppTuneService extends Service {
     }
 
     private String normalize(String pkg) {
-        if (pkg == null || pkg.isEmpty()) return null;
-        if (pkg.equals(getPackageName())) return null;
-        if (pkg.equals("com.android.systemui")) return null;
-        if (pkg.equals("com.odin.gameassistant")) return null;
-        if (pkg.equals("com.android.launcher3")) return null;
-        if (pkg.equals("com.odin.odinlauncher")) return null;
-        if (pkg.equals("android")) return null;
-        return pkg;
+        return FanProfile.normalizeForegroundPackage(this, pkg);
     }
 
     private boolean applyConfig(TuneConfig config, boolean full) {
-        if (config == null) return false;
+        if (destroyed || config == null) return false;
         if (PerfProfiles.STOCK.equals(config.profile)) {
             if (!stockReleased) {
                 stockReleased = true;
                 if (!nodesPrepared && PerfTuner.prepare()) nodesPrepared = true;
-                // Stop the clock hold before releasing, otherwise its next tick
-                // immediately re-applies the previous caps over the stock state.
-                prefs.clearTuneTargets();
+                // Temporarily stop the hold while this app is foreground, but do
+                // not destroy the saved global targets/hold preference.
                 PerfTuneService.disable(this);
                 for (int i = 0; i < 20 && PerfTuneService.isRunning(); i++) {
                     try {
                         Thread.sleep(25L);
                     } catch (InterruptedException ignored) {
                         Thread.currentThread().interrupt();
-                        return true;
+                        return false;
                     }
                 }
-                if (!ExternalTuner.ownsClocks(this)) {
+                if (!destroyed && !ExternalTuner.ownsClocks(this)) {
                     PerfTuner.releaseClocksToSystem(this);
                 }
             }
@@ -278,32 +281,40 @@ public final class PerAppTuneService extends Service {
         }
         stockReleased = false;
         if (!nodesPrepared) {
-            if (!PerfTuner.prepare()) {
-                return false;
-            }
+            if (!PerfTuner.prepare()) return false;
             nodesPrepared = true;
         } else if (!PerfTuner.Root.ensure()) {
             return false;
         }
-        float[] temps = PerfTuner.temperatures();
+        if (destroyed) return false;
+        float[] temps = PerfTuner.readTemperaturesRaw();
         float limit = prefs.perfHoldLimitC();
         if (limit <= 0f) limit = THERMAL_LIMIT_C;
-        // Junctions sit at 80-95 C while gaming, so the old 72 C cut-off meant
-        // per-app profiles never applied exactly when they were needed.
-        if (Math.max(temps[0], temps[1]) >= limit) {
-            return false;
-        }
+        if (Math.max(temps[0], temps[1]) >= limit) return false;
         PerfTuner.State state = PerfTuner.readStateForHold(this);
-        if (state.efficiency == null || state.performance == null || state.gpu == null) {
+        if (state == null || state.efficiency == null || state.performance == null
+                || state.gpu == null
+                || state.efficiency.freqs.length == 0
+                || state.performance.freqs.length == 0
+                || state.gpu.freqs.length == 0) {
             return false;
         }
-        if (full) {
-            config.apply(this, state);
-        } else {
-            PerfTuner.setCpu(state.efficiency, config.p0Max, config.p0Min, config.p0Gov);
-            PerfTuner.setCpu(state.performance, config.p6Max, config.p6Min, config.p6Gov);
-            PerfTuner.setGpu(state.gpu, config.gpuMax, config.gpuMin);
+        if (!config.normalizeForState(state)) return false;
+        boolean holdRunning = prefs.perfHoldEnabled() && PerfTuneService.isRunning();
+        boolean drifted = PerfTuner.capsDrifted(state.efficiency,
+                config.p0Max, config.p0Min, config.p0Gov)
+                || PerfTuner.capsDrifted(state.performance,
+                config.p6Max, config.p6Min, config.p6Gov)
+                || PerfTuner.gpuCapsDrifted(state.gpu, config.gpuMax, config.gpuMin);
+        // Same profile and no vendor lift: do not rewrite every poll. When HOLD
+        // is already running it owns the per-second cap adjustments.
+        if (!full && (!drifted || holdRunning)) return true;
+        if (destroyed) return false;
+        boolean ok;
+        synchronized (PerfTuner.CLOCK_LOCK) {
+            ok = config.apply(this, state);
         }
+        if (!ok || destroyed) return false;
         if (prefs.perfHoldEnabled()) {
             prefs.setTuneTargets(config.p0Max, config.p0Min, config.p0Gov,
                     config.p6Max, config.p6Min, config.p6Gov,
@@ -344,8 +355,9 @@ public final class PerAppTuneService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel channel = new NotificationChannel(CHANNEL,
-                "Per-app performance", NotificationManager.IMPORTANCE_MIN);
-        channel.setDescription("Applies each app's tuner configuration when it comes forward");
+                Loc.s(this, "Per-app performance"), NotificationManager.IMPORTANCE_MIN);
+        channel.setDescription(Loc.s(this,
+                "Applies each app's tuner configuration when it comes forward"));
         channel.setShowBadge(false);
         channel.setSound(null, null);
         nm.createNotificationChannel(channel);

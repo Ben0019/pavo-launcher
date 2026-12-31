@@ -2,7 +2,6 @@ package com.ben.pavo;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -13,6 +12,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -28,8 +28,8 @@ final class FanCurveView extends View {
         void onHoldReleased();
     }
 
-    private static final int ACCENT = 0xFF8BE9FF;
-    private static final int MUTED = 0x88FFFFFF;
+    private final int accent;
+    private static final int MUTED = 0xB3FFFFFF;
 
     private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint axis = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -48,8 +48,10 @@ final class FanCurveView extends View {
     private final Paint bubbleLink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF plot = new RectF();
     private final RectF bubble = new RectF();
-    private final Path path = new Path();
     private final Path fill = new Path();
+
+    private final String[] tempLabels = new String[71];
+    private final String[] dutyLabels = new String[101];
 
     private final List<int[]> points = new ArrayList<>();
     private String curve = FanCurve.DEFAULT;
@@ -76,11 +78,20 @@ final class FanCurveView extends View {
     private float touchX;
     private float touchY;
     private boolean touching;
+    private final int touchSlop;
+    private final float baseTextSize;
+    private final float bubbleTextSize;
+    private final String rpmUnit;
     private static final long POINT_LONG_PRESS_MS = 1200L;
     private static final float DRAG_SLOP_DP = 18f;
 
     FanCurveView(Context c) {
         super(c);
+        accent = ThemeColors.accent();
+        touchSlop = ViewConfiguration.get(c).getScaledTouchSlop();
+        baseTextSize = Ui.dpf(c, 8.5f);
+        bubbleTextSize = Ui.dpf(c, 9.5f);
+        rpmUnit = Loc.s(c, "RPM");
         grid.setColor(0x22FFFFFF);
         axis.setStyle(Paint.Style.STROKE);
         axis.setStrokeWidth(Ui.dpf(c, 1.2f));
@@ -88,14 +99,14 @@ final class FanCurveView extends View {
         curvePaint.setStyle(Paint.Style.STROKE);
         curvePaint.setStrokeWidth(Ui.dpf(c, 2.5f));
         curvePaint.setStrokeCap(Paint.Cap.ROUND);
-        curvePaint.setColor(ACCENT);
-        curveFill.setColor(0x228BE9FF);
+        curvePaint.setColor(accent);
+        curveFill.setColor(HeatColor.withAlpha(accent, 0x22));
         pointPaint.setStyle(Paint.Style.STROKE);
         pointPaint.setStrokeWidth(Ui.dpf(c, 2f));
-        pointPaint.setColor(ACCENT);
+        pointPaint.setColor(accent);
         pointFill.setColor(0xFF0B0E14);
         textPaint.setColor(MUTED);
-        textPaint.setTextSize(Ui.dpf(c, 7.2f));
+        textPaint.setTextSize(baseTextSize);
         livePaint.setStyle(Paint.Style.STROKE);
         livePaint.setStrokeWidth(Ui.dpf(c, 1f));
         livePaint.setColor(0x66FFFFFF);
@@ -111,18 +122,25 @@ final class FanCurveView extends View {
         targetDot.setColor(0xFF4DD0E1);
         focusPaint.setStyle(Paint.Style.STROKE);
         focusPaint.setStrokeWidth(Ui.dpf(c, 2f));
-        focusPaint.setColor(ACCENT);
+        focusPaint.setColor(accent);
         bubbleFill.setStyle(Paint.Style.FILL);
         bubbleFill.setColor(0xE60B0E14);
         bubbleStroke.setStyle(Paint.Style.STROKE);
         bubbleStroke.setStrokeWidth(Ui.dpf(c, 1f));
-        bubbleStroke.setColor(0x99FFFFFF);
+        bubbleStroke.setColor(HeatColor.withAlpha(accent, 0xCC));
         bubbleLink.setStyle(Paint.Style.STROKE);
         bubbleLink.setStrokeWidth(Ui.dpf(c, 1f));
-        bubbleLink.setColor(0x55FFFFFF);
+        bubbleLink.setColor(0x66FFFFFF);
+        for (int t = 30; t <= 100; t++) {
+            tempLabels[t - 30] = Loc.number(c, t + "°");
+        }
+        for (int p = 0; p <= 100; p++) {
+            dutyLabels[p] = p + "%";
+        }
         setFocusable(true);
         setFocusableInTouchMode(true);
         setDefaultFocusHighlightEnabled(false);
+        setMinimumHeight(Ui.dp(c, 120));
         setContentDescription(Loc.s(getContext(),
                 "Fan curve. Right stick adjusts speed; D-pad or left stick selects points."));
         setCurve(curve);
@@ -137,12 +155,27 @@ final class FanCurveView extends View {
     }
 
     void setHoldDraggable(boolean value) {
+        if (holdDraggable == value) return;
         holdDraggable = value;
         if (!value) draggingHold = false;
+        invalidate();
+    }
+
+    boolean isHoldDraggable() {
+        return holdDraggable;
+    }
+
+    boolean isEditable() {
+        return editable;
     }
 
     void setEditable(boolean value) {
+        if (editable == value) return;
         editable = value;
+        if (!value) {
+            dragging = false;
+            cancelPointLongPress();
+        }
         invalidate();
     }
 
@@ -151,15 +184,20 @@ final class FanCurveView extends View {
     }
 
     /**
-     * @param terminal add a 100 °C end stop. HOLD passes false so the graph
-     *                 ends at the user's hold point.
+     * @param terminal add a 100 °C end stop. Unified HOLD curves already carry
+     *                 their own end stop; this is kept for API compatibility.
      */
     void setCurve(String value, boolean terminal) {
+        String normalized = value == null ? FanCurve.DEFAULT
+                : terminal ? FanCurve.ensureTerminal(value)
+                : FanCurve.sanitizeCurve(value, FanCurve.DEFAULT);
+        if (normalized.equals(curve) && !points.isEmpty()) {
+            return;
+        }
         cancelPointLongPress();
         dragging = false;
         longPressFired = false;
-        curve = value == null ? FanCurve.DEFAULT
-                : terminal ? FanCurve.ensureTerminal(value) : value;
+        curve = normalized;
         points.clear();
         points.addAll(FanCurve.points(curve));
         selected = Math.max(0, Math.min(selected, points.size() - 1));
@@ -168,6 +206,7 @@ final class FanCurveView extends View {
 
     /** HOLD crosshair at the selected temperature and duty; temp 0 hides it. */
     void setTarget(float temp, int duty) {
+        if (Math.abs(targetC - temp) < 0.01f && targetDuty == duty) return;
         targetC = temp;
         targetDuty = duty;
         invalidate();
@@ -190,14 +229,25 @@ final class FanCurveView extends View {
     }
 
     void setLive(float temp, int duty, int rpm) {
+        int clampedDuty = Math.max(0, Math.min(100, duty));
+        int safeRpm = Math.max(0, rpm);
+        if (Math.abs(liveTemp - temp) < 0.05f && liveDuty == clampedDuty
+                && liveRpm == safeRpm) {
+            return;
+        }
         liveTemp = temp;
-        liveDuty = duty;
-        liveRpm = Math.max(0, rpm);
+        liveDuty = clampedDuty;
+        liveRpm = safeRpm;
+        try {
+            setStateDescription(Math.round(liveTemp) + "° · " + liveDuty + "%"
+                    + (liveRpm > 0 ? " · " + liveRpm + " " + rpmUnit : ""));
+        } catch (Throwable ignored) {
+        }
         invalidate();
     }
 
     private void layoutPlot() {
-        float left = Ui.dpf(getContext(), 30);
+        float left = Ui.dpf(getContext(), 34);
         float top = Ui.dpf(getContext(), 6);
         float right = getWidth() - Ui.dpf(getContext(), 10);
         float bottom = getHeight() - Ui.dpf(getContext(), 22);
@@ -220,43 +270,86 @@ final class FanCurveView extends View {
         return Math.round((plot.bottom - y) / Math.max(1, plot.height()) * 100);
     }
 
+    private int dutyAtPoints(float temperature) {
+        if (points.isEmpty()) return 0;
+        if (!Float.isFinite(temperature)) return points.get(points.size() - 1)[1];
+        int[] first = points.get(0);
+        if (temperature <= first[0]) return first[1];
+        for (int i = 1; i < points.size(); i++) {
+            int[] a = points.get(i - 1);
+            int[] b = points.get(i);
+            if (temperature <= b[0]) {
+                if (b[0] <= a[0]) return b[1];
+                float f = (temperature - a[0]) / (float) (b[0] - a[0]);
+                return Math.round(a[1] + (b[1] - a[1]) * f);
+            }
+        }
+        return points.get(points.size() - 1)[1];
+    }
+
     @Override
     protected void onDraw(Canvas c) {
         super.onDraw(c);
         layoutPlot();
         c.drawRect(plot, grid);
-        // Light major grid at 10° / 10% intervals.
-        for (int t = 40; t < 100; t += 10) {
+        boolean denseGrid = plot.width() > Ui.dpf(getContext(), 220);
+        // Light major grid at 10°/20° and 10%/20% intervals.
+        int tempGridStep = denseGrid ? 10 : 20;
+        for (int t = 30 + tempGridStep; t < 100; t += tempGridStep) {
             float x = xFor(t);
             c.drawLine(x, plot.top, x, plot.bottom, grid);
         }
-        for (int p = 10; p < 100; p += 10) {
+        int dutyGridStep = plot.height() > Ui.dpf(getContext(), 90) ? 10 : 20;
+        for (int p = dutyGridStep; p < 100; p += dutyGridStep) {
             float y = yFor(p);
             c.drawLine(plot.left, y, plot.right, y, grid);
         }
         c.drawRect(plot, axis);
 
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        textPaint.setTextSize(baseTextSize);
+        textPaint.setColor(MUTED);
+        float ascent = textPaint.ascent();
+        float descent = textPaint.descent();
         float tick = Ui.dpf(getContext(), 3f);
         float xLabelY = plot.bottom + Ui.dpf(getContext(), 12);
-        // Temperature labels every 5 °C.
+
+        // Pick a label stride that never overlaps on this view's width.
+        float labelGap = Ui.dpf(getContext(), 5);
+        float widestTemp = textPaint.measureText(tempLabels[70]) + labelGap;
+        int tempStep = 35;
+        int[] tempSteps = {5, 10, 35};
+        for (int candidate : tempSteps) {
+            if (plot.width() * candidate / 70f >= widestTemp) {
+                tempStep = candidate;
+                break;
+            }
+        }
         textPaint.setTextAlign(Paint.Align.CENTER);
-        for (int t = 30; t <= 100; t += 5) {
+        for (int t = 30; t <= 100; t += tempStep) {
             float x = xFor(t);
             c.drawLine(x, plot.bottom, x, plot.bottom + tick, axis);
-            c.drawText(Loc.number(getContext(), t + "°"), x, xLabelY, textPaint);
+            c.drawText(tempLabels[t - 30], x, xLabelY, textPaint);
         }
-        // Duty labels every 5 %.
+
+        // Duty labels: fewer rows on short graphs.
+        float lineHeight = descent - ascent + Ui.dpf(getContext(), 4);
+        int dutyStep = 50;
+        int[] dutySteps = {5, 10, 20, 25, 50};
+        for (int candidate : dutySteps) {
+            if (plot.height() * candidate / 100f >= lineHeight) {
+                dutyStep = candidate;
+                break;
+            }
+        }
         textPaint.setTextAlign(Paint.Align.RIGHT);
         float yLabelX = plot.left - Ui.dpf(getContext(), 5);
-        for (int p = 0; p <= 100; p += 5) {
+        for (int p = 0; p <= 100; p += dutyStep) {
             float y = yFor(p);
             c.drawLine(plot.left - tick, y, plot.left, y, axis);
-            c.drawText(Loc.number(getContext(), p + "%"), yLabelX, y - (fm.ascent + fm.descent) / 2f, textPaint);
+            c.drawText(dutyLabels[p], yLabelX, y - (ascent + descent) / 2f, textPaint);
         }
 
         if (points.isEmpty()) return;
-        path.reset();
         fill.reset();
         int n = points.size();
         for (int i = 0; i < n; i++) {
@@ -264,11 +357,9 @@ final class FanCurveView extends View {
             float x = xFor(p[0]);
             float y = yFor(p[1]);
             if (i == 0) {
-                path.moveTo(x, y);
                 fill.moveTo(x, plot.bottom);
                 fill.lineTo(x, y);
             } else {
-                path.lineTo(x, y);
                 fill.lineTo(x, y);
             }
         }
@@ -276,7 +367,7 @@ final class FanCurveView extends View {
         fill.close();
         float average = 0f;
         for (int[] p : points) average += HeatColor.severity(p[1], p[0]);
-        average /= Math.max(1, points.size());
+        average /= Math.max(1, n);
         curveFill.setColor(HeatColor.withAlpha(HeatColor.ramp(average), 0x22));
         c.drawPath(fill, curveFill);
 
@@ -290,25 +381,27 @@ final class FanCurveView extends View {
             c.drawLine(xFor(a[0]), yFor(a[1]), xFor(b[0]), yFor(b[1]), curvePaint);
         }
 
-        if (!holdDraggable) {
+        float pointRadius = Ui.dpf(getContext(), holdDraggable ? 2.6f : 4f);
+        float selectedRadius = Ui.dpf(getContext(), 5.2f);
         for (int i = 0; i < n; i++) {
             int[] p = points.get(i);
             float x = xFor(p[0]);
             float y = yFor(p[1]);
-            float r = Ui.dpf(getContext(), i == selected ? 5.2f : 4f);
             int pointColor = HeatColor.ramp(HeatColor.severity(p[1], p[0]));
+            boolean selectedNow = !holdDraggable && editable && i == selected;
+            float r = selectedNow ? selectedRadius : pointRadius;
             pointPaint.setColor(pointColor);
-            pointFill.setColor(i == selected ? pointColor : 0xFF0B0E14);
+            pointFill.setColor(selectedNow ? pointColor : 0xFF0B0E14);
             c.drawCircle(x, y, r, pointFill);
             c.drawCircle(x, y, r, pointPaint);
-            if (focused && i == selected) {
+            if (focused && selectedNow && editable) {
                 c.drawCircle(x, y, r + Ui.dpf(getContext(), 4f), focusPaint);
             }
         }
-        }
 
-        float lx = xFor(Math.round(liveTemp));
-        float ly = yFor(FanCurve.dutyAt(curve(), liveTemp));
+        int liveX = Math.round(Math.max(30f, Math.min(100f, liveTemp)));
+        float lx = xFor(liveX);
+        float ly = yFor(dutyAtPoints(liveTemp));
         int liveColor = HeatColor.ramp(HeatColor.fanSeverity(liveDuty, liveRpm, liveTemp));
         livePaint.setColor(HeatColor.withAlpha(liveColor, 0x99));
         liveDot.setColor(liveColor);
@@ -316,7 +409,8 @@ final class FanCurveView extends View {
         c.drawCircle(lx, ly, Ui.dpf(getContext(), 3f), liveDot);
 
         if (targetC > 0f) {
-            float tx = xFor(Math.round(targetC));
+            int txTemp = Math.round(Math.max(30f, Math.min(100f, targetC)));
+            float tx = xFor(txTemp);
             c.drawLine(tx, plot.top, tx, plot.bottom, targetPaint);
             if (targetDuty >= 0) {
                 float ty = yFor(FanCurve.clamp(targetDuty, 0, 100));
@@ -325,39 +419,50 @@ final class FanCurveView extends View {
             }
             textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setColor(0xFF4DD0E1);
-            c.drawText(Loc.number(getContext(), Math.round(targetC) + "°"),
+            c.drawText(tempLabels[txTemp - 30],
                     tx, plot.top + Ui.dpf(getContext(), 10f), textPaint);
             textPaint.setColor(MUTED);
         }
-        if ((focused || dragging || draggingHold || holdDraggable)
-                && (draggingHold || holdDraggable
-                        || (selected >= 0 && selected < points.size()))) {
+        boolean hasHoldTarget = holdDraggable && targetC > 0f && targetDuty >= 0;
+        boolean hasSelected = !holdDraggable && editable && selected >= 0
+                && selected < points.size();
+        if (hasHoldTarget || ((focused || dragging) && hasSelected)) {
             drawPointBubble(c);
         }
+    }
+
+    private String tempLabel(int temp) {
+        int t = Math.max(30, Math.min(100, temp));
+        return tempLabels[t - 30];
+    }
+
+    private String dutyLabel(int duty) {
+        int d = Math.max(0, Math.min(100, duty));
+        return dutyLabels[d];
     }
 
     private void drawPointBubble(Canvas c) {
         int temp;
         int duty;
         if (holdDraggable) {
-            temp = Math.round(targetC);
-            duty = targetDuty;
+            temp = FanCurve.clamp(Math.round(targetC), 30, 95);
+            duty = FanCurve.clamp(targetDuty, 0, 100);
         } else {
+            if (selected < 0 || selected >= points.size()) return;
             int[] p = points.get(selected);
             temp = p[0];
             duty = p[1];
         }
         float x = xFor(temp);
         float y = yFor(duty);
-        String label = Loc.number(getContext(), temp + "°") + "  ·  " + duty + "%";
-        float textSize = Ui.dpf(getContext(), 9f);
-        textPaint.setTextSize(textSize);
+        textPaint.setTextSize(bubbleTextSize);
+        String label = tempLabel(temp) + "  ·  " + dutyLabel(duty);
         textPaint.setTextAlign(Paint.Align.CENTER);
         float tw = textPaint.measureText(label);
         float padX = Ui.dpf(getContext(), 8f);
         float padY = Ui.dpf(getContext(), 5f);
         float bw = tw + padX * 2f;
-        float bh = textSize + padY * 2f;
+        float bh = bubbleTextSize + padY * 2f;
         float pad = Ui.dpf(getContext(), 5f);
         float bx;
         float by;
@@ -384,15 +489,27 @@ final class FanCurveView extends View {
         c.drawRoundRect(bubble, radius, radius, bubbleFill);
         c.drawRoundRect(bubble, radius, radius, bubbleStroke);
         textPaint.setColor(0xFFFFFFFF);
-        float baseline = by + bh / 2f
-                - (textPaint.ascent() + textPaint.descent()) / 2f;
+        float baseline = by + bh / 2f - (textPaint.ascent() + textPaint.descent()) / 2f;
         c.drawText(label, bx + bw / 2f, baseline, textPaint);
         textPaint.setColor(MUTED);
-        textPaint.setTextSize(Ui.dpf(getContext(), 7.2f));
+        textPaint.setTextSize(baseTextSize);
     }
 
+    /** Left/right controller navigation: moves the selected point or HOLD target. */
     boolean moveSelection(int delta) {
-        if (points.isEmpty() || delta == 0) return false;
+        if (delta == 0) return false;
+        if (holdDraggable) {
+            if (!(targetC > 0f) || targetDuty < 0) return false;
+            int cur = Math.round(targetC);
+            int t = FanCurve.clamp(cur + delta, 30, 95);
+            if (t == cur) return false;
+            targetC = t;
+            invalidate();
+            if (holdListener != null) holdListener.onHoldMoved(t, targetDuty);
+            Haptics.tick(this);
+            return true;
+        }
+        if (!editable || points.isEmpty()) return false;
         int next = Math.max(0, Math.min(points.size() - 1, selected + delta));
         if (next == selected) return false;
         selected = next;
@@ -401,8 +518,22 @@ final class FanCurveView extends View {
         return true;
     }
 
+    /** Right stick: changes only the selected point's duty, or HOLD target duty. */
     boolean adjustSelectedDuty(int delta) {
-        if (points.isEmpty() || delta == 0 || selected < 0
+        if (delta == 0) return false;
+        if (holdDraggable) {
+            if (targetDuty < 0 || !(targetC > 0f)) return false;
+            int d = FanCurve.clamp(targetDuty + delta, 0, 100);
+            if (d == targetDuty) return false;
+            targetDuty = d;
+            invalidate();
+            if (holdListener != null) {
+                holdListener.onHoldMoved(FanCurve.clamp(Math.round(targetC), 30, 95), d);
+            }
+            Haptics.tick(this);
+            return true;
+        }
+        if (!editable || points.isEmpty() || selected < 0
                 || selected >= points.size()) return false;
         int[] p = points.get(selected);
         int duty = FanCurve.clamp(p[1] + delta, 0, 100);
@@ -428,7 +559,8 @@ final class FanCurveView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (!editable || points.isEmpty()) return false;
+        if (points.isEmpty()) return false;
+        if (!editable && !holdDraggable) return false;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
                 layoutPlot();
@@ -440,9 +572,9 @@ final class FanCurveView extends View {
                 dragging = false;
                 draggingHold = false;
                 longPressFired = false;
-                float holdHit = Ui.dpf(getContext(), 32f);
                 if (holdDraggable) {
-                    if (targetDuty >= 0) {
+                    if (targetC > 0f && targetDuty >= 0) {
+                        float holdHit = Ui.dpf(getContext(), 34f);
                         float hx = xFor(Math.round(targetC));
                         float hy = yFor(targetDuty);
                         float hdx = downX - hx;
@@ -458,9 +590,10 @@ final class FanCurveView extends View {
                             return true;
                         }
                     }
-                    // HOLD shows only the hold point; ignore taps on the plot.
+                    // HOLD shows only the hold target; taps on the plot do not edit points.
                     return true;
                 }
+                if (!editable) return false;
                 int best = -1;
                 float bestD = Float.MAX_VALUE;
                 for (int i = 0; i < points.size(); i++) {
@@ -473,7 +606,7 @@ final class FanCurveView extends View {
                         best = i;
                     }
                 }
-                float hit = Ui.dpf(getContext(), 12f);
+                float hit = Ui.dpf(getContext(), 14f);
                 downOnPoint = best >= 0 && bestD <= hit * hit;
                 if (downOnPoint) selected = best;
                 requestFocus();
@@ -490,16 +623,26 @@ final class FanCurveView extends View {
                 if (draggingHold) {
                     int t = FanCurve.clamp(Math.round(tempFor(event.getX())), 30, 95);
                     int d = FanCurve.clamp(Math.round(dutyFor(event.getY())), 0, 100);
-                    targetC = t;
-                    targetDuty = d;
-                    invalidate();
-                    if (holdListener != null) holdListener.onHoldMoved(t, d);
+                    if (t != Math.round(targetC) || d != targetDuty) {
+                        targetC = t;
+                        targetDuty = d;
+                        invalidate();
+                        long now = SystemClock.uptimeMillis();
+                        if (now - lastHaptic >= 45) {
+                            lastHaptic = now;
+                            Haptics.tick(this);
+                        }
+                        if (holdListener != null) holdListener.onHoldMoved(t, d);
+                    }
                     return true;
                 }
                 if (longPressFired) return true;
                 float dx = event.getX() - downX;
                 float dy = event.getY() - downY;
-                if (!dragging && Math.hypot(dx, dy) > Ui.dpf(getContext(), DRAG_SLOP_DP)) {
+                float dist = (float) Math.hypot(dx, dy);
+                if (dist > touchSlop) cancelPointLongPress();
+                if (!editable) return false;
+                if (!dragging && dist > Ui.dpf(getContext(), DRAG_SLOP_DP)) {
                     dragging = true;
                     cancelPointLongPress();
                 }
@@ -545,7 +688,7 @@ final class FanCurveView extends View {
                 if (getParent() != null) {
                     getParent().requestDisallowInterceptTouchEvent(false);
                 }
-                Haptics.click(this);
+                if (editable) Haptics.click(this);
                 return true;
             }
         }
@@ -554,9 +697,14 @@ final class FanCurveView extends View {
 
     private void scheduleLongPress() {
         cancelPointLongPress();
+        if (!editable || holdDraggable) return;
         longPressAction = new Runnable() {
             @Override public void run() {
                 longPressFired = true;
+                if (!editable || holdDraggable) {
+                    longPressAction = null;
+                    return;
+                }
                 if (downOnPoint) {
                     removeSelectedPoint();
                 } else {
@@ -579,7 +727,7 @@ final class FanCurveView extends View {
 
     /** Insert a point at the long-press position, keeping the min gap. */
     private boolean addPointAt(float x, float y) {
-        if (!editable || points.size() >= 24) return false;
+        if (!editable || holdDraggable || points.size() >= 24) return false;
         int t = FanCurve.clamp(Math.round(tempFor(x)), 31, 99);
         int index = 0;
         while (index < points.size() && points.get(index)[0] < t) index++;
@@ -601,7 +749,7 @@ final class FanCurveView extends View {
 
     /** Remove the selected point. Endpoints stay so the curve keeps its range. */
     private boolean removeSelectedPoint() {
-        if (!editable || points.size() <= 2) return false;
+        if (!editable || holdDraggable || points.size() <= 2) return false;
         if (selected <= 0 || selected >= points.size() - 1) return false;
         points.remove(selected);
         if (selected >= points.size()) selected = points.size() - 1;

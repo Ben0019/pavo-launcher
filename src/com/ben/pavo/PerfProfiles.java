@@ -2,7 +2,8 @@ package com.ben.pavo;
 
 /**
  * Presets mirror ClusterTune's bundled underclocks: they cap the CPU maximum
- * frequencies and leave minimums, governors, GPU and fan untouched.
+ * frequencies while preserving each cluster's valid current minimum (lowered
+ * only when the cap requires it) and keeping per-cluster governors.
  */
 final class PerfProfiles {
 
@@ -27,12 +28,15 @@ final class PerfProfiles {
         final int fanMode;
         final int fanSpeed;
         final int fanPct;
+        /** Efficiency-cluster governor; p6Gov is the performance cluster. */
         final String governor;
+        final String p0Gov;
+        final String p6Gov;
         final int performanceMode;
 
         Spec(String name, int p0Max, int p0Min, int p6Max, int p6Min,
              int gpuMax, int gpuMin, int fanMode, int fanSpeed, int fanPct,
-             String governor, int performanceMode) {
+             String p0Gov, String p6Gov, int performanceMode) {
             this.name = name;
             this.p0Max = p0Max;
             this.p0Min = p0Min;
@@ -43,7 +47,9 @@ final class PerfProfiles {
             this.fanMode = fanMode;
             this.fanSpeed = fanSpeed;
             this.fanPct = fanPct;
-            this.governor = governor;
+            this.governor = p0Gov;
+            this.p0Gov = p0Gov;
+            this.p6Gov = p6Gov;
             this.performanceMode = performanceMode;
         }
     }
@@ -60,32 +66,39 @@ final class PerfProfiles {
     private PerfProfiles() {
     }
 
+    /** Returns null for unknown/CUSTOM names instead of silently applying SMALL. */
     static Spec get(String name, PerfTuner.State state) {
-        PerfTuner.Cpu efficiency = state == null ? null : state.efficiency;
-        PerfTuner.Cpu performance = state == null ? null : state.performance;
-        PerfTuner.Gpu gpu = state == null ? null : state.gpu;
-        // Underclocks must let the minimum fall, otherwise the kernel clamps a
-        // cap below the current floor back up to it. ClusterTune lowers the
-        // floor for the same reason; Stock leaves the current floor alone.
-        int p0Min = efficiency != null && efficiency.freqs.length > 0
-                ? (STOCK.equals(name) && efficiency.min > 0
-                        ? efficiency.min : efficiency.freqs[0]) : 0;
-        int p6Min = performance != null && performance.freqs.length > 0
-                ? (STOCK.equals(name) && performance.min > 0
-                        ? performance.min : performance.freqs[0]) : 0;
-        int gpuMax = gpu != null && gpu.max > 0 ? gpu.max : 0;
-        int gpuMin = gpu != null && gpu.min > 0 ? gpu.min : 0;
-        String governor = efficiency != null && efficiency.governor != null
-                && !efficiency.governor.isEmpty()
-                ? efficiency.governor
-                : performance != null ? performance.governor : null;
-        int perfMode = state == null ? 0 : state.performanceMode;
+        if (state == null || !isProfile(name)) return null;
+        PerfTuner.Cpu efficiency = state.efficiency;
+        PerfTuner.Cpu performance = state.performance;
+        PerfTuner.Gpu gpu = state.gpu;
+        if (efficiency == null || efficiency.freqs == null || efficiency.freqs.length == 0
+                || performance == null || performance.freqs == null
+                || performance.freqs.length == 0
+                || gpu == null || gpu.freqs == null || gpu.freqs.length == 0) {
+            return null;
+        }
+        String p0Gov = PerfTuner.resolveGovernor(efficiency, efficiency.governor);
+        String p6Gov = PerfTuner.resolveGovernor(performance, performance.governor);
+        int perfMode = state.performanceMode;
 
         if (STOCK.equals(name)) {
-            return new Spec(STOCK, maxFrac(efficiency, 1f), p0Min,
-                    maxFrac(performance, 1f), p6Min, gpuMax, gpuMin,
-                    PerfTuner.FAN_SMART, 0, 50, governor, perfMode);
+            int top0 = highest(efficiency.freqs);
+            int top6 = highest(performance.freqs);
+            int topG = highest(gpu.freqs);
+            int min0 = efficiency.min > 0 ? efficiency.min : efficiency.freqs[0];
+            int min6 = performance.min > 0 ? performance.min : performance.freqs[0];
+            int minG = 660000000;
+            boolean has660 = false;
+            for (int f : gpu.freqs) if (f == minG) { has660 = true; break; }
+            if (!has660) minG = gpu.freqs[0];
+            min0 = Math.min(min0, top0);
+            min6 = Math.min(min6, top6);
+            minG = Math.min(minG, topG);
+            return new Spec(STOCK, top0, min0, top6, min6, topG, minG,
+                    PerfTuner.FAN_SMART, 0, 50, p0Gov, p6Gov, perfMode);
         }
+
         float f0 = SMALL0;
         float f6 = SMALL6;
         if (LARGE.equals(name)) {
@@ -95,26 +108,52 @@ final class PerfProfiles {
             f0 = MEDIUM0;
             f6 = MEDIUM6;
         }
-        return new Spec(name, maxFrac(efficiency, f0), p0Min,
-                maxFrac(performance, f6), p6Min, gpuMax, gpuMin,
-                PerfTuner.FAN_SMART, 0, 50, governor, perfMode);
+        int max0 = maxFrac(efficiency, f0);
+        int max6 = maxFrac(performance, f6);
+        int min0 = preserveMinimum(efficiency, max0);
+        int min6 = preserveMinimum(performance, max6);
+        int gpuMax = gpu.max > 0 ? gpu.max : highest(gpu.freqs);
+        int gpuMin = gpu.min > 0 ? gpu.min : gpu.freqs[0];
+        gpuMin = Math.min(gpuMin, gpuMax);
+        return new Spec(name, max0, min0, max6, min6, gpuMax, gpuMin,
+                PerfTuner.FAN_SMART, 0, 50, p0Gov, p6Gov, perfMode);
+    }
+
+    private static int preserveMinimum(PerfTuner.Cpu cpu, int cap) {
+        int cur = cpu.min > 0 ? cpu.min : cpu.freqs[0];
+        int floor = Math.max(cpu.floorMin, cpu.freqs[0]);
+        int min = Math.min(Math.max(cur, floor), cap);
+        if (min <= 0 || min > cap) min = cpu.freqs[0];
+        return Math.min(min, cap);
+    }
+
+    private static int highest(int[] freqs) {
+        int top = 0;
+        for (int f : freqs) if (f > top) top = f;
+        return top;
     }
 
     /** Highest supported frequency at or below the fraction of the top step. */
     private static int maxFrac(PerfTuner.Cpu cpu, float fraction) {
         if (cpu == null || cpu.freqs == null || cpu.freqs.length == 0) return 0;
-        int top = cpu.freqs[cpu.freqs.length - 1];
+        int top = highest(cpu.freqs);
+        if (top <= 0) return 0;
         int target = Math.round(top * Math.max(0.05f, Math.min(1f, fraction)));
-        int best = cpu.freqs[0];
+        int best = 0;
         for (int freq : cpu.freqs) {
-            if (freq <= target) best = freq;
+            if (freq <= target && freq > best) best = freq;
+        }
+        if (best <= 0) {
+            for (int freq : cpu.freqs) {
+                if (best == 0 || freq < best) best = freq;
+            }
         }
         return best;
     }
 
     static boolean isProfile(String name) {
-        for (String n : NAMES) if (n.equals(name)) return true;
-        return false;
+        return SMALL.equals(name) || MEDIUM.equals(name) || LARGE.equals(name)
+                || STOCK.equals(name);
     }
 
     static boolean isPreset(String name) {

@@ -603,14 +603,13 @@ final class ControllerNav {
 
     private void decorate(View view) {
         if (view == null) return;
+        // Do not force focusableInTouchMode on controls here. Doing so makes
+        // the first touch on a control focus it instead of activating it (and
+        // kicks the window out of touch mode on startup). Controller moves use
+        // focusView(), which falls back to requestFocusFromTouch() when the
+        // window is in touch mode.
         if (view != root && navigable(view)) {
-            // Only opt into touch-mode focus when the window is already in
-            // controller (non-touch) mode. In touch mode this flag makes the
-            // first tap focus a control instead of activating it, and the
-            // startup requestFocus() would kick the window out of touch mode.
-            if (!activity.getWindow().getDecorView().isInTouchMode()) {
-                view.setFocusableInTouchMode(true);
-            }
+            view.setDefaultFocusHighlightEnabled(false);
         }
         if (view != root && navigable(view) && view.getForeground() == null) {
             view.setDefaultFocusHighlightEnabled(false);

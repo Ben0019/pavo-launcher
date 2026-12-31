@@ -636,8 +636,7 @@ final class Prefs {
         sp.edit().putInt("fan_temp_source", Math.max(0, Math.min(2, value))).apply();
     }
     int fanAppMode() {
-        return FanProfile.normalizeMode(clamp(getInt("fan_app_mode", PerfTuner.FAN_SMART), 0,
-                FanProfile.MODE_CUSTOM));
+        return FanProfile.normalizeMode(getInt("fan_app_mode", PerfTuner.FAN_SMART));
     }
     boolean hasFanAppMode() {
         return sp.contains("fan_app_mode");
@@ -646,7 +645,8 @@ final class Prefs {
         return clamp(getInt("fan_manual_percent", 50), 10, 100);
     }
     String fanCurve() {
-        return getString("fan_curve", FanCurve.DEFAULT);
+        return FanCurve.sanitizeCurve(getString("fan_curve", FanCurve.DEFAULT),
+                FanCurve.DEFAULT);
     }
     String fanPresetCurve(int mode) {
         String key = fanPresetKey(mode);
@@ -655,7 +655,8 @@ final class Prefs {
     void setFanPresetCurve(int mode, String curve) {
         String key = fanPresetKey(mode);
         if (key != null && curve != null && !curve.isEmpty()) {
-            sp.edit().putString(key, FanCurve.ensureTerminal(curve)).apply();
+            sp.edit().putString(key, FanCurve.sanitizeCurve(curve,
+                    FanCurve.factoryPreset(mode))).apply();
         }
     }
     void resetFanPresetCurve(int mode) {
@@ -673,7 +674,7 @@ final class Prefs {
         return null;
     }
     void setFanAppMode(int v) {
-        sp.edit().putInt("fan_app_mode", clamp(v, 0, FanProfile.MODE_CUSTOM)).apply();
+        sp.edit().putInt("fan_app_mode", FanProfile.normalizeMode(v)).apply();
     }
 
     /** Saved Pavo STOCK edit; null/absent means the firmware stock curve. */
@@ -682,7 +683,8 @@ final class Prefs {
     }
     void setFanStockCurve(String curve) {
         if (curve != null && !curve.isEmpty()) {
-            sp.edit().putString("fan_stock_curve", FanCurve.ensureTerminal(curve)).apply();
+            sp.edit().putString("fan_stock_curve",
+                    FanCurve.sanitizeCurve(curve, FanCurve.STOCK_DEFAULT)).apply();
         }
     }
     void resetFanStockCurve() {
@@ -699,9 +701,12 @@ final class Prefs {
     }
     String fanHoldCurve() {
         return getString("fan_hold_curve", null);
-    }    void setFanHoldCurve(String curve) {
+    }
+    void setFanHoldCurve(String curve) {
         if (curve != null && !curve.isEmpty()) {
-            sp.edit().putString("fan_hold_curve", curve).apply();
+            sp.edit().putString("fan_hold_curve",
+                    FanCurve.sanitizeCurve(curve, FanCurve.holdDisplayCurve(65, 100)))
+                    .apply();
         }
     }
     void resetFanHoldCurve() {
@@ -717,7 +722,34 @@ final class Prefs {
         sp.edit().putInt("fan_manual_percent", clamp(v, 10, 100)).apply();
     }
     void setFanCurve(String v) {
-        sp.edit().putString("fan_curve", v == null ? FanCurve.DEFAULT : v).apply();
+        sp.edit().putString("fan_curve", FanCurve.sanitizeCurve(
+                v == null ? FanCurve.DEFAULT : v, FanCurve.DEFAULT)).apply();
+    }
+
+    /** Whether Pavo has written the blower since the last firmware hand-back. */
+    boolean fanPavoTouched() {
+        return getBoolean("fan_pavo_touched", false);
+    }
+    boolean hasFanPavoTouched() {
+        return sp.contains("fan_pavo_touched");
+    }
+    void setFanPavoTouched(boolean value) {
+        sp.edit().putBoolean("fan_pavo_touched", value).apply();
+    }
+
+    /** Original hwmon pwm1_enable / pwm1 values captured before Pavo's first write. */
+    int fanHwmonOrigEnable() {
+        return clamp(getInt("fan_hwmon_orig_enable", 2), 0, 2);
+    }
+    int fanHwmonOrigPwm() {
+        return clamp(getInt("fan_hwmon_orig_pwm", -1), -1, 255);
+    }
+    void setFanHwmonOriginal(int enable, int pwm) {
+        sp.edit().putInt("fan_hwmon_orig_enable", clamp(enable, 0, 2))
+                .putInt("fan_hwmon_orig_pwm", clamp(pwm, -1, 255)).apply();
+    }
+    boolean hasFanHwmonOriginal() {
+        return sp.contains("fan_hwmon_orig_enable");
     }
 
     int rgbMode() { return clamp(getInt("rgb_mode", RgbControl.MODE_OFF), 0, 6); }    int rgbColor() { return getInt("rgb_color", 0xFF2BE0D8); }
@@ -900,11 +932,17 @@ final class Prefs {
     }
 
     boolean perfHoldEnabled() { return getBoolean("perf_hold_enabled", true); }
+    boolean hasPerfHoldEnabled() { return sp.contains("perf_hold_enabled"); }
     /** Junction temperature at which the hold lets the firmware take over. */
     int perfHoldLimitC() { return clamp(getInt("perf_hold_limit_c", 95), 60, 100); }
 
     void setPerfHoldEnabled(boolean value) {
         sp.edit().putBoolean("perf_hold_enabled", value).apply();
+    }
+
+    String perfPacingOriginals() { return getString("perf_pacing_orig", ""); }
+    void setPerfPacingOriginals(String value) {
+        sp.edit().putString("perf_pacing_orig", value == null ? "" : value).apply();
     }
 
     boolean perfHoldMigrated() { return getBoolean("perf_hold_migrated", false); }

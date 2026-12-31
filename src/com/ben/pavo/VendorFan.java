@@ -83,7 +83,11 @@ final class VendorFan {
         try {
             data.writeInterfaceToken(FAN_TOKEN);
             data.writeInt(on ? 1 : 0);
-            if (!provider.transact(TX_ENABLE, data, reply, 0)) return false;
+            if (!provider.transact(TX_ENABLE, data, reply, 0)) {
+                provider = null;
+                failedAt = SystemClock.uptimeMillis();
+                return false;
+            }
             reply.readException();
             return true;
         } catch (Throwable ignored) {
@@ -101,16 +105,20 @@ final class VendorFan {
         if (!available()) return false;
         // The firmware can switch the blower off on its own; re-enable it
         // before writing the duty, otherwise the write is silently ignored.
-        if (!nodeEnabled()) setEnabled(true);
-        int period = DeviceProfile.get(null).fanPeriod;
-        if (period <= 0) period = 50000;
-        int raw = Math.max(0, Math.min(100, percent)) * period / 100;
+        if (!nodeEnabled() && !setEnabled(true)) return false;
+        // The provider always takes raw 0..50000, independent of the profile's
+        // fanPeriod (which is 255 on devices exposing hwmon as well).
+        int raw = Math.round(Math.max(0, Math.min(100, percent)) * 500f);
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
         try {
             data.writeInterfaceToken(FAN_TOKEN);
             data.writeInt(raw);
-            if (!provider.transact(TX_SPEED, data, reply, 0)) return false;
+            if (!provider.transact(TX_SPEED, data, reply, 0)) {
+                provider = null;
+                failedAt = SystemClock.uptimeMillis();
+                return false;
+            }
             reply.readException();
             return true;
         } catch (Throwable ignored) {
@@ -137,7 +145,9 @@ final class VendorFan {
             in.close();
             return n > 0 && new String(b, 0, n).trim().equals("1");
         } catch (Throwable ignored) {
-            return true;
+            // Unknown state: ask the provider to enable before writing rather
+            // than assuming a hidden node means the blower is already on.
+            return false;
         }
     }
 }

@@ -223,6 +223,9 @@ public final class MainActivity extends Activity {
     private WallpaperView wallpaper;
     private VideoWallpaperView videoWallpaper;
     private boolean pendingLiveWallpaper;
+    private boolean pendingThirdPartyWallpaper;
+    private long pendingWallpaperBeforeId = Long.MIN_VALUE;
+    private boolean systemWallpaperWindowFallback;
     private FrameLayout root;
     private FrameLayout homeLayer;
     private LinearLayout content;
@@ -295,6 +298,8 @@ public final class MainActivity extends Activity {
     private int homeSwipeStartPage = -1;
     private boolean drawerCloseSwipeActive;
     private boolean drawerCloseArmed;
+    private boolean folderCloseArmed;
+    private boolean menuOverlayWasVisible;
     private float drawerCloseStartProgress;
     private float drawerSwipeProgress;
     private ValueAnimator drawerSlideAnim;
@@ -307,7 +312,7 @@ public final class MainActivity extends Activity {
     private TextView folderTitle;
     private GridView folderGrid;
     private FolderAdapter folderAdapter;
-    private final List<Apps.Entry> folderApps = new ArrayList<>();
+    private final List<Item> folderItems = new ArrayList<>();
     private Item openFolderItem;
     private Item dragFolder;
     private Item dragChild;
@@ -328,10 +333,14 @@ public final class MainActivity extends Activity {
     private View settingsFocusVeil;
     private View settingsMainPanel;
     private ScrollView settingsMainScroll;
+    private ScrollView settingsSubmenuScroll;
     private FocusRingDrawable settingsFocusRing;
     private View settingsFocusHost;
     private View settingsFocusOwner;
     private final List<View> settingsFocusList = new ArrayList<>();
+    private final List<Dialog> trackedDialogs = new ArrayList<>();
+    private static final java.util.concurrent.atomic.AtomicBoolean restoreInProgress =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private final List<SettingsOptionIcon> settingsCategoryIcons = new ArrayList<>();
     private int settingsFocusIndex = -1;
     private int settingsFocusToken;
@@ -733,6 +742,51 @@ public final class MainActivity extends Activity {
     }
 
     /** Freeze the animated built-in icons so the OLED can go truly static. */
+    private void resetTransientResizeState() {
+        if (widgetResizeMode || resizeWidget != null || resizeWidgetFrame != null
+                || resizeGestureFrame != null) {
+            if (resizePage != null) {
+                resizePage.clearResizeDisplacement();
+                resizePage.setHighlight(-1);
+            }
+            widgetResizeMode = false;
+            resizeWidget = null;
+            resizeWidgetFrame = null;
+            resizeGestureFrame = null;
+            resizePage = null;
+            resizeEdge = 0;
+            updateResizeTouchDelegate(null, false);
+            clearResizeGestureExclusion();
+            if (pager != null) pager.setLocked(false);
+        }
+        clockResizeMode = false;
+        clockResizing = false;
+        clockDragging = false;
+        clockPendingEdge = 0;
+        cancelClockSingleTap();
+        handler.removeCallbacks(clockLongPress);
+        if (pager != null) pager.setLocked(false);
+    }
+
+    private void setAllWidgetHostsActive(boolean active) {
+        if (pager == null) return;
+        for (int i = 0; i < pager.getChildCount(); i++) {
+            View page = pager.getChildAt(i);
+            if (page instanceof ViewGroup) setWidgetHosts((ViewGroup) page, active);
+        }
+    }
+
+    private void setWidgetHosts(ViewGroup group, boolean active) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof PavoHomeWidgetView) {
+                ((PavoHomeWidgetView) child).setHostActive(active);
+            } else if (child instanceof ViewGroup) {
+                setWidgetHosts((ViewGroup) child, active);
+            }
+        }
+    }
+
     /** Only the widgets on the visible page need to sample and repaint. */
     private void updateWidgetPages(int current) {
         if (pager == null) return;
@@ -747,6 +801,7 @@ public final class MainActivity extends Activity {
             View child = group.getChildAt(i);
             if (child instanceof PavoHomeWidgetView) {
                 ((PavoHomeWidgetView) child).setActivePage(active);
+                ((PavoHomeWidgetView) child).setHostActive(active && activityResumed);
             } else if (child instanceof ViewGroup) {
                 setWidgetsActive((ViewGroup) child, active);
             }
@@ -776,6 +831,8 @@ public final class MainActivity extends Activity {
     private int pickMode = PICK_WALLPAPER;
     private Item pickTarget;
     private boolean pendingPerfOverlay;
+    private static final String PICK_PREFS = "pavo_pick";
+    private static final String KEY_PENDING_OVERLAY = "pending_perf_overlay";
 
     // drag state
     private ItemView dragSource;
@@ -965,6 +1022,7 @@ public final class MainActivity extends Activity {
     private int activeMenuSelection = -1;
     private long lastMenuNavAt;
     private boolean emptyArmed;
+    private boolean emptyLongFired;
     private boolean emptyTapCandidate;
     private long lastSleepTapAt;
     private float lastSleepTapX, lastSleepTapY;
@@ -987,15 +1045,8 @@ public final class MainActivity extends Activity {
             emptyTapCandidate = false;
             if (drawer != null && drawer.getVisibility() == View.VISIBLE) return;
             if (dragSource != null || dragging) return;
-            final float x = emptyDownX;
-            final float y = emptyDownY;
-            startHomeRipple(x, y, false);
-            handler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if (!dragging && dragSource == null) showHomeMenu(x, y);
-                }
-            }, 140L);
+            emptyLongFired = true;
+            startHomeRipple(emptyDownX, emptyDownY, false);
         }
     };
 
@@ -1054,7 +1105,7 @@ public final class MainActivity extends Activity {
     private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            IconPack.invalidate();
+            Apps.invalidateCache();
             if (Intent.ACTION_PACKAGE_ADDED.equals(intent.getAction())
                     && !intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) {
                 android.net.Uri data = intent.getData();
@@ -1162,6 +1213,7 @@ public final class MainActivity extends Activity {
         sanitizeLayout();
         widgetManager = AppWidgetManager.getInstance(this);
         widgetHost = new AppWidgetHost(this, WIDGET_HOST_ID);
+        restorePendingWidgetState();
 
         // Keep package changes while another app (installer/store) is in front.
         IntentFilter packageFilter = new IntentFilter();
@@ -1285,6 +1337,7 @@ public final class MainActivity extends Activity {
         if (PavoA11yService.showRecents(this)) return;
         if (recentsDialog != null && recentsDialog.isShowing()) return;
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
 
         FrameLayout wrapper = new FrameLayout(this);
@@ -1405,20 +1458,21 @@ public final class MainActivity extends Activity {
         long now = SystemClock.uptimeMillis();
         if (now - pinnedSyncAt < 4000L) return;
         pinnedSyncAt = now;
+        final Context appContext = getApplicationContext();
         new Thread(new Runnable() {
             @Override
             public void run() {
                 final java.util.List<Item> missing = new java.util.ArrayList<>();
                 final java.util.List<Bitmap> icons = new java.util.ArrayList<>();
                 try {
-                    LauncherApps launcherApps = getSystemService(LauncherApps.class);
+                    LauncherApps launcherApps = appContext.getSystemService(LauncherApps.class);
                     if (launcherApps == null) return;
                     LauncherApps.ShortcutQuery query = new LauncherApps.ShortcutQuery();
                     query.setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED);
                     java.util.List<ShortcutInfo> pinned = launcherApps.getShortcuts(
                             query, android.os.Process.myUserHandle());
                     if (pinned == null || pinned.isEmpty()) return;
-                    Store current = new Store(MainActivity.this, prefs);
+                    Store current = new Store(appContext, new Prefs(appContext));
                     current.load();
                     for (ShortcutInfo info : pinned) {
                         String url = "shortcut://" + info.getPackage() + "/" + info.getId();
@@ -1435,6 +1489,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (isFinishing() || isDestroyed()) return;
                         for (int i = 0; i < missing.size(); i++) {
                             Item item = missing.get(i);
                             if (item.url != null
@@ -1574,10 +1629,33 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
 
+    private void rememberDialog(Dialog dialog) {
+        if (dialog != null) trackedDialogs.add(dialog);
+    }
+
+    private void dismissTrackedDialogs() {
+        if (trackedDialogs.isEmpty()) return;
+        List<Dialog> copy = new ArrayList<>(trackedDialogs);
+        trackedDialogs.clear();
+        for (Dialog d : copy) {
+            try {
+                if (d != null && d.isShowing()) d.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     @Override
     protected void onDestroy() {
         homeResumedVisible = false;
+        dismissActiveMenu();
+        dismissTrackedDialogs();
+        if (recentsDialog != null) {
+            try { recentsDialog.dismiss(); } catch (Throwable ignored) {}
+            recentsDialog = null;
+        }
         if (videoWallpaper != null) videoWallpaper.release();
+        if (wallpaper != null) wallpaper.release();
         handler.removeCallbacks(burnInShift);
         handler.removeCallbacks(burnInDimCheck);
         cancelMagicLamp(false);
@@ -1592,6 +1670,7 @@ public final class MainActivity extends Activity {
             unregisterReceiver(shortcutRefresh);
         } catch (Throwable ignored) {
         }
+        if (isFinishing() && pendingWidgetId >= 0) cleanupPendingWidget();
         if (widgetHost != null) widgetHost.stopListening();
         handler.removeCallbacksAndMessages(null);
         clockHandler.removeCallbacksAndMessages(null);
@@ -1634,12 +1713,22 @@ public final class MainActivity extends Activity {
             }, 180L);
         }
         if (wallpaper != null) {
-            int wallMode = prefs.wallpaperMode() == Prefs.MODE_VIDEO
-                    ? Prefs.MODE_DEVICE : prefs.wallpaperMode();
-            if (wallpaper.getMode() != wallMode) {
-                wallpaper.setMode(wallMode);
-            } else {
-                wallpaper.refreshOnResume();
+            int prefsMode = prefs.wallpaperMode();
+            if (prefsMode == Prefs.MODE_DEVICE) {
+                if (!systemWallpaperWindowFallback && !shouldShowLiveWallpaper()
+                        && WallpaperView.canLoadSystemWallpaper(this)) {
+                    if (wallpaper.getMode() != Prefs.MODE_DEVICE) {
+                        wallpaper.setMode(Prefs.MODE_DEVICE);
+                    } else {
+                        wallpaper.refreshOnResume();
+                    }
+                }
+            } else if (prefsMode == Prefs.MODE_AURORA || prefsMode == Prefs.MODE_CUSTOM) {
+                if (wallpaper.getMode() != prefsMode) {
+                    wallpaper.setMode(prefsMode);
+                } else {
+                    wallpaper.refreshOnResume();
+                }
             }
         }
         if (pendingLiveWallpaper) {
@@ -1651,6 +1740,24 @@ public final class MainActivity extends Activity {
                 }
             } catch (Throwable ignored) {
             }
+        }
+        if (pendingThirdPartyWallpaper) {
+            pendingThirdPartyWallpaper = false;
+            boolean changed = false;
+            try {
+                WallpaperManager wm = WallpaperManager.getInstance(this);
+                long nowId = wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM);
+                if (pendingWallpaperBeforeId != Long.MIN_VALUE
+                        && nowId != Long.MIN_VALUE && nowId != pendingWallpaperBeforeId
+                        && nowId != WallpaperView.lastSyncedSystemId()) {
+                    changed = true;
+                }
+                WallpaperInfo info = wm.getWallpaperInfo();
+                if (info != null && !isImageWallpaper(info.getComponent())) changed = true;
+            } catch (Throwable ignored) {
+            }
+            pendingWallpaperBeforeId = Long.MIN_VALUE;
+            if (changed) prefs.setWallpaperMode(Prefs.MODE_DEVICE);
         }
         if (prefs.setupDone() && !prefs.defaultWallpapersMigrated()) {
             int curMode = prefs.wallpaperMode();
@@ -1689,34 +1796,23 @@ public final class MainActivity extends Activity {
         if (prefs.autoPerfEnabled()) {
             // Auto performance/fan mode owns clocks and the blower instead of
             // the manual hold and fan loops.
-            AutoPerfService.start(this);
-        } else {
-            // The tuner services only run when their master switch is on; a fresh
-            // install leaves it off and writes no clock values at all.
-            boolean tunerOn = prefs.tunerServicesEnabled();
-            if (tunerOn && new TuneStore(this).hasOverrides()) PerAppTuneService.start(this);
-            // Keep the saved clock caps applied while HOLD is on: the vendor daemon
-            // restores stock clocks under load otherwise.
-            boolean stockProfile = false;
-            try {
-                TuneConfig globalCfg = new TuneStore(this).global();
-                stockProfile = globalCfg != null && PerfProfiles.STOCK.equals(globalCfg.profile);
-            } catch (Throwable ignored) {
-            }
-            if (tunerOn && prefs.perfHoldEnabled() && !stockProfile) PerfTuneService.start(this);
-            // Re-arm the background fan control after an update, a reboot or a
-            // process kill; otherwise the curve only comes back when Fan Control
-            // is opened by hand. With fan control off the blower stays with Odin.
-            if (prefs.fanControlEnabled()) {
-                if (new FanProfileStore(this).hasOverrides()) {
-                    PerAppFanService.start(this);
-                } else if (FanProfile.isLoopMode(prefs, prefs.fanAppMode())) {
-                    // Only Pavo-controlled modes (presets, HOLD, HIGH) run a loop;
-                    // STOCK hands the fan to the system.
-                    FanControl.start(this);
+            try { AutoPerfService.start(this); } catch (Throwable ignored) {}
+        }
+        // One coordinator reconcile restores the saved tuner profile, HOLD,
+        // per-app watcher, or stock/system release; reconcile the fan last.
+        final Context perfReconcileApp = getApplicationContext();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    TuneControl.reconcile(perfReconcileApp);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    FanControl.reconcile(perfReconcileApp);
+                } catch (Throwable ignored) {
                 }
             }
-        }
+        }, "pavo-perf-reconcile").start();
         // The charge guard lives in a service as well; re-arm it here so an
         // update or a process kill never lets the pack charge past the limit.
         BatteryGuardService.armIfNeeded(this);
@@ -1725,7 +1821,10 @@ public final class MainActivity extends Activity {
             // A fresh install should follow the wallpaper already on the
             // device. Do this synchronously so the home view picks it up in
             // this resume, even if Android restored an old backdrop choice.
-            if (!prefs.setupDone() && prefs.builtinWallpaper().isEmpty()
+            // Existing installs never get their wallpaper/tuning/HOLD replaced.
+            boolean existingInstall = Defaults.isExistingInstall(this);
+            if (!existingInstall && !prefs.setupDone()
+                    && prefs.builtinWallpaper().isEmpty()
                     && prefs.wallpaperMode() != Prefs.MODE_DEVICE) {
                 prefs.setWallpaperMode(Prefs.MODE_DEVICE);
                 if (wallpaper != null) wallpaper.setMode(Prefs.MODE_DEVICE);
@@ -1774,6 +1873,15 @@ public final class MainActivity extends Activity {
         setHomeLiquidPaused(false);
         setHomeIconsPaused(false);
         if (pager != null) updateWidgetPages(pager.currentPage());
+        setAllWidgetHostsActive(true);
+        if (isDrawerVisible()) {
+            setDrawerIdlePaused(false);
+            noteDrawerActivity();
+            if (drawerBackdrop != null && videoWallpaper != null) {
+                handler.removeCallbacks(drawerVideoFrameTick);
+                handler.post(drawerVideoFrameTick);
+            }
+        }
         homeVisualsIdle = false;
         handler.removeCallbacks(homeIdleTick);
         handler.postDelayed(homeIdleTick, HOME_IDLE_MS + 80L);
@@ -1787,8 +1895,11 @@ public final class MainActivity extends Activity {
         handler.postDelayed(weatherTick, 30L * 60L * 1000L);
         handler.post(dockBackdropUpdate);
 
-        if (pendingPerfOverlay) {
+        if (pendingPerfOverlay || getSharedPreferences(PICK_PREFS, MODE_PRIVATE)
+                .getBoolean(KEY_PENDING_OVERLAY, false)) {
             pendingPerfOverlay = false;
+            getSharedPreferences(PICK_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_PENDING_OVERLAY, false).apply();
             if (Settings.canDrawOverlays(this)) {
                 prefs.setPerfOverlay(true);
                 PerfOverlayService.start(this);
@@ -1874,6 +1985,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (activeMenu != null) dismissActiveMenu();
         homeResumedVisible = false;
         captureDrawerFocus();
         activityResumed = false;
@@ -1885,7 +1997,9 @@ public final class MainActivity extends Activity {
         setHomeIconsPaused(true);
         handler.removeCallbacks(homeIdleTick);
         handler.removeCallbacks(drawerIdleTick);
-        if (drawerVisualsIdle) setDrawerIdlePaused(false);
+        handler.removeCallbacks(drawerVideoFrameTick);
+        setDrawerIdlePaused(true);
+        setAllWidgetHostsActive(false);
         resetHomeOffset();
         hideBurnInDim();
         handler.removeCallbacks(burnInDimCheck);
@@ -2065,6 +2179,32 @@ public final class MainActivity extends Activity {
         wallpaper.setMode(prefs.wallpaperMode() == Prefs.MODE_VIDEO
                 ? Prefs.MODE_DEVICE : prefs.wallpaperMode());
         wallpaper.setListener(new WallpaperView.Listener() {
+            @Override
+            public void onExternalWallpaperChanged() {
+                if (isFinishing() || isDestroyed() || prefs == null) return;
+                boolean wasDevice = prefs.wallpaperMode() == Prefs.MODE_DEVICE;
+                prefs.setWallpaperMode(Prefs.MODE_DEVICE);
+                systemWallpaperWindowFallback = false;
+                if (wallpaper != null) {
+                    if (wasDevice && wallpaper.getMode() == Prefs.MODE_DEVICE) {
+                        wallpaper.refreshWallpaper();
+                    } else {
+                        wallpaper.setMode(Prefs.MODE_DEVICE);
+                    }
+                }
+                updateAccentFromLiveWallpaper();
+                applyWallpaperPresentation();
+            }
+
+            @Override
+            public void onSystemWallpaperUnavailable() {
+                if (isFinishing() || isDestroyed()) return;
+                if (!systemWallpaperWindowFallback) {
+                    systemWallpaperWindowFallback = true;
+                    applyWallpaperPresentation();
+                }
+            }
+
             @Override
             public void onWallpaperChanged() {
                 if (dock != null) dock.invalidate();
@@ -2434,6 +2574,22 @@ public final class MainActivity extends Activity {
 
         clockBox.addView(clockRow);
         clockBox.setVisibility(prefs.clockVisible() ? View.VISIBLE : View.GONE);
+        clockBox.setFocusable(true);
+        clockBox.setClickable(true);
+        clockBox.setContentDescription(Loc.s(this, "Clock & date"));
+        clockBox.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openClockApp(); }
+        });
+        clockBox.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                int[] loc = new int[2];
+                v.getLocationOnScreen(loc);
+                clockDownRawX = loc[0] + v.getWidth() / 2f;
+                clockDownRawY = loc[1] + v.getHeight() / 2f;
+                showClockMenu();
+                return true;
+            }
+        });
 
         timeView.setClickable(false);
         timeView.setLongClickable(false);
@@ -2454,7 +2610,6 @@ public final class MainActivity extends Activity {
                 clockLongFired = true;
                 cancelClockSingleTap();
                 clockBox.animate().scaleX(1.02f).scaleY(1.02f).setDuration(110).start();
-                showClockMenu();
             }
         };
 
@@ -2470,6 +2625,7 @@ public final class MainActivity extends Activity {
                 clockLongFired = false;
                 clockDragging = false;
                 clockPendingEdge = 0;
+                cancelClockSingleTap();
                 if (clockResizeMode) {
                     // Do not start resizing on touch down: a tap (or the second
                     // tap of a double-tap) must still toggle resize mode off.
@@ -2514,6 +2670,7 @@ public final class MainActivity extends Activity {
                     endClockDrag(rx, ry);
                 } else if (clockLongFired) {
                     clockBox.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                    showClockMenu();
                 } else {
                     handleClockTap(rx, ry);
                 }
@@ -2731,6 +2888,7 @@ public final class MainActivity extends Activity {
             }
         }));
         dismissActiveMenu();
+        hideOverlayForMenu();
         activeMenu = Menu.show(this, captureBackdrop(false, 0), wallpaper.accent(), clockBox,
                 clockDownRawX, clockDownRawY, "Clock & date", entries, false);
         trackActiveMenu();
@@ -2977,12 +3135,14 @@ public final class MainActivity extends Activity {
     }
 
     private void renderHome() {
+        resetTransientResizeState();
         updateGridSize();
         int cap = capacity();
         // Before the pager is measured the fallback capacity can be smaller
         // than the saved grid. Normalising then reflowed the user's pages and
         // reset icon placements on every cold start.
         if (gridMeasured) {
+            sanitizeWidgets();
             computeClockSpan();
             store.normalize(cap);
             ensureFoldersHaveTwoApps();
@@ -3018,6 +3178,7 @@ public final class MainActivity extends Activity {
         int shownPage = Math.max(0, Math.min(pager.pageCount() - 1, beforePage));
         pager.setPage(shownPage, false);
         updateDots(shownPage, pager.pageCount());
+        updateWidgetPages(shownPage);
     }
 
     /** Clock uses the same frame/drag/trash interaction as other widgets. */
@@ -3254,6 +3415,28 @@ public final class MainActivity extends Activity {
 
             final Store.PlacedWidget widget = w;
             WidgetFrame frame = new WidgetFrame(this);
+            frame.setFocusable(true);
+            frame.setClickable(true);
+            if (widget.kind != null) {
+                frame.setContentDescription(PavoHomeWidgetView.labelFor(this, widget.kind));
+            } else {
+                String widgetLabel = "";
+                try {
+                    AppWidgetProviderInfo wi = widgetManager.getAppWidgetInfo(widget.appWidgetId);
+                    if (wi != null) widgetLabel = widgetLabel(wi, getPackageManager());
+                } catch (Throwable ignored) {}
+                frame.setContentDescription(widgetLabel.isEmpty()
+                        ? Loc.s(this, "Widget") : widgetLabel);
+            }
+            frame.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { openWidgetApp(widget); }
+            });
+            frame.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    showAppWidgetMenu(widget, frameOfWidget(v));
+                    return true;
+                }
+            });
             frame.listener = new WidgetFrame.Listener() {
                 @Override
                 public void onTap(WidgetFrame f) {
@@ -3267,6 +3450,7 @@ public final class MainActivity extends Activity {
 
                 @Override
                 public void onLongPressReleased(WidgetFrame f) {
+                    if (widget != null && !dragging) showAppWidgetMenu(widget, f);
                 }
 
                 @Override
@@ -4101,6 +4285,10 @@ public final class MainActivity extends Activity {
         return changed;
     }
 
+    private static WidgetFrame frameOfWidget(View v) {
+        return v instanceof WidgetFrame ? (WidgetFrame) v : null;
+    }
+
     private void showAppWidgetMenu(final Store.PlacedWidget w, WidgetFrame anchor) {
         List<Menu.Entry> entries = new ArrayList<>();
         entries.add(new Menu.Entry("Resize widget", new Runnable() {
@@ -4116,6 +4304,7 @@ public final class MainActivity extends Activity {
             }
         }).danger());
         dismissActiveMenu();
+        hideOverlayForMenu();
         activeMenu = Menu.show(this, captureBackdrop(false, 0), wallpaper.accent(),
                 anchor, anchor.touchX(), anchor.touchY(), "Widget", entries, false);
         trackActiveMenu();
@@ -4167,6 +4356,7 @@ public final class MainActivity extends Activity {
 
     private void showWidgetResizeDialog(final Store.PlacedWidget w) {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         final Backdrop backdrop = captureBackdrop(false, 0);
@@ -4238,6 +4428,7 @@ public final class MainActivity extends Activity {
 
         showGlassDialog(dialog, glass, backdrop, 420, 0f);
         dialog.show();
+        attachCardController(dialog, glass, glass);
     }
 
     /** True when enlarging this widget would collide with the clock or another widget. */
@@ -4873,6 +5064,7 @@ public final class MainActivity extends Activity {
 
     private void showFontsDialog() {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         Backdrop backdrop = captureBackdrop(false, 0);
@@ -5021,6 +5213,7 @@ public final class MainActivity extends Activity {
 
     private void showIconPackDialog(final List<IconPack.Pack> packs) {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         Backdrop backdrop = captureBackdrop(false, 0);
@@ -5292,6 +5485,7 @@ public final class MainActivity extends Activity {
         final String itemLabel = titleText;
 
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         Backdrop backdrop = captureBackdrop(false, 0);
@@ -5563,6 +5757,7 @@ public final class MainActivity extends Activity {
         providers.sort((a, b) -> widgetLabel(a, pm).compareToIgnoreCase(widgetLabel(b, pm)));
 
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         final Backdrop backdrop = captureBackdrop(false, 0);
@@ -5887,6 +6082,55 @@ public final class MainActivity extends Activity {
         return s.isEmpty() ? info.provider.getPackageName() : s;
     }
 
+    private void savePendingWidgetState() {
+        android.content.SharedPreferences sp =
+                getSharedPreferences(PICK_PREFS, MODE_PRIVATE);
+        if (pendingWidgetInfo != null && pendingWidgetInfo.provider != null
+                && pendingWidgetId >= 0) {
+            sp.edit()
+                    .putInt("pending_widget_id", pendingWidgetId)
+                    .putString("pending_widget_pkg",
+                            pendingWidgetInfo.provider.getPackageName())
+                    .putString("pending_widget_cls",
+                            pendingWidgetInfo.provider.getClassName())
+                    .apply();
+        } else {
+            sp.edit().remove("pending_widget_id")
+                    .remove("pending_widget_pkg")
+                    .remove("pending_widget_cls").apply();
+        }
+    }
+
+    private void restorePendingWidgetState() {
+        android.content.SharedPreferences sp =
+                getSharedPreferences(PICK_PREFS, MODE_PRIVATE);
+        int id = sp.getInt("pending_widget_id", -1);
+        if (id < 0 || widgetManager == null || widgetHost == null) return;
+        String pkg = sp.getString("pending_widget_pkg", "");
+        String cls = sp.getString("pending_widget_cls", "");
+        AppWidgetProviderInfo found = null;
+        try {
+            for (AppWidgetProviderInfo info : widgetManager.getInstalledProviders()) {
+                if (info != null && info.provider != null
+                        && pkg.equals(info.provider.getPackageName())
+                        && cls.equals(info.provider.getClassName())) {
+                    found = info;
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (found == null) {
+            try { widgetHost.deleteAppWidgetId(id); } catch (Throwable ignored) {}
+            sp.edit().remove("pending_widget_id")
+                    .remove("pending_widget_pkg")
+                    .remove("pending_widget_cls").apply();
+            return;
+        }
+        pendingWidgetId = id;
+        pendingWidgetInfo = found;
+    }
+
     private void beginBindWidget(AppWidgetProviderInfo info) {
         if (info == null || info.provider == null) return;
         cleanupPendingWidget();
@@ -5899,6 +6143,7 @@ public final class MainActivity extends Activity {
             LToast.makeText(this, "Could not create the widget", Toast.LENGTH_SHORT).show();
             return;
         }
+        savePendingWidgetState();
 
         boolean allowed = false;
         try {
@@ -5992,6 +6237,7 @@ public final class MainActivity extends Activity {
 
         pendingWidgetInfo = null;
         pendingWidgetId = -1;
+        savePendingWidgetState();
         renderHome();
         pager.setPage(page, false);
         updateDots(page, pager.pageCount());
@@ -6047,6 +6293,7 @@ public final class MainActivity extends Activity {
         }
         pendingWidgetInfo = null;
         pendingWidgetId = -1;
+        savePendingWidgetState();
     }
 
     private int clockPage() {        return Math.max(0, Math.min(store.pageCount() - 1, prefs.clockPage()));
@@ -6264,6 +6511,7 @@ public final class MainActivity extends Activity {
             }
         }));
         dismissActiveMenu();
+        hideOverlayForMenu();
         activeMenu = Menu.show(this, captureBackdrop(false, 0), wallpaper.accent(),
                 anchor, touchX, touchY, "App drawer", entries, false);
         trackActiveMenu();
@@ -6271,6 +6519,7 @@ public final class MainActivity extends Activity {
 
     private void renameDockDrawer() {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
         GlassPanel panel = new GlassPanel(this, backdrop,
@@ -6337,6 +6586,7 @@ public final class MainActivity extends Activity {
         panel.addView(buttons);
 
         showGlassDialog(dialog, panel, backdrop, 430, 0f);
+        attachCardController(dialog, panel, panel);
         dialog.show();
         input.requestFocus();
     }
@@ -6867,6 +7117,17 @@ public final class MainActivity extends Activity {
         if (item.type == Item.TYPE_FOLDER) {
             List<Apps.Entry> kids = new ArrayList<>();
             for (Item c : item.children) {
+                if (c.type == Item.TYPE_WEB) {
+                    String webLabel = store.labelFor(c,
+                            c.title != null && !c.title.isEmpty() ? c.title : c.url);
+                    Apps.Entry ce = new Apps.Entry(webLabel,
+                            c.url == null ? "" : c.url, "");
+                    Bitmap customWeb = store.iconFor(c);
+                    ce.icon = customWeb != null ? customWeb
+                            : Apps.letterTile(webLabel, Math.max(1, Ui.dp(this, 64)));
+                    kids.add(ce);
+                    continue;
+                }
                 if (c.type != Item.TYPE_APP) continue;
                 Apps.Entry ce = findEntry(c.pkg, c.cls);
                 if (ce == null) ce = Apps.entryFor(this, c.pkg, c.cls);
@@ -9713,7 +9974,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 if (!Settings.canDrawOverlays(MainActivity.this)) {
-                    pendingPerfOverlay = true;
+                    setPendingOverlayPermission();
                     LToast.makeText(MainActivity.this,
                             "Allow Pavo to display over other apps",
                             Toast.LENGTH_LONG).show();
@@ -9774,15 +10035,17 @@ public final class MainActivity extends Activity {
         final Item item = v.item;
         if (item == null) return;
         Haptics.longPress(v);
-        final String label;
+        final String fallbackLabel;
         if (item.type == Item.TYPE_WEB) {
-            label = item.title;
+            fallbackLabel = item.title != null && !item.title.isEmpty()
+                    ? item.title : item.url;
         } else if (item.type == Item.TYPE_FOLDER) {
-            label = store.labelFor(item,
-                    item.title != null && !item.title.isEmpty() ? item.title : "Folder");
+            fallbackLabel = item.title != null && !item.title.isEmpty()
+                    ? item.title : "Folder";
         } else {
-            label = v.entry != null ? v.entry.label : item.pkg;
+            fallbackLabel = v.entry != null ? v.entry.label : item.pkg;
         }
+        final String label = store.labelFor(item, fallbackLabel);
 
         List<Menu.Entry> entries = new ArrayList<>();
         if (item.type == Item.TYPE_FOLDER) {
@@ -9877,7 +10140,8 @@ public final class MainActivity extends Activity {
                 entries.add(new Menu.Entry("Remove from dock", new Runnable() {
                     @Override
                     public void run() {
-                        store.removeDockAt(menuDock);
+                        removeOneFromDock(item.key(), menuDock);
+                        store.trim();
                         store.save();
                         refreshVisible();
                     }
@@ -9909,7 +10173,7 @@ public final class MainActivity extends Activity {
                 entries.add(new Menu.Entry("Remove from home", new Runnable() {
                     @Override
                     public void run() {
-                        takeHome(menuPage, menuCell);
+                        removeOneFromHome(item.key(), menuPage, menuCell);
                         store.trim();
                         store.save();
                         refreshVisible();
@@ -9944,6 +10208,7 @@ public final class MainActivity extends Activity {
             }).danger());
         }
         dismissActiveMenu();
+        hideOverlayForMenu();
         PopupWindow popup = Menu.show(this, captureBackdrop(false, 0), wallpaper.accent(),
                 v, v.lastTouchX(), v.lastTouchY(), label, entries, false);
         final PopupWindow tracked = popup;
@@ -9954,7 +10219,10 @@ public final class MainActivity extends Activity {
                     v.setLifted(false);
                     resetDragSource();
                 }
-                if (activeMenu == tracked) clearMenuState();
+                if (activeMenu == tracked) {
+                    clearMenuState();
+                    restoreOverlayAfterMenu();
+                }
             }
         });
         activeMenu = popup;
@@ -9970,7 +10238,7 @@ public final class MainActivity extends Activity {
                 launch(v.item, null);
             }
         }));
-        if (!isBuiltinApp(v.item.pkg)) {
+        if (v.item.type == Item.TYPE_APP && !isBuiltinApp(v.item.pkg)) {
             entries.add(new Menu.Entry("App info", new Runnable() {
                 @Override
                 public void run() {
@@ -9986,9 +10254,14 @@ public final class MainActivity extends Activity {
             }
         }).danger());
         dismissActiveMenu();
+        hideOverlayForMenu();
+        String menuTitle = v.item.type == Item.TYPE_WEB
+                ? store.labelFor(v.item, v.item.title != null && !v.item.title.isEmpty()
+                        ? v.item.title : v.item.url)
+                : (v.entry != null ? store.labelFor(v.item, v.entry.label) : v.item.pkg);
         activeMenu = Menu.show(this, captureBackdrop(false, 0),
                 wallpaper.accent(), v, v.lastTouchX(), v.lastTouchY(),
-                "Folder", entries, false);
+                menuTitle, entries, false);
         trackActiveMenu();
     }
 
@@ -10005,20 +10278,57 @@ public final class MainActivity extends Activity {
     }
 
     /** Remove exactly the icon that owns this menu, not every copy with the same key. */
+    private void removeOneFromDock(String key, int preferredIndex) {
+        if (store == null || key == null) return;
+        if (preferredIndex >= 0 && preferredIndex < store.dock.size()) {
+            Item at = store.dock.get(preferredIndex);
+            if (at != null && key.equals(at.key())) {
+                store.dock.remove(preferredIndex);
+                return;
+            }
+        }
+        for (int i = 0; i < store.dock.size(); i++) {
+            Item at = store.dock.get(i);
+            if (at != null && key.equals(at.key())) {
+                store.dock.remove(i);
+                return;
+            }
+        }
+    }
+
+    private void removeOneFromHome(String key, int preferredPage, int preferredCell) {
+        if (store == null || key == null) return;
+        if (preferredPage >= 0 && preferredCell >= 0
+                && preferredPage < store.pageCount()) {
+            List<Item> page = store.page(preferredPage);
+            if (preferredCell < page.size()) {
+                Item at = page.get(preferredCell);
+                if (at != null && key.equals(at.key())) {
+                    page.set(preferredCell, null);
+                    return;
+                }
+            }
+        }
+        for (int p = 0; p < store.pageCount(); p++) {
+            List<Item> page = store.page(p);
+            for (int i = 0; i < page.size(); i++) {
+                Item at = page.get(i);
+                if (at != null && key.equals(at.key())) {
+                    page.set(i, null);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Remove exactly the icon that owns this menu, not every copy with the same key. */
     private void removeItemView(ItemView v) {
-        if (v == null) return;
+        if (v == null || v.item == null) return;
         rememberShortcutRemoval(v.item);
         if (v.dockIndex >= 0) {
-            store.removeDockAt(v.dockIndex);
+            removeOneFromDock(v.item.key(), v.dockIndex);
         } else {
-            int page = pageOf(v);
-            int cell = v.cellIndex;
-            if (page >= 0 && cell >= 0) {
-                takeHome(page, cell);
-            } else if (v.item != null) {
-                store.removeFromHome(v.item.key());
-                store.removeFromDock(v.item.key());
-            }
+            removeOneFromHome(v.item.key(), pageOf(v), v.cellIndex);
         }
         store.trim();
         store.save();
@@ -10027,6 +10337,7 @@ public final class MainActivity extends Activity {
 
     private void showMenuAt(float rawX, float rawY, List<Menu.Entry> entries) {
         dismissActiveMenu();
+        hideOverlayForMenu();
         activeMenu = Menu.showAt(this, captureBackdrop(false, 0), wallpaper.accent(), root,
                 Math.round(rawX), Math.round(rawY), null, entries, false);
         trackActiveMenu();
@@ -10050,15 +10361,30 @@ public final class MainActivity extends Activity {
         if (menu == null) return;
         menu.setOnDismissListener(new PopupWindow.OnDismissListener() {
             @Override public void onDismiss() {
-                if (activeMenu == menu) clearMenuState();
+                if (activeMenu == menu) {
+                    clearMenuState();
+                    restoreOverlayAfterMenu();
+                }
             }
         });
+    }
+
+    private void hideOverlayForMenu() {
+        menuOverlayWasVisible = PerfOverlayService.isOverlayPanelVisible();
+        if (menuOverlayWasVisible) PerfOverlayService.setOverlayVisible(false);
+    }
+
+    private void restoreOverlayAfterMenu() {
+        if (!menuOverlayWasVisible) return;
+        menuOverlayWasVisible = false;
+        PerfOverlayService.setOverlayVisible(true);
     }
 
     private void dismissActiveMenu() {
         PopupWindow menu = activeMenu;
         clearMenuState();
         if (menu != null) menu.dismiss();
+        restoreOverlayAfterMenu();
     }
 
     /** Rebuild the selectable rows when the active popup changes. */
@@ -10103,7 +10429,12 @@ public final class MainActivity extends Activity {
             activeMenuSelection = (activeMenuSelection + 1) % count;
         }
         applyMenuSelection();
-        Haptics.tick(activeMenuRows.get(activeMenuSelection));
+        View selected = activeMenuRows.get(activeMenuSelection);
+        if (selected != null && selected.getWidth() > 0) {
+            selected.requestRectangleOnScreen(new Rect(0, 0,
+                    selected.getWidth(), selected.getHeight()), true);
+        }
+        Haptics.tick(selected != null ? selected : root);
     }
 
     private void activateMenuSelection() {
@@ -10193,6 +10524,7 @@ public final class MainActivity extends Activity {
         }
 
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         GlassPanel panel = new GlassPanel(this, captureBackdrop(false, 0),
                 wallpaper.accent(), 0x330B0E14, 22, true);
@@ -10274,6 +10606,7 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         dialog.setCanceledOnTouchOutside(true);
         dialog.show();
+        attachCardController(dialog, panel, panel);
     }
 
     private void createFolderWith(Item source, Item other, int page, int cell) {
@@ -10345,6 +10678,7 @@ public final class MainActivity extends Activity {
 
     private void renameDialog(final Item item, String current) {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
         GlassPanel panel = new GlassPanel(this, backdrop,
@@ -10411,6 +10745,7 @@ public final class MainActivity extends Activity {
         panel.addView(buttons);
 
         showGlassDialog(dialog, panel, backdrop, 430, 0f, true);
+        attachCardController(dialog, panel, panel);
         dialog.show();
         input.requestFocus();
         input.setSelection(input.getText().length());
@@ -10429,6 +10764,7 @@ public final class MainActivity extends Activity {
     /** Accepts either a normal URL or an Android intent: URI for a home shortcut. */
     private void showShortcutDialog(final boolean intentShortcut) {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
         GlassPanel panel = new GlassPanel(this, backdrop,
@@ -10534,6 +10870,7 @@ public final class MainActivity extends Activity {
         panel.addView(add, alp);
 
         showGlassDialog(dialog, panel, backdrop, 460, 0f, true);
+        attachCardController(dialog, panel, panel);
         dialog.show();
         name.requestFocus();
     }
@@ -10569,6 +10906,7 @@ public final class MainActivity extends Activity {
 
     private void showAppChooser() {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
         GlassPanel panel = new GlassPanel(this, backdrop,
@@ -10635,6 +10973,7 @@ public final class MainActivity extends Activity {
         panel.addView(grid, glp);
 
         showGlassDialog(dialog, panel, backdrop, 680, 0.84f);
+        attachCardController(dialog, panel, panel);
         dialog.show();
     }
 
@@ -11030,6 +11369,7 @@ public final class MainActivity extends Activity {
 
     private void styleGlassChip(TextView chip, boolean selected) {
         if (chip == null) return;
+        chip.setSelected(selected);
         chip.setTextColor(selected ? 0xFF10131A : 0xF2FFFFFF);
         chip.setBackground(Ui.rounded(selected ? wallpaper.accent() : 0x22FFFFFF,
                 Ui.dpf(this, 12), 0x33FFFFFF, Ui.dpf(this, 1)));
@@ -11367,7 +11707,8 @@ public final class MainActivity extends Activity {
      */
     private final Runnable drawerVideoFrameTick = new Runnable() {
         @Override public void run() {
-            if (drawer == null || drawer.getVisibility() != View.VISIBLE) return;
+            if (!activityResumed || drawer == null
+                    || drawer.getVisibility() != View.VISIBLE) return;
             if (drawerBackdrop == null || videoWallpaper == null
                     || videoWallpaper.getVisibility() != View.VISIBLE
                     || videoWallpaper.getWidth() <= 0) {
@@ -11382,7 +11723,7 @@ public final class MainActivity extends Activity {
                 drawerBackdrop.setVideoFrame(frame, loc[0], loc[1],
                         videoWallpaper.getWidth(), videoWallpaper.getHeight());
             }
-            handler.postDelayed(this, 100L);
+            if (activityResumed) handler.postDelayed(this, 100L);
         }
     };
 
@@ -11446,6 +11787,10 @@ public final class MainActivity extends Activity {
         drawerScrim.invalidate();
         Haptics.key(root);
         hideKeyboard();
+        content.animate().cancel();
+        content.setScaleX(1f);
+        content.setScaleY(1f);
+        content.setAlpha(1f);
         if (!animate) {
             cancelMagicLamp(false);
             drawer.setVisibility(View.GONE);
@@ -12215,16 +12560,15 @@ public final class MainActivity extends Activity {
         openFolderItem = folder;
         folderTitle.setText(store.labelFor(folder,
                 folder.title != null && !folder.title.isEmpty() ? folder.title : "Folder"));
-        folderApps.clear();
+        folderItems.clear();
         for (Item c : folder.children) {
-            if (c.type != Item.TYPE_APP) continue;
-            Apps.Entry e = findEntry(c.pkg, c.cls);
-            if (e == null) e = Apps.entryFor(this, c.pkg, c.cls);
-            folderApps.add(e);
+            if (c.type == Item.TYPE_APP || c.type == Item.TYPE_WEB) {
+                folderItems.add(c);
+            }
         }
 
         // Compact sizing: the card grows with the number of apps.
-        int n = folderApps.size();
+        int n = folderItems.size();
         if (n <= 4) folderCols = 2;
         else if (n <= 9) folderCols = 3;
         else if (n <= 16) folderCols = 4;
@@ -12340,20 +12684,37 @@ public final class MainActivity extends Activity {
             refreshVisible();
         } else {
             store.save();
-            loadFolderContents(folder);
             refreshVisible();
+            if (!storeHasTopLevel(folder.key())) {
+                closeFolder();
+            } else {
+                loadFolderContents(folder);
+            }
         }
+    }
+
+    private boolean storeHasTopLevel(String key) {
+        if (store == null || key == null) return false;
+        for (int p = 0; p < store.pageCount(); p++) {
+            for (Item it : store.page(p)) {
+                if (it != null && key.equals(it.key())) return true;
+            }
+        }
+        for (Item it : store.dock) {
+            if (it != null && key.equals(it.key())) return true;
+        }
+        return false;
     }
 
     private final class FolderAdapter extends BaseAdapter {
         @Override
         public int getCount() {
-            return folderApps.size();
+            return folderItems.size();
         }
 
         @Override
         public Object getItem(int position) {
-            return folderApps.get(position);
+            return folderItems.get(position);
         }
 
         @Override
@@ -12363,7 +12724,7 @@ public final class MainActivity extends Activity {
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
-            final Apps.Entry e = folderApps.get(position);
+            final Item item = folderItems.get(position);
             ItemView v = new ItemView(MainActivity.this);
             int cols = Math.max(1, folderCols);
             int cardW = folderCardW > 0 ? folderCardW
@@ -12377,11 +12738,20 @@ public final class MainActivity extends Activity {
             }
             v.setIconSizePx(Math.max(Ui.dp(MainActivity.this, 24), iconPx));
             v.dragEnabled = true;
-            Item item = Item.app(e.pkg, e.activity);
+            Apps.Entry e = null;
+            if (item.type == Item.TYPE_APP) {
+                e = findEntry(item.pkg, item.cls);
+                if (e == null) e = Apps.entryFor(MainActivity.this, item.pkg, item.cls);
+            }
+            String fallback = item.type == Item.TYPE_WEB
+                    ? (item.title != null && !item.title.isEmpty() ? item.title : item.url)
+                    : (e != null ? e.label : item.pkg);
+            String label = store.labelFor(item, fallback);
             Bitmap themed = store.iconFor(item);
-            if (themed == null && iconPack != null) themed = iconPack.iconFor(e.pkg, e.activity);
-            v.bind(item, e, themed, store.labelFor(item, e.label),
-                    prefs.drawerLabels());
+            if (themed == null && item.type == Item.TYPE_APP && iconPack != null) {
+                themed = iconPack.iconFor(item.pkg, item.cls);
+            }
+            v.bind(item, e, themed, label, prefs.drawerLabels());
             v.listener = folderItemListener;
             v.setLayoutParams(new android.widget.AbsListView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -12574,8 +12944,11 @@ public final class MainActivity extends Activity {
                         // Seed the default home only once per install. An
                         // intentionally emptied layout must stay empty.
                         if (store.isEmpty() && !prefs.layoutSeeded()) {
-                            seedLayout();
-                            prefs.setLayoutSeeded(true);
+                            String savedLayout = prefs.layoutJson();
+                            if (savedLayout == null || savedLayout.isEmpty()) {
+                                seedLayout();
+                                prefs.setLayoutSeeded(true);
+                            }
                         }
                         renderHome();
                         populateDock();
@@ -12792,15 +13165,17 @@ public final class MainActivity extends Activity {
         }
         if (weatherLoading) return;
         weatherLoading = true;
+        final Context appContext = getApplicationContext();
+        final boolean useLocation = prefs.weatherUseLocation();
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final Weather.Data data = Weather.load(MainActivity.this,
-                        prefs.weatherUseLocation());
+                final Weather.Data data = Weather.load(appContext, useLocation);
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         weatherLoading = false;
+                        if (isFinishing() || isDestroyed()) return;
                         if (data != null) {
                             prefs.setWeather(data.temp, data.code);
                             updateWeatherView();
@@ -12813,6 +13188,7 @@ public final class MainActivity extends Activity {
 
     private void showColourDialog(final boolean date) {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         final Backdrop backdrop = captureBackdrop(false, 0);
@@ -12838,8 +13214,11 @@ public final class MainActivity extends Activity {
 
         final ColorWheel wheel = new ColorWheel(this);
         wheel.setColour(date ? prefs.dateColor() : prefs.clockColor());
+        int wheelSize = Math.min(Ui.dp(this, 220),
+                Math.max(Ui.dp(this, 120),
+                        Math.round(getResources().getDisplayMetrics().heightPixels * 0.34f)));
         LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 220), Ui.dp(this, 220));
+                wheelSize, wheelSize);
         wlp.gravity = Gravity.CENTER_HORIZONTAL;
         wlp.topMargin = Ui.dp(this, 14);
         glass.addView(wheel, wlp);
@@ -12923,7 +13302,6 @@ public final class MainActivity extends Activity {
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
                 Haptics.click(seekBar);
-                applySettingsLive();
             }
         });
         glass.addView(bar, new LinearLayout.LayoutParams(
@@ -12991,6 +13369,8 @@ public final class MainActivity extends Activity {
 
         showGlassDialog(dialog, glass, backdrop, 460, 0f);
         dialog.show();
+        glass.setFocusableInTouchMode(true);
+        glass.requestFocus();
         attachCardController(dialog, glass, glass);
     }
 
@@ -13002,6 +13382,7 @@ public final class MainActivity extends Activity {
 
     private void showClockResizeDialog() {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         final Backdrop backdrop = captureBackdrop(false, 0);
@@ -13102,6 +13483,8 @@ public final class MainActivity extends Activity {
 
         showGlassDialog(dialog, glass, backdrop, 460, 0f);
         dialog.show();
+        glass.setFocusableInTouchMode(true);
+        glass.requestFocus();
         attachCardController(dialog, glass, glass);
     }
 
@@ -13348,6 +13731,7 @@ public final class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (isFinishing() || isDestroyed()) return;
                             LToast.makeText(MainActivity.this,
                                     "Setup saved to Downloads/" + name,
                                     Toast.LENGTH_LONG).show();
@@ -13357,6 +13741,7 @@ public final class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            if (isFinishing() || isDestroyed()) return;
                             LToast.makeText(MainActivity.this,
                                     "Could not save the setup",
                                     Toast.LENGTH_LONG).show();
@@ -13385,8 +13770,9 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmImportSetup(final SetupBackup.Snapshot snapshot) {
-        if (snapshot == null) return;
+        if (snapshot == null || isFinishing() || isDestroyed()) return;
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
         GlassPanel panel = new GlassPanel(this, backdrop,
@@ -13464,59 +13850,143 @@ public final class MainActivity extends Activity {
     }
 
     private void applySetupImport(final SetupBackup.Snapshot snapshot) {
-        if (snapshot == null) return;
+        if (snapshot == null || isFinishing() || isDestroyed()) return;
+        if (!restoreInProgress.compareAndSet(false, true)) {
+            LToast.makeText(this, "A restore is already in progress", Toast.LENGTH_SHORT).show();
+            return;
+        }
         store.save();
         LToast.makeText(this, "Restoring setup…", Toast.LENGTH_SHORT).show();
         final Context app = getApplicationContext();
         new Thread(new Runnable() {
             @Override
             public void run() {
-                String safetyName;
                 try {
-                    safetyName = SetupBackup.export(app);
-                } catch (Throwable t) {
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            LToast.makeText(MainActivity.this,
-                                    "Could not save the current setup; restore canceled",
-                                    Toast.LENGTH_LONG).show();
+                    String safetyName;
+                    try {
+                        safetyName = SetupBackup.export(app);
+                    } catch (Throwable t) {
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (isFinishing() || isDestroyed()) return;
+                                LToast.makeText(MainActivity.this,
+                                        "Could not save the current setup; restore canceled",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                        return;
+                    }
+                    try {
+                        // Serialize hardware ownership: stop Auto and manual owners,
+                        // wait for their cleanup, then replace preferences and
+                        // restore clocks through TuneControl/AutoPerfMode before
+                        // reconciling the fan last.
+                        try { AutoPerfService.disable(app); } catch (Throwable ignored) {}
+                        waitForAutoCleanup();
+                        try { PerfTuneService.disable(app); } catch (Throwable ignored) {}
+                        try { PerAppTuneService.disable(app); } catch (Throwable ignored) {}
+                        waitForTunerCleanup();
+                        try { FanControl.stopForAuto(app); } catch (Throwable ignored) {}
+
+                        SetupBackup.apply(app, snapshot);
+                        Fonts.invalidate();
+                        new Prefs(app).iconShape();
+                        // Apply restored hardware-backed settings to the live services.
+                        try { TouchMapService.refresh(app); } catch (Throwable ignored) {}
+                        Prefs restored = new Prefs(app);
+                        try { DisplayTuner.applyCalibration(app, restored); } catch (Throwable ignored) {}
+                        try {
+                            if (restored.perfOverlay()) PerfOverlayService.start(app);
+                            else PerfOverlayService.stop(app);
+                        } catch (Throwable ignored) {}
+                        try {
+                            if (restored.rgbEnabled()) RgbService.reapply(app);
+                            else RgbService.stop(app);
+                        } catch (Throwable ignored) {}
+                        if (restored.autoPerfEnabled()) {
+                            try { TuneControl.reconcile(app); } catch (Throwable ignored) {}
+                            try { AutoPerfMode.setEnabled(app, true); } catch (Throwable ignored) {}
+                        } else {
+                            try { AutoPerfMode.setEnabled(app, false); } catch (Throwable ignored) {}
+                            try { TuneControl.reconcile(app); } catch (Throwable ignored) {}
                         }
-                    });
-                    return;
-                }
-                try {
-                    SetupBackup.apply(app, snapshot);
-                    Fonts.invalidate();
-                    prefs.iconShape();
-                    final String saved = safetyName;
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            LToast.makeText(MainActivity.this,
-                                    "Setup restored · safety copy in Downloads/" + saved,
-                                    Toast.LENGTH_LONG).show();
-                            recreate();
-                        }
-                    });
-                } catch (Throwable t) {
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            LToast.makeText(MainActivity.this,
-                                    "Could not restore the setup",
-                                    Toast.LENGTH_LONG).show();
-                        }
-                    });
+                        try {
+                            FanControl.reconcile(app);
+                        } catch (Throwable ignored) {}
+                        final String saved = safetyName;
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (isFinishing() || isDestroyed()) return;
+                                LToast.makeText(MainActivity.this,
+                                        "Setup restored · safety copy in Downloads/" + saved,
+                                        Toast.LENGTH_LONG).show();
+                                recreate();
+                            }
+                        });
+                    } catch (Throwable t) {
+                        // Restore the live services against whatever preferences
+                        // are still in place instead of leaving them quiesced.
+                        try { TuneControl.reconcile(app); } catch (Throwable ignored) {}
+                        try {
+                            if (new Prefs(app).autoPerfEnabled()) {
+                                AutoPerfService.start(app);
+                            }
+                        } catch (Throwable ignored) {}
+                        try { FanControl.reconcile(app); } catch (Throwable ignored) {}
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (isFinishing() || isDestroyed()) return;
+                                LToast.makeText(MainActivity.this,
+                                        "Could not restore the setup",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                } finally {
+                    restoreInProgress.set(false);
                 }
             }
         }, "aurora-setup-restore").start();
+    }
+
+    private static void waitForAutoCleanup() {
+        long deadline = SystemClock.uptimeMillis() + 15000L;
+        while (AutoPerfService.isRunning() && SystemClock.uptimeMillis() < deadline) {
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    private static void waitForTunerCleanup() {
+        long deadline = SystemClock.uptimeMillis() + 3000L;
+        while ((PerfTuneService.isRunning() || PerAppTuneService.isRunning())
+                && SystemClock.uptimeMillis() < deadline) {
+            try {
+                Thread.sleep(20L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     /**
      * The picker runs in another app and the launcher may be recreated while it
      * is open, so remember what the chosen image is for across process death.
      */
+    private void setPendingOverlayPermission() {
+        pendingPerfOverlay = true;
+        getSharedPreferences(PICK_PREFS, MODE_PRIVATE).edit()
+                .putBoolean(KEY_PENDING_OVERLAY, true).apply();
+    }
+
     private void persistPickState() {
         getSharedPreferences("pavo_pick", MODE_PRIVATE).edit()
                 .putInt("mode", pickMode)
@@ -13621,6 +14091,7 @@ public final class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
+                                if (isFinishing() || isDestroyed()) return;
                                 confirmImportSetup(snapshot);
                             }
                         });
@@ -13628,6 +14099,7 @@ public final class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override
                             public void run() {
+                                if (isFinishing() || isDestroyed()) return;
                                 LToast.makeText(MainActivity.this,
                                         "That is not a valid Pavo setup backup",
                                         Toast.LENGTH_LONG).show();
@@ -13716,7 +14188,6 @@ public final class MainActivity extends Activity {
                                 return;
                             }
                             store.setIcon(chosenTarget, bmp);
-                            bmp.recycle();
                             refreshVisible();
                             LToast.makeText(MainActivity.this, "Icon updated",
                                     Toast.LENGTH_SHORT).show();
@@ -13758,7 +14229,7 @@ public final class MainActivity extends Activity {
                                 return;
                             }
                             prefs.setWallpaperMode(Prefs.MODE_CUSTOM);
-                            wallpaper.setMode(Prefs.MODE_CUSTOM);
+                            wallpaper.refreshWallpaper();
                             applyWallpaperPresentation();
                             LToast.makeText(MainActivity.this, "Wallpaper updated",
                                     Toast.LENGTH_SHORT).show();
@@ -13809,8 +14280,8 @@ public final class MainActivity extends Activity {
         if (s != null) s.close();
         int sample = 1;
         while (bounds.outWidth > 0 && bounds.outHeight > 0
-                && (bounds.outWidth / (sample * 2) >= max
-                || bounds.outHeight / (sample * 2) >= max)) {
+                && (bounds.outWidth / sample > max
+                || bounds.outHeight / sample > max)) {
             sample *= 2;
         }
         BitmapFactory.Options opts = new BitmapFactory.Options();
@@ -13980,6 +14451,7 @@ public final class MainActivity extends Activity {
             final boolean copied = ok;
             final File chosen = target;
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (!copied || !chosen.isFile() || chosen.length() == 0) {
                     LToast.makeText(this, "Could not load that video",
                             Toast.LENGTH_SHORT).show();
@@ -14070,6 +14542,7 @@ public final class MainActivity extends Activity {
             prefs.setWallpaperHistoryPath(source.getAbsolutePath());
             prefs.setWallpaperMode(Prefs.MODE_CUSTOM);
             wallpaper.setMode(Prefs.MODE_CUSTOM);
+            wallpaper.refreshWallpaper();
             applyWallpaperPresentation();
             final File saved = new File(getFilesDir(), "wallpaper.png");
             new Thread(() -> setSystemWallpaperFromFile(saved),
@@ -14165,6 +14638,44 @@ public final class MainActivity extends Activity {
         }
     }
 
+    /** Open the system live-wallpaper picker, including third-party providers. */
+    private void openLiveWallpaperChooser() {
+        pendingLiveWallpaper = true;
+        try {
+            startActivity(new Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER));
+        } catch (Throwable t) {
+            pendingLiveWallpaper = false;
+            LToast.makeText(this, "No live wallpaper picker found",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** Open the system chooser for apps that set a wallpaper (third-party included). */
+    private void openWallpaperApps() {
+        Intent picker = new Intent(Intent.ACTION_SET_WALLPAPER);
+        try {
+            if (getPackageManager().queryIntentActivities(picker, 0).isEmpty()) {
+                LToast.makeText(this, "No wallpaper apps found",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            long before = Long.MIN_VALUE;
+            try {
+                before = WallpaperManager.getInstance(this)
+                        .getWallpaperId(WallpaperManager.FLAG_SYSTEM);
+            } catch (Throwable ignored) {
+            }
+            pendingThirdPartyWallpaper = true;
+            pendingWallpaperBeforeId = before;
+            startActivity(Intent.createChooser(picker, "Wallpaper apps"));
+        } catch (Throwable t) {
+            pendingThirdPartyWallpaper = false;
+            pendingWallpaperBeforeId = Long.MIN_VALUE;
+            LToast.makeText(this, "Could not open wallpaper apps",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private boolean isImageWallpaper(ComponentName component) {
         if (component == null) return false;
         String name = component.getClassName();
@@ -14201,8 +14712,7 @@ public final class MainActivity extends Activity {
             android.content.SharedPreferences sp =
                     getSharedPreferences(Prefs.FILE, MODE_PRIVATE);
             if (sp.getBoolean("feature_defaults_v2", false)) return;
-            boolean existing = sp.getBoolean("setup_done", false)
-                    || sp.getBoolean("defaults_applied", false);
+            boolean existing = Defaults.isExistingInstall(this);
             android.content.SharedPreferences.Editor edit = sp.edit();
             if (existing) {
                 if (!sp.contains("fan_control_enabled")) {
@@ -14263,7 +14773,7 @@ public final class MainActivity extends Activity {
     }
 
     private void applyWallpaperPresentation() {
-        if (root == null || wallpaper == null) return;
+        if (root == null || wallpaper == null || videoWallpaper == null) return;
         Window window = getWindow();
         int mode = prefs == null ? Prefs.MODE_DEVICE : prefs.wallpaperMode();
         String videoPath = prefs == null ? "" : prefs.videoWallpaper();
@@ -14286,7 +14796,14 @@ public final class MainActivity extends Activity {
         }
         videoWallpaper.setVisibility(View.GONE);
         videoWallpaper.stop();
-        if (shouldShowLiveWallpaper()) {
+        boolean liveSystem = shouldShowLiveWallpaper();
+        boolean deviceWindow = mode == Prefs.MODE_DEVICE
+                && (liveSystem || systemWallpaperWindowFallback
+                || !WallpaperView.canLoadSystemWallpaper(this));
+        if (deviceWindow) {
+            // Fallback when the wallpaper bitmap cannot be read: let the system
+            // wallpaper window show through the transparent launcher so changes
+            // made by Backdrops or any other app are still reflected.
             wallpaper.setAccentTracking(false);
             wallpaper.setVisibility(View.GONE);
             root.setBackgroundColor(Color.TRANSPARENT);
@@ -14300,6 +14817,7 @@ public final class MainActivity extends Activity {
             root.setBackgroundColor(Color.BLACK);
             window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER);
             window.setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+            if (mode == Prefs.MODE_DEVICE) updateAccentFromLiveWallpaper();
         }
     }
 
@@ -14398,8 +14916,10 @@ public final class MainActivity extends Activity {
     private void setSystemWallpaper(Bitmap bitmap) {
         if (bitmap == null) return;
         try {
-            WallpaperManager.getInstance(this).setBitmap(bitmap, null, true,
-                    WallpaperManager.FLAG_SYSTEM);
+            WallpaperManager wm = WallpaperManager.getInstance(this);
+            wm.setBitmap(bitmap, null, true, WallpaperManager.FLAG_SYSTEM);
+            WallpaperView.noteSystemSynced(
+                    wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM));
         } catch (Throwable ignored) {
         }
     }
@@ -14412,8 +14932,8 @@ public final class MainActivity extends Activity {
             BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
             int sample = 1;
             while (bounds.outWidth > 0 && bounds.outHeight > 0
-                    && (bounds.outWidth / (sample * 2) >= 2560
-                    || bounds.outHeight / (sample * 2) >= 2560)) {
+                    && (bounds.outWidth / sample > 2560
+                    || bounds.outHeight / sample > 2560)) {
                 sample *= 2;
             }
             BitmapFactory.Options opts = new BitmapFactory.Options();
@@ -14481,7 +15001,7 @@ public final class MainActivity extends Activity {
     private static File wallpaperDir() {
         File base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES);
         File dir = new File(base, "Pavo Wallpapers");
-        File legacy = new File(base, "Pavo Wallpapers");
+        File legacy = new File(base, "Aurora Wallpapers");
         try {
             if (legacy.isDirectory()) {
                 if (!dir.exists()) dir.mkdirs();
@@ -14554,6 +15074,7 @@ public final class MainActivity extends Activity {
 
     private void showWallpaperCard() {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         final ControllerNav nav = new ControllerNav(this, null);
@@ -14822,7 +15343,7 @@ public final class MainActivity extends Activity {
                                 removeWallpaperItem(selectedItem);
                                 items.clear();
                                 items.addAll(builtins);
-                                items.addAll(live);
+                                items.addAll(liveWallpapers());
                                 items.addAll(videoWallpapers());
                                 items.addAll(wallpaperHistory());
                                 if (adapterHolder[0] != null) {
@@ -14914,6 +15435,48 @@ public final class MainActivity extends Activity {
         choose.setClickable(true);
         card.addView(choose, chooseLp);
 
+        LinearLayout appsRow = new LinearLayout(this);
+        appsRow.setOrientation(LinearLayout.HORIZONTAL);
+        appsRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView liveApps = new LTextView(this);
+        liveApps.setText("LIVE WALLPAPERS");
+        styleTextButton(liveApps, false);
+        liveApps.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        liveApps.setPadding(Ui.dp(this, 8), Ui.dp(this, 9), Ui.dp(this, 8), Ui.dp(this, 9));
+        liveApps.setFocusable(true);
+        liveApps.setClickable(true);
+        liveApps.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Haptics.click(v);
+                dialog.dismiss();
+                openLiveWallpaperChooser();
+            }
+        });
+        appsRow.addView(liveApps, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        appsRow.addView(new Space(this), new LinearLayout.LayoutParams(
+                Ui.dp(this, 8), 1));
+        TextView wallpaperApps = new LTextView(this);
+        wallpaperApps.setText("WALLPAPER APPS");
+        styleTextButton(wallpaperApps, false);
+        wallpaperApps.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        wallpaperApps.setPadding(Ui.dp(this, 8), Ui.dp(this, 9), Ui.dp(this, 8), Ui.dp(this, 9));
+        wallpaperApps.setFocusable(true);
+        wallpaperApps.setClickable(true);
+        wallpaperApps.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Haptics.click(v);
+                dialog.dismiss();
+                openWallpaperApps();
+            }
+        });
+        appsRow.addView(wallpaperApps, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams appsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        appsLp.topMargin = Ui.dp(this, 8);
+        card.addView(appsRow, appsLp);
+
         dialog.setOnDismissListener(new Dialog.OnDismissListener() {
             @Override public void onDismiss(android.content.DialogInterface d) { nav.release(); }
         });
@@ -14960,8 +15523,8 @@ public final class MainActivity extends Activity {
 
         int sample = 1;
         while (bounds.outWidth > 0 && bounds.outHeight > 0
-                && (bounds.outWidth / (sample * 2) >= max
-                || bounds.outHeight / (sample * 2) >= max)) {
+                && (bounds.outWidth / sample > max
+                || bounds.outHeight / sample > max)) {
             sample *= 2;
         }
         BitmapFactory.Options opts = new BitmapFactory.Options();
@@ -15187,6 +15750,7 @@ public final class MainActivity extends Activity {
         settingsSubmenuGlass.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
                 Ui.dp(this, 14), Ui.dp(this, 8));
         ScrollView subScroll = new ScrollView(this);
+        settingsSubmenuScroll = subScroll;
         subScroll.setFillViewport(false);
         subScroll.setVerticalScrollBarEnabled(true);
         subScroll.addView(content, new ScrollView.LayoutParams(
@@ -15362,6 +15926,7 @@ public final class MainActivity extends Activity {
 
     private void closeSettingsSubmenu() {
         settingsSubmenuKey = null;
+        settingsSubmenuScroll = null;
         clearSettingsFocus();
         if (settingsSubmenuScrim != null && settingsSubmenuScrim.getParent() instanceof ViewGroup) {
             ((ViewGroup) settingsSubmenuScrim.getParent()).removeView(settingsSubmenuScrim);
@@ -15387,11 +15952,13 @@ public final class MainActivity extends Activity {
 
     private boolean handleSettingsKey(int keyCode, KeyEvent event) {
         if (settingsDialog == null || settingsRootView == null) return false;
+        if (ControllerNav.isSyntheticStickDpad(event)) return true;
         int dir = keyDirection(keyCode);
         boolean select = isSelectKey(keyCode);
         boolean back = isBackKey(keyCode);
         if (dir < 0 && !select && !back) return false;
         if (event.getAction() != KeyEvent.ACTION_DOWN) return true;
+        if (dir >= 0) ControllerNav.noteExternalDpad(event);
         if (back) {
             if (event.getRepeatCount() == 0) {
                 Haptics.key(settingsRootView);
@@ -15423,6 +15990,7 @@ public final class MainActivity extends Activity {
         boolean joystick = (source & InputDevice.SOURCE_JOYSTICK) != 0
                 || (source & InputDevice.SOURCE_GAMEPAD) != 0;
         if (!joystick) return false;
+        if (ControllerNav.externalDpadRecent()) return true;
         float rx = SliderStick.rightX(event);
         if (SliderStick.active(rx)) {
             refreshSettingsFocusList();
@@ -15436,7 +16004,8 @@ public final class MainActivity extends Activity {
         }
         float ry = StickScroll.rightY(event);
         if (StickScroll.active(ry)) {
-            View scroll = settingsMainScroll;
+            View scroll = settingsSubmenuGlass != null && settingsSubmenuScroll != null
+                    ? settingsSubmenuScroll : settingsMainScroll;
             if (scroll == null) {
                 refreshSettingsFocusList();
                 if (settingsFocusIndex >= 0 && settingsFocusIndex < settingsFocusList.size()) {
@@ -15516,6 +16085,16 @@ public final class MainActivity extends Activity {
             out.add(v);
             return;
         }
+        if (v instanceof android.widget.GridView || v instanceof ScrollView
+                || v instanceof HorizontalScrollView || v instanceof GlassPanel) {
+            if (v instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) v;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    collectSettingsTargets(group.getChildAt(i), out);
+                }
+            }
+            return;
+        }
         if (v.isClickable()) {
             out.add(v);
             return;
@@ -15525,6 +16104,18 @@ public final class MainActivity extends Activity {
             for (int i = 0; i < group.getChildCount(); i++) {
                 collectSettingsTargets(group.getChildAt(i), out);
             }
+        }
+    }
+
+    private void collectDialogTargets(View content, List<View> out) {
+        if (content == null) return;
+        if (content instanceof ViewGroup && content.isClickable()) {
+            ViewGroup group = (ViewGroup) content;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                collectSettingsTargets(group.getChildAt(i), out);
+            }
+        } else {
+            collectSettingsTargets(content, out);
         }
     }
 
@@ -15670,7 +16261,7 @@ public final class MainActivity extends Activity {
                     }
                     return true;
                 }
-                if (rows.isEmpty()) collectSettingsTargets(content, rows);
+                if (rows.isEmpty()) collectDialogTargets(content, rows);
                 if (rows.isEmpty()) return true;
                 if (select) {
                     if (event.getRepeatCount() > 0) return true;
@@ -15690,7 +16281,14 @@ public final class MainActivity extends Activity {
                 if (event.getRepeatCount() > 0 && now - lastNav[0] < 80L) return true;
                 lastNav[0] = now;
                 if (index[0] < 0) index[0] = 0;
-                else if (dir == 0 || dir == 2) index[0] = (index[0] - 1 + rows.size()) % rows.size();
+                if (index[0] < rows.size() && rows.get(index[0]) instanceof ColorWheel
+                        && (dir == 0 || dir == 1)) {
+                    ColorWheel wheel = (ColorWheel) rows.get(index[0]);
+                    wheel.nudge(dir == 0 ? -5f : 5f, 0f);
+                    Haptics.tick(wheel);
+                    return true;
+                }
+                if (dir == 0 || dir == 2) index[0] = (index[0] - 1 + rows.size()) % rows.size();
                 else index[0] = (index[0] + 1) % rows.size();
                 View target = rows.get(index[0]);
                 View ringTarget = target;
@@ -15726,7 +16324,7 @@ public final class MainActivity extends Activity {
             public boolean onGenericMotion(View v, MotionEvent event) {
                 if (!SliderStick.isGamepad(event)
                         || event.getActionMasked() != MotionEvent.ACTION_MOVE) return false;
-                if (rows.isEmpty()) collectSettingsTargets(content, rows);
+                if (rows.isEmpty()) collectDialogTargets(content, rows);
                 if (index[0] < 0 || index[0] >= rows.size()) return false;
                 View target = rows.get(index[0]);
                 if (!(target instanceof SeekBar)) return false;
@@ -15753,11 +16351,13 @@ public final class MainActivity extends Activity {
         refreshSettingsFocusList();
         if (settingsFocusList.isEmpty()) return;
         int count = settingsFocusList.size();
-        View current = settingsFocusIndex >= 0 && settingsFocusIndex < count
-                ? settingsFocusList.get(settingsFocusIndex) : null;
+        int steps = Math.max(1, Math.min(6, multiplier));
         if (settingsFocusIndex < 0) settingsFocusIndex = 0;
-        else if (dir == 0 || dir == 2) settingsFocusIndex = (settingsFocusIndex - 1 + count) % count;
-        else settingsFocusIndex = (settingsFocusIndex + 1) % count;
+        else if (dir == 0 || dir == 2) {
+            settingsFocusIndex = ((settingsFocusIndex - steps) % count + count) % count;
+        } else {
+            settingsFocusIndex = (settingsFocusIndex + steps) % count;
+        }
         showSettingsFocus();
         Haptics.tick(settingsFocusList.get(settingsFocusIndex));
     }
@@ -15865,6 +16465,7 @@ public final class MainActivity extends Activity {
         settingsCategoryIcons.clear();
         settingsCardShifted = false;
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
 
@@ -16047,6 +16648,10 @@ public final class MainActivity extends Activity {
             @Override
             public void onValue(int value) {
                 prefs.setIconDp(value);
+            }
+        }, new Runnable() {
+            @Override
+            public void run() {
                 renderHome();
                 populateDock();
                 if (drawerAdapter != null) drawerAdapter.notifyDataSetChanged();
@@ -16128,19 +16733,26 @@ public final class MainActivity extends Activity {
 
         panel.use("Feedback");
         addSection(panel, "Feedback");
-        addSwitch(panel, "Haptic feedback", prefs.hapticsEnabled(), new BoolCallback() {
+        TextView openHaptics = new LTextView(this);
+        openHaptics.setText("Open Haptics app");
+        styleTextButton(openHaptics, false);
+        LinearLayout.LayoutParams openHapticsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        openHapticsLp.topMargin = Ui.dp(this, 4);
+        openHaptics.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onValue(boolean value) {
-                prefs.setHapticsEnabled(value);
-                if (value) Haptics.click(panel);
+            public void onClick(View v) {
+                Haptics.click(v);
+                startBuiltIn(new Intent(MainActivity.this, HapticsActivity.class));
             }
         });
-        addSlider(panel, "Haptic strength", 0, 100, prefs.hapticsStrength(), new IntCallback() {
-            @Override
-            public void onValue(int value) {
-                prefs.setHapticsStrength(value);
-            }
-        });
+        panel.addView(openHaptics, openHapticsLp);
+        TextView hapticsHint = new LTextView(this);
+        hapticsHint.setText("Haptic feedback, call and notification strength, and preview pulses live in the Haptics app.");
+        hapticsHint.setTextColor(0x66FFFFFF);
+        hapticsHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        hapticsHint.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        panel.addView(hapticsHint);
 
         panel.use("Controls");
         addSection(panel, "Controller shortcuts");
@@ -16302,7 +16914,7 @@ public final class MainActivity extends Activity {
                             return;
                         }
                         if (!Settings.canDrawOverlays(MainActivity.this)) {
-                            pendingPerfOverlay = true;
+                            setPendingOverlayPermission();
                             LToast.makeText(MainActivity.this,
                                     "Allow Pavo to display over other apps",
                                     Toast.LENGTH_LONG).show();
@@ -16474,7 +17086,7 @@ public final class MainActivity extends Activity {
         grant.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                pendingPerfOverlay = true;
+                setPendingOverlayPermission();
                 dialog.dismiss();
                 openOverlayPermission();
             }
@@ -16627,6 +17239,27 @@ public final class MainActivity extends Activity {
         wallRow.addView(device);
         panel.addView(wallRow);
 
+        TextView library = new LTextView(this);
+        library.setText("Wallpaper library (live, recent & apps)…");
+        styleTextButton(library, false);
+        library.setFocusable(true);
+        library.setClickable(true);
+        library.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                Haptics.click(v);
+                if (settingsDialog != null) settingsDialog.dismiss();
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (!isFinishing() && !isDestroyed()) showWallpaperCard();
+                    }
+                }, 160L);
+            }
+        });
+        LinearLayout.LayoutParams libraryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        libraryLp.topMargin = Ui.dp(this, 8);
+        panel.addView(library, libraryLp);
+
         addSwitch(panel, "Pavo backdrop", prefs.wallpaperMode() == Prefs.MODE_AURORA,
                 new BoolCallback() {
                     @Override
@@ -16741,7 +17374,10 @@ public final class MainActivity extends Activity {
                 {"Fonts", "Fonts"},
                 {"Gestures", "Gestures"},
                 {"Feedback", "Feedback & haptics"},
+                {"Controls", "Controller shortcuts"},
                 {"Widgets", "Clock, weather & status"},
+                {"Performance", "Performance overlay"},
+                {"Wallpaper", "Wallpaper"},
                 {"Display", "Display"},
                 {"Backup", "Backup & restore"},
                 {"Language", "Language"}
@@ -16764,6 +17400,7 @@ public final class MainActivity extends Activity {
         reset.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                try { DisplayTuner.resetCalibration(); } catch (Throwable ignored) {}
                 prefs.resetStyle();
                 wallpaper.setBlurRadius(prefs.blur());
                 wallpaper.setMode(prefs.wallpaperMode());
@@ -17025,6 +17662,7 @@ public final class MainActivity extends Activity {
 
     private void showLanguageDialog() {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCanceledOnTouchOutside(true);
         final Backdrop backdrop = captureBackdrop(false, 0);
@@ -17437,6 +18075,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < chips.size() && i < keys.length; i++) {
             TextView chip = chips.get(i);
             boolean on = keys[i].equals(selected);
+            chip.setSelected(on);
             if (on) {
                 chip.setTextColor(0xFF0B0E12);
                 chip.setBackground(Ui.rounded(0xFFF2F4F8, Ui.dpf(this, 17)));
@@ -17450,6 +18089,11 @@ public final class MainActivity extends Activity {
 
     private SeekBar addSlider(LinearLayout parent, String name, int min, int max, int value,
                               final IntCallback callback) {
+        return addSlider(parent, name, min, max, value, callback, null);
+    }
+
+    private SeekBar addSlider(LinearLayout parent, String name, int min, int max, int value,
+                              final IntCallback callback, final Runnable onDone) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, Ui.dp(this, 5), 0, 0);
@@ -17485,6 +18129,9 @@ public final class MainActivity extends Activity {
         bar.setProgressBackgroundTintList(ColorStateList.valueOf(0x33FFFFFF));
         bar.setPadding(Ui.dp(this, 14), Ui.dp(this, 2), Ui.dp(this, 14), 0);
 
+        if (bar.getId() == View.NO_ID) bar.setId(View.generateViewId());
+        label.setLabelFor(bar.getId());
+        bar.setContentDescription(Loc.s(this, name));
         final String suffix = name.contains("opacity") || name.equals("Saturation")
                 || name.equals("Glow") ? "%" : "";
         final long[] lastHaptic = {0L};
@@ -17495,7 +18142,6 @@ public final class MainActivity extends Activity {
                 valueView.setText(v + suffix);
                 if (fromUser) {
                     callback.onValue(v);
-                    scheduleLiveSettings();
                     long now = android.os.SystemClock.uptimeMillis();
                     if (now - lastHaptic[0] >= 45L) {
                         lastHaptic[0] = now;
@@ -17512,7 +18158,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
                 Haptics.click(seekBar);
-                applySettingsLive();
+                if (onDone != null) onDone.run();
             }
         });
 
@@ -17522,37 +18168,6 @@ public final class MainActivity extends Activity {
         return bar;
     }
 
-    private boolean liveSettingsPosted;
-
-    /** Coalesce rapid slider changes into one repaint. */
-    private void scheduleLiveSettings() {
-        if (liveSettingsPosted) return;
-        liveSettingsPosted = true;
-        handler.postDelayed(new Runnable() {
-            @Override public void run() {
-                liveSettingsPosted = false;
-                applySettingsLive();
-            }
-        }, 90L);
-    }
-
-    /**
-     * Re-apply every visual setting immediately so a change is visible on the
-     * home behind the panel, instead of only after closing it.
-     */
-    private void applySettingsLive() {
-        if (isFinishing() || isDestroyed()) return;
-        try {
-            ThemeColors.initialize(this);
-            applyColorTuning();
-            applyWallpaperPresentation();
-            if (dock != null) populateDock();
-            renderHome();
-            if (pager != null) updateDots(pager.currentPage(), pager.pageCount());
-            updateHeaderStatus();
-        } catch (Throwable ignored) {
-        }
-    }
 
     private void addSwitch(LinearLayout parent, String name, boolean value,
                            final BoolCallback callback) {
@@ -17571,12 +18186,14 @@ public final class MainActivity extends Activity {
         Switch sw = new Switch(this);
         sw.setChecked(value);
         sw.setShowText(false);
+        if (sw.getId() == View.NO_ID) sw.setId(View.generateViewId());
+        label.setLabelFor(sw.getId());
+        sw.setContentDescription(Loc.s(this, name));
         sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
                 Haptics.click(buttonView);
                 callback.onValue(isChecked);
-                applySettingsLive();
             }
         });
         row.addView(sw);
@@ -17632,6 +18249,7 @@ public final class MainActivity extends Activity {
 
     private void showSleepAccessibilityHelp() {
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
         GlassPanel panel = new GlassPanel(this, backdrop,
@@ -17690,12 +18308,14 @@ public final class MainActivity extends Activity {
         panel.addView(buttons);
 
         showGlassDialog(dialog, panel, backdrop, 460, 0f);
+        attachCardController(dialog, panel, panel);
         dialog.show();
     }
 
     private void showQuickSettingsHelp() {
         // Not enabled yet: offer to turn the gesture helper on.
         final Dialog dialog = new Dialog(this);
+        rememberDialog(dialog);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         final Backdrop backdrop = captureBackdrop(false, 0);
         GlassPanel panel = new GlassPanel(this, backdrop,
@@ -17755,6 +18375,7 @@ public final class MainActivity extends Activity {
         panel.addView(buttons);
 
         showGlassDialog(dialog, panel, backdrop, 460, 0f);
+        attachCardController(dialog, panel, panel);
         dialog.show();
     }
 
@@ -18236,17 +18857,42 @@ public final class MainActivity extends Activity {
         return focused;
     }
 
+    private java.util.List<View> headerControlsInOrder() {
+        java.util.List<View> out = new java.util.ArrayList<>();
+        if (recordingStatusGlyph != null
+                && recordingStatusGlyph.getVisibility() == View.VISIBLE
+                && recordingStatusGlyph.isEnabled()) out.add(recordingStatusGlyph);
+        if (bluetoothStatusGlyph != null
+                && bluetoothStatusGlyph.getVisibility() == View.VISIBLE
+                && bluetoothStatusGlyph.isEnabled()) out.add(bluetoothStatusGlyph);
+        if (soundStatusGlyph != null
+                && soundStatusGlyph.getVisibility() == View.VISIBLE
+                && soundStatusGlyph.isEnabled()) out.add(soundStatusGlyph);
+        if (batteryPill != null
+                && batteryPill.getVisibility() == View.VISIBLE
+                && batteryPill.isEnabled()) out.add(batteryPill);
+        return out;
+    }
+
     private boolean moveControllerFocus(int dir) {
         lastControllerMoveAt = System.currentTimeMillis();
         restoreStrayHeaderFocus();
-        // Android's default window focus after a dialog or a resume lands on the
-        // status row (the recording glyph). A direction press should return to
-        // the home icons instead of navigating the status row.
         View headerFocus = getCurrentFocus();
         android.util.Log.d("PavoLog", "move " + dir + " focus="
                 + ControllerNav.describe(headerFocus) + " header=" + isHeaderControl(headerFocus));
         if (isHeaderControl(headerFocus) && !isDrawerVisible() && !isFolderVisible()) {
             controllerActive = true;
+            java.util.List<View> headers = headerControlsInOrder();
+            int idx = headers.indexOf(headerFocus);
+            if ((dir == 0 || dir == 1) && idx >= 0) {
+                int next = idx + (dir == 1 ? 1 : -1);
+                if (next >= 0 && next < headers.size()) {
+                    headers.get(next).requestFocus();
+                    Haptics.tick(headers.get(next));
+                    return true;
+                }
+            }
+            if (dir == 2) return true;
             ensureControllerFocus();
             return true;
         }
@@ -18649,8 +19295,10 @@ public final class MainActivity extends Activity {
         if (isSelectKey(code)) {
             if (event.getRepeatCount() > 0) return true;
             controllerActive = true;
+            View focused = getCurrentFocus();
             if (code == KeyEvent.KEYCODE_BUTTON_A
-                    && getCurrentFocus() instanceof ItemView) {
+                    && (focused instanceof ItemView
+                        || focused == recordingStatusGlyph)) {
                 beginControllerALongPress();
                 return true;
             }
@@ -18939,7 +19587,7 @@ public final class MainActivity extends Activity {
                         dismissActiveMenu();
                         return true;
                     }
-                    activeMenu = null;
+                    dismissActiveMenu();
                 }
                 cancelEmptyLongPress();
                 boolean emptyPoint = !drawerOpen && !folderOpen && !dragging
@@ -18947,6 +19595,7 @@ public final class MainActivity extends Activity {
                         && isEmptyHomePoint(ev.getRawX(), ev.getRawY());
                 if (emptyPoint) {
                     emptyArmed = true;
+                    emptyLongFired = false;
                     emptyTapCandidate = prefs.sleepEnabled();
                     emptyDownX = ev.getRawX();
                     emptyDownY = ev.getRawY();
@@ -18956,7 +19605,7 @@ public final class MainActivity extends Activity {
                 }
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (emptyArmed) {
+                if (emptyArmed || emptyLongFired) {
                     float mdx = ev.getRawX() - emptyDownX;
                     float mdy = ev.getRawY() - emptyDownY;
                     if (Math.hypot(mdx, mdy) > Ui.dpf(this, 9)) {
@@ -18966,6 +19615,13 @@ public final class MainActivity extends Activity {
                 }
                 break;
             case MotionEvent.ACTION_UP:
+                if (emptyLongFired) {
+                    float menuX = emptyDownX;
+                    float menuY = emptyDownY;
+                    cancelEmptyLongPress();
+                    if (!dragging && dragSource == null) showHomeMenu(menuX, menuY);
+                    break;
+                }
                 if (emptyTapCandidate && prefs.sleepEnabled()) {
                     float dx = ev.getRawX() - emptyDownX;
                     float dy = ev.getRawY() - emptyDownY;
@@ -19001,14 +19657,20 @@ public final class MainActivity extends Activity {
                 case MotionEvent.ACTION_DOWN:
                     folderState.downX = ev.getRawX();
                     folderState.downY = ev.getRawY();
+                    boolean folderOnGrid = folderGrid != null
+                            && pointInView(folderGrid, ev.getRawX(), ev.getRawY());
+                    folderCloseArmed = !(folderOnGrid
+                            && folderGrid.canScrollVertically(-1));
                     break;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL: {
                     float dx = ev.getRawX() - folderState.downX;
                     float dy = ev.getRawY() - folderState.downY;
-                    if (dy > Ui.dpf(this, 80) && Math.abs(dy) > Math.abs(dx)) {
+                    if (folderCloseArmed && dy > Ui.dpf(this, 80)
+                            && Math.abs(dy) > Math.abs(dx)) {
                         closeFolder();
                     }
+                    folderCloseArmed = false;
                     break;
                 }
             }
@@ -19019,11 +19681,11 @@ public final class MainActivity extends Activity {
                     drawerState.downY = ev.getRawY();
                     recycleDrawerCloseVelocity();
                     drawerCloseArmed = false;
+                    boolean onGrid = pointInView(drawerGrid, ev.getRawX(), ev.getRawY());
+                    boolean canScrollUp = drawerGrid != null
+                            && drawerGrid.canScrollVertically(-1);
+                    drawerCloseArmed = !(onGrid && canScrollUp);
                     if (!drawerPopup) {
-                        boolean onGrid = pointInView(drawerGrid, ev.getRawX(), ev.getRawY());
-                        boolean canScrollUp = drawerGrid != null
-                                && drawerGrid.canScrollVertically(-1);
-                        drawerCloseArmed = !(onGrid && canScrollUp);
                         drawerCloseVelocity = VelocityTracker.obtain();
                         drawerCloseVelocity.addMovement(ev);
                     }
@@ -19062,7 +19724,8 @@ public final class MainActivity extends Activity {
                     if (!drawerCloseSwipeActive) {
                         float dx = ev.getRawX() - drawerState.downX;
                         float dy = ev.getRawY() - drawerState.downY;
-                        if (drawerPopup && dy > Ui.dpf(this, 80)
+                        if (drawerPopup && drawerCloseArmed
+                                && dy > Ui.dpf(this, 80)
                                 && Math.abs(dy) > Math.abs(dx)) {
                             closeDrawer();
                         }
@@ -19239,6 +19902,7 @@ public final class MainActivity extends Activity {
 
     private void cancelEmptyLongPress() {
         emptyArmed = false;
+        emptyLongFired = false;
         handler.removeCallbacks(emptyLongPress);
     }
 

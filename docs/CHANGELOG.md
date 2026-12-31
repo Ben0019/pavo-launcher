@@ -2,12 +2,77 @@
 
 Every release in plain language: what changed, why it matters, and nothing else.
 
+## 1.0.63 — 31 Dec 2026
+
+### Wallpaper changes from third-party apps
+
+- Pavo now accepts wallpapers set by third-party apps such as Backdrops, including when the launcher was using a bundled or custom wallpaper.
+- On Android 14+, when photo permission is not granted, the launcher reads the current system wallpaper through PServer/root so the home screen, dock glass and drawer backdrop all update to the new image.
+- If the wallpaper image cannot be read at all, Pavo falls back to the transparent system wallpaper window instead of showing a placeholder gradient.
+- Newly set wallpapers update the launcher's accent colour and keep the wallpaper in sync without restarting the launcher.
+
+## 1.0.62 — 31 Dec 2026
+
+### Home, menus and settings
+
+- Long-press menus for the home screen, clock and widgets open on release and stay on-screen; tall menus scroll on short/landscape displays.
+- Settings categories for Controller shortcuts, Performance overlay and Wallpaper are reachable; the Wallpaper section opens the full wallpaper library.
+- Controller and D-pad navigation reaches every dialog and the colour wheel; sliders, switches and chips carry accessibility labels.
+- Glass tint, light glass and menu saturation/darkness settings now affect the launcher; Reset style also resets display calibration.
+- Leaving and returning to the launcher no longer reloads the same wallpaper or loses widget updates; resize state, folder gestures and drawer idle handling are cleaned up.
+- Wallpapers applied from history now refresh immediately; the older Aurora Wallpapers folder is migrated properly.
+
+### Wallpaper from third-party apps
+
+- Added Live Wallpapers and Wallpaper Apps buttons to the wallpaper card. Live Wallpapers opens the system live-wallpaper picker, and Wallpaper Apps opens the system chooser listing third-party wallpaper apps.
+- The wallpaper library lists installed live wallpapers from third-party services, and wallpaper changes made by other apps are picked up instead of being overwritten by Pavo's own copy.
+
+### Setup, backup and reliability
+
+- Restoring a setup validates preference types and ranges, preserves migration markers, runs one restore at a time, restores wallpaper history, and reconciles the performance overlay, RGB and tuner/fan services afterwards.
+- Export and import use the same size limits and safely guard pending overlay permission and widget bindings.
+- Charge separation restores automatic rules when manual separation fails; the performance overlay requires overlay permission; the Sideview shortcut no longer collides with another controller shortcut.
+- Background widget polling pauses off-screen, pending taps cancel on disconnect, and async loads no longer post to a destroyed activity.
+
 ## 1.0.61 — 31 Dec 2026
+
+### Setup backup
+
+- Restoring a setup now checks the backup’s tuner, Auto and fan settings and rejects corrupt or duplicate entries instead of risking a broken tuner.
+- Restoring a setup cleanly stops Auto and tuner loops first, then restores your saved clocks, per-app tuner and fan control.
+- Setup backups still leave charging safety rules out.
+
+### Performance Tuner
+
+- Turning the tuner switch on keeps your saved clock profile and HOLD choice, and does not replace an existing profile with Balanced.
+- Turning the tuner switch off releases clocks safely and stops fighting Auto or another tuner.
+- Existing installs keep their wallpaper, tuning and HOLD settings after updating.
+- Tuner, per-app and Auto services restart correctly after boot, accessibility reconnects and setup restore.
+- Quick Controls and the overlay presets keep efficiency and performance governors separate and never overwrite a saved profile with invalid values.
+
+### Quick Controls and overlay
+
+- Manual performance presets are ignored while Auto or another tuner owns clocks, instead of silently turning Auto off.
+- Preset and status messages now use the launcher’s language lookup instead of hard-coded English text.
+- Performance mode changes in the overlay and control sheet now use the same firmware write, keep fan settings when Pavo is not managing the fan, and respect Auto and other tuners.
+
+### Stress Test
+
+- Stress Test no longer changes or restores clocks while Auto, HOLD, a per-app tuner or another tuner owns them.
+
+### Device Health
+
+- The charge guard only holds a partial wake lock while charge limiting or separation is actually active, instead of the whole plugged period.
+- A valid fan/performance pairing is no longer rewritten on every guard poll.
+- Releasing charging controls without force keeps a manual separation request intact.
 
 ### Fan Control
 
 - Added an editable CUSTOM preset to Fan Control and Quick Controls.
 - STOCK curve is now editable: Pavo reads your Odin fan curve, marks edits as MODIFIED, and long-pressing STOCK resets it back to firmware control.
+- Fan Control and Quick Controls now share one saved fan mode and manual speed, and no screen overwrites Auto or another tuner's fan control.
+- The Stress Test and performance-mode shortcut leave the fan alone while Fan Control, Auto or another tuner owns it, and restore the previous fan setting when they changed it.
+- The performance overlay's strip and square layouts now show the active fan mode, duty and RPM, with an estimated RPM when no tachometer is present.
 
 ### Screen Recorder
 

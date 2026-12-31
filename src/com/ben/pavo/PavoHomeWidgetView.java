@@ -105,7 +105,32 @@ final class PavoHomeWidgetView extends FrameLayout {
     private final boolean[] visible = {true};
     private final Object wakeLock = new Object();
     private volatile boolean activePage = true;
+    private volatile boolean hostActive = true;
+    private volatile boolean windowVisible = true;
     private volatile boolean wakeRequested;
+
+    /** Pause/resume the worker with the launcher's resumed state. */
+    void setHostActive(boolean active) {
+        hostActive = active;
+        if (active) {
+            wakeRequested = true;
+            synchronized (wakeLock) {
+                wakeLock.notifyAll();
+            }
+        }
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowVisible = visibility == VISIBLE;
+        if (windowVisible) {
+            wakeRequested = true;
+            synchronized (wakeLock) {
+                wakeLock.notifyAll();
+            }
+        }
+    }
 
     void setActivePage(boolean active) {
         boolean changed = activePage != active;
@@ -182,15 +207,20 @@ final class PavoHomeWidgetView extends FrameLayout {
     private void poll() {
         while (running) {
             try {
+                if (!hostActive || !windowVisible || !activePage) {
+                    sleepOrWake(750L);
+                    continue;
+                }
                 // Off-screen pages keep their widgets attached; sampling there
                 // only burns CPU and repaints hidden views.
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        visible[0] = Ui.onScreen(PavoHomeWidgetView.this);
+                        visible[0] = hostActive && windowVisible
+                                && Ui.onScreen(PavoHomeWidgetView.this);
                     }
                 });
-                if (!activePage || !visible[0]) {
+                if (!visible[0]) {
                     sleepOrWake(750L);
                     continue;
                 }

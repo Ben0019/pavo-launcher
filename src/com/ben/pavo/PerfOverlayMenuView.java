@@ -14,6 +14,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.View.OnClickListener;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -65,6 +66,9 @@ final class PerfOverlayMenuView extends FrameLayout {
     private boolean mapperMode = true;
     private long touchesBlockedUntil;
     private GlassPanel card;
+    private FrameLayout.LayoutParams cardLp;
+    private ToggleRow lockToggle;
+    private Backdrop ownedBackdrop;
     private final List<View> navItems = new ArrayList<>();
     private int navIndex = -1;
     private FocusRingDrawable navRing;
@@ -135,11 +139,12 @@ final class PerfOverlayMenuView extends FrameLayout {
         addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        ownedBackdrop = backdrop;
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        int cardW = Math.min(dp(205), screenW - dp(24));
+        int cardW = Math.min(dp(344), Math.max(dp(240), screenW - dp(24)));
         // Leave room above/below so the card can actually be dragged around.
-        int cardH = Math.min(dp(540), Math.max(dp(280), screenH - dp(200)));
+        int cardH = Math.min(dp(620), Math.max(dp(260), screenH - dp(120)));
         // Clear Liquid Glass, same body as the app drawer: the capture is the
         // card, the glass only tints and lenses it.
         card = new GlassPanel(c, backdrop, accent, 0x4D0B0E14, 26, true);
@@ -152,12 +157,12 @@ final class PerfOverlayMenuView extends FrameLayout {
         card.setBackdropSaturation(prefs.drawerSaturation() / 100f);
         card.setBackdropDarkness(prefs.drawerBackdropDarkness() / 100f);
         card.setDeepBackdrop(true);
-        card.setSurfaceAlpha(prefs.perfOverlayAlpha() / 100f);
+        // Card legibility must not follow the panel's transparency setting.
+        card.setSurfaceAlpha(Math.max(0.88f, prefs.builtinTransparency() / 100f));
         card.setFrosted(backdrop == null);
         card.setClickable(true);
-        card.setPadding(dp(16), dp(12), dp(10), dp(12));
-        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                cardW, cardH, Gravity.CENTER);
+        card.setPadding(dp(18), dp(14), dp(14), dp(14));
+        cardLp = new FrameLayout.LayoutParams(cardW, cardH, Gravity.CENTER);
         addView(card, cardLp);
 
         LinearLayout header = new LinearLayout(c);
@@ -166,7 +171,7 @@ final class PerfOverlayMenuView extends FrameLayout {
         header.setPadding(0, 0, 0, dp(4));
         header.setOnTouchListener(menuDrag);
         header.setClickable(true);
-        TextView title = text("OVERLAY CONTROLS", 10f, accent, false);
+        TextView title = text(Loc.s(c, "OVERLAY CONTROLS"), 10f, accent, false);
         title.setLetterSpacing(0.12f);
         title.setTypeface(Fonts.uiMedium());
         title.setOnTouchListener(menuDrag);
@@ -175,13 +180,18 @@ final class PerfOverlayMenuView extends FrameLayout {
         TextView grip = text("\u283F", 17f, 0x99FFFFFF, false);
         grip.setGravity(Gravity.CENTER);
         grip.setPadding(dp(8), 0, dp(8), 0);
-        grip.setContentDescription("Drag to move overlay controls");
+        grip.setMinWidth(dp(44));
+        grip.setMinHeight(dp(44));
+        grip.setContentDescription(Loc.s(c, "Drag to move overlay controls"));
         grip.setOnTouchListener(menuDrag);
         header.addView(grip);
         TextView close = text("\u00d7", 22f, 0xCCFFFFFF, false);
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
-        close.setPadding(dp(8), 0, dp(4), 0);
+        close.setMinWidth(dp(44));
+        close.setMinHeight(dp(44));
+        close.setPadding(dp(8), 0, dp(8), 0);
+        close.setContentDescription(Loc.s(c, "Close"));
         close.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -206,22 +216,23 @@ final class PerfOverlayMenuView extends FrameLayout {
         navRing = new FocusRingDrawable(c, accent);
         content.getOverlay().add(navRing);
 
-        TextView moveHint = text("Drag the \u283F grip or title to move this panel.", 9.5f,
-                0x66FFFFFF, false);
+        TextView moveHint = text(Loc.s(c, "Drag the \u283F grip or title to move this panel."),
+                9.5f, 0x88FFFFFF, false);
         moveHint.setPadding(0, 0, 0, dp(2));
         content.addView(moveHint);
 
-        addToggle(content, "Overlay", prefs.perfOverlay(), new BoolCallback() {
+        addToggle(content, Loc.s(c, "Overlay"), prefs.perfOverlay(), new BoolCallback() {
             @Override
             public void onChanged(boolean value) {
                 listener.onOverlayEnabled(value);
             }
         });
 
-        editPlacementButton = text("MOVE & RESIZE", 10f, 0xFF061015, false);
+        editPlacementButton = text(Loc.s(c, "MOVE & RESIZE"), 10f, 0xFF061015, false);
         editPlacementButton.setGravity(Gravity.CENTER);
         editPlacementButton.setSingleLine(true);
-        editPlacementButton.setPadding(dp(10), dp(7), dp(10), dp(7));
+        editPlacementButton.setMinHeight(dp(44));
+        editPlacementButton.setPadding(dp(10), dp(9), dp(10), dp(9));
         editPlacementButton.setBackground(Ui.rounded(accent, dp(12)));
         editPlacementButton.setOnClickListener(new OnClickListener() {
             @Override
@@ -235,55 +246,55 @@ final class PerfOverlayMenuView extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         editLp.topMargin = dp(8);
         content.addView(editPlacementButton, editLp);
-        editPlacementHint = text("Drag the card to move it; pinch with two fingers to resize. Mapping pauses until you tap Done.",
-                9f, 0x66FFFFFF, false);
+        editPlacementHint = text(Loc.s(c, "Drag the card to move it; pinch with two fingers to resize. Mapping pauses until you tap Done."),
+                9f, 0x88FFFFFF, false);
         editPlacementHint.setPadding(0, dp(4), 0, 0);
         content.addView(editPlacementHint);
 
-        addSection(content, "METRICS");
-        addToggle(content, "CPU temperature", prefs.perfCpuTemp(), metric(new BoolSetter() {
+        addSection(content, Loc.s(c, "METRICS"));
+        addToggle(content, Loc.s(c, "CPU temperature"), prefs.perfCpuTemp(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfCpuTemp(v); }
         }));
-        addToggle(content, "CPU clock", prefs.perfCpuClock(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "CPU clock"), prefs.perfCpuClock(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfCpuClock(v); }
         }));
-        addToggle(content, "CPU load", prefs.perfCpuUsage(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "CPU load"), prefs.perfCpuUsage(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfCpuUsage(v); }
         }));
-        addToggle(content, "GPU temperature", prefs.perfGpuTemp(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "GPU temperature"), prefs.perfGpuTemp(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfGpuTemp(v); }
         }));
-        addToggle(content, "GPU clock", prefs.perfGpuClock(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "GPU clock"), prefs.perfGpuClock(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfGpuClock(v); }
         }));
-        addToggle(content, "GPU load", prefs.perfGpuUsage(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "GPU load"), prefs.perfGpuUsage(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfGpuUsage(v); }
         }));
-        addToggle(content, "Framerate", prefs.perfFps(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "Framerate"), prefs.perfFps(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfFps(v); }
         }));
-        addToggle(content, "Framerate graph", prefs.perfFpsGraph(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "Framerate graph"), prefs.perfFpsGraph(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfFpsGraph(v); }
         }));
-        addToggle(content, "Battery percentage", prefs.perfBattery(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "Battery percentage"), prefs.perfBattery(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfBattery(v); }
         }));
-        addToggle(content, "Fan speed", prefs.perfFan(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "Fan speed"), prefs.perfFan(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfFan(v); }
         }));
-        addToggle(content, "Memory (RAM)", prefs.perfRam(), metric(new BoolSetter() {
+        addToggle(content, Loc.s(c, "Memory (RAM)"), prefs.perfRam(), metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfRam(v); }
         }));
-        addToggle(content, "Horizontal strip", prefs.perfOverlayHorizontal(),
+        addToggle(content, Loc.s(c, "Horizontal strip"), prefs.perfOverlayHorizontal(),
                 metric(new BoolSetter() {
             @Override public void set(boolean v) { prefs.setPerfOverlayHorizontal(v); }
         }));
 
-        addSection(content, "UPDATE RATE");
+        addSection(content, Loc.s(c, "UPDATE RATE"));
         LinearLayout refreshRow = new LinearLayout(c);
         refreshRow.setOrientation(LinearLayout.HORIZONTAL);
         refreshRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView refreshLabel = text("Update every", 12f, 0xE6FFFFFF, false);
+        TextView refreshLabel = text(Loc.s(c, "Update every"), 12f, 0xE6FFFFFF, false);
         refreshRow.addView(refreshLabel, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView refreshMinus = stepButton("\u2212");
@@ -314,16 +325,16 @@ final class PerfOverlayMenuView extends FrameLayout {
         navItems.add(refreshPlus);
         content.addView(refreshRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView refreshHint = text("250 ms (0.25 s) to 10,000 ms. Faster updates use more CPU and PServer calls.",
-                9.5f, 0x66FFFFFF, false);
+        TextView refreshHint = text(Loc.s(c, "250 ms (0.25 s) to 10,000 ms. Faster updates use more CPU and PServer calls."),
+                9.5f, 0x88FFFFFF, false);
         refreshHint.setPadding(0, dp(4), 0, 0);
         content.addView(refreshHint);
 
-        addSection(content, "OVERLAY OPACITY");
+        addSection(content, Loc.s(c, "OVERLAY OPACITY"));
         LinearLayout opacityRow = new LinearLayout(c);
         opacityRow.setOrientation(LinearLayout.HORIZONTAL);
         opacityRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView opacityLabel = text("Transparency", 12f, 0xE6FFFFFF, false);
+        TextView opacityLabel = text(Loc.s(c, "Transparency"), 12f, 0xE6FFFFFF, false);
         opacityRow.addView(opacityLabel, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView minus = stepButton("\u2212");
@@ -353,11 +364,12 @@ final class PerfOverlayMenuView extends FrameLayout {
         content.addView(opacityRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        addSection(content, "CONTROLLER SHORTCUT");
+        addSection(content, Loc.s(c, "CONTROLLER SHORTCUT"));
         String mappedRaw = prefs.perfControllerRaw();
         String mappedName = PavoA11yService.controllerLabel(prefs);
-        TextView mapButton = text("Map a button: " + mappedName, 12f, 0xE6FFFFFF, false);
-        mapButton.setPadding(dp(12), dp(9), dp(12), dp(9));
+        TextView mapButton = text(Loc.s(c, "Map a button: ") + mappedName, 12f, 0xE6FFFFFF, false);
+        mapButton.setPadding(dp(12), dp(11), dp(12), dp(11));
+        mapButton.setMinHeight(dp(44));
         mapButton.setBackground(Ui.rounded(0x18FFFFFF, dp(12), 0x22FFFFFF, dp(1)));
         mapButton.setOnClickListener(new OnClickListener() {
             @Override
@@ -370,8 +382,9 @@ final class PerfOverlayMenuView extends FrameLayout {
         content.addView(mapButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         if (mappedRaw != null && !mappedRaw.isEmpty()) {
-            TextView clearMapping = text("Clear controller shortcut", 10f, 0x99FFFFFF, false);
-            clearMapping.setPadding(dp(2), dp(7), 0, 0);
+            TextView clearMapping = text(Loc.s(c, "Clear controller shortcut"), 10f, 0x99FFFFFF, false);
+            clearMapping.setPadding(dp(2), dp(11), dp(2), dp(11));
+            clearMapping.setMinHeight(dp(40));
             clearMapping.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -382,16 +395,17 @@ final class PerfOverlayMenuView extends FrameLayout {
             navItems.add(clearMapping);
             content.addView(clearMapping);
         }
-        TextView controllerHint = text("Single tap the mapped button to show/hide the overlay; hold it to open this menu. Mapping is consumed by the overlay.",
-                9.5f, 0x66FFFFFF, false);
+        TextView controllerHint = text(Loc.s(c, "Single tap the mapped button to show/hide the overlay; hold it to open this menu. Mapping is consumed by the overlay."),
+                9.5f, 0x88FFFFFF, false);
         controllerHint.setPadding(0, dp(4), 0, 0);
         content.addView(controllerHint);
 
-        addSection(content, "APP DRAWER SHORTCUT");
+        addSection(content, Loc.s(c, "APP DRAWER SHORTCUT"));
         String drawerRaw = prefs.drawerControllerRaw();
         String drawerName = PavoA11yService.drawerControllerLabel(prefs);
-        TextView drawerMap = text("Map a button: " + drawerName, 12f, 0xE6FFFFFF, false);
-        drawerMap.setPadding(dp(12), dp(9), dp(12), dp(9));
+        TextView drawerMap = text(Loc.s(c, "Map a button: ") + drawerName, 12f, 0xE6FFFFFF, false);
+        drawerMap.setPadding(dp(12), dp(11), dp(12), dp(11));
+        drawerMap.setMinHeight(dp(44));
         drawerMap.setBackground(Ui.rounded(0x18FFFFFF, dp(12), 0x22FFFFFF, dp(1)));
         drawerMap.setOnClickListener(new OnClickListener() {
             @Override
@@ -404,8 +418,9 @@ final class PerfOverlayMenuView extends FrameLayout {
         content.addView(drawerMap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         if (drawerRaw != null && !drawerRaw.isEmpty()) {
-            TextView clearDrawer = text("Clear app drawer shortcut", 10f, 0x99FFFFFF, false);
-            clearDrawer.setPadding(dp(2), dp(7), 0, 0);
+            TextView clearDrawer = text(Loc.s(c, "Clear app drawer shortcut"), 10f, 0x99FFFFFF, false);
+            clearDrawer.setPadding(dp(2), dp(11), dp(2), dp(11));
+            clearDrawer.setMinHeight(dp(40));
             clearDrawer.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -416,13 +431,14 @@ final class PerfOverlayMenuView extends FrameLayout {
             navItems.add(clearDrawer);
             content.addView(clearDrawer);
         }
-        TextView drawerHint = text("Single-press the mapped button to open the floating app drawer above any app.",
-                9.5f, 0x66FFFFFF, false);
+        TextView drawerHint = text(Loc.s(c, "Single-press the mapped button to open the floating app drawer above any app."),
+                9.5f, 0x88FFFFFF, false);
         drawerHint.setPadding(0, dp(4), 0, 0);
         content.addView(drawerHint);
 
-        addSection(content, "POSITION & SIZE");
-        addToggle(content, Loc.s(getContext(), "Lock position"), prefs.perfOverlayLocked(), new BoolCallback() {
+        addSection(content, Loc.s(c, "POSITION & SIZE"));
+        lockToggle = addToggle(content, Loc.s(getContext(), "Lock position"),
+                prefs.perfOverlayLocked(), new BoolCallback() {
             @Override
             public void onChanged(boolean value) {
                 listener.onOverlayLocked(value);
@@ -431,7 +447,7 @@ final class PerfOverlayMenuView extends FrameLayout {
         LinearLayout sizeRow = new LinearLayout(c);
         sizeRow.setOrientation(LinearLayout.HORIZONTAL);
         sizeRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView sizeLabel = text("Size", 12f, 0xE6FFFFFF, false);
+        TextView sizeLabel = text(Loc.s(c, "Size"), 12f, 0xE6FFFFFF, false);
         sizeRow.addView(sizeLabel, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView sizeMinus = stepButton("\u2212");
@@ -461,8 +477,9 @@ final class PerfOverlayMenuView extends FrameLayout {
         content.addView(sizeRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView reset = text("Reset overlay position", 12f, 0xE6FFFFFF, false);
-        reset.setPadding(dp(12), dp(9), dp(12), dp(9));
+        TextView reset = text(Loc.s(c, "Reset overlay position"), 12f, 0xE6FFFFFF, false);
+        reset.setPadding(dp(12), dp(11), dp(12), dp(11));
+        reset.setMinHeight(dp(44));
         reset.setBackground(Ui.rounded(0x18FFFFFF, dp(12), 0x22FFFFFF, dp(1)));
         reset.setOnClickListener(new OnClickListener() {
             @Override
@@ -477,16 +494,67 @@ final class PerfOverlayMenuView extends FrameLayout {
         navItems.add(reset);
         content.addView(reset, resetLp);
 
-        bottomHint = text("Hold the performance shortcut to reopen this menu. Move & resize keeps mapping paused until Done.",
-                9.5f, 0x66FFFFFF, false);
+        bottomHint = text(Loc.s(c, "Hold the performance shortcut to reopen this menu. Move & resize keeps mapping paused until Done."),
+                9.5f, 0x88FFFFFF, false);
         bottomHint.setPadding(0, dp(8), 0, 0);
         content.addView(bottomHint);
 
+        setOnApplyWindowInsetsListener(new OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int l = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).left;
+                int t = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).top;
+                int r = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).right;
+                int b = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).bottom;
+                if (getPaddingLeft() != l || getPaddingTop() != t
+                        || getPaddingRight() != r || getPaddingBottom() != b) {
+                    setPadding(l, t, r, b);
+                    updateCardGeometry();
+                }
+                return insets;
+            }
+        });
         applyModeChipStyle();
+    }
+
+    private void updateCardGeometry() {
+        if (card == null || cardLp == null) return;
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        int sh = getResources().getDisplayMetrics().heightPixels;
+        int availW = Math.max(dp(160), sw - getPaddingLeft() - getPaddingRight());
+        int availH = Math.max(dp(180), sh - getPaddingTop() - getPaddingBottom());
+        int cardW = Math.min(dp(344), Math.max(dp(220), availW - dp(24)));
+        int cardH = Math.min(dp(620), Math.max(dp(240), availH - dp(120)));
+        if (cardLp.width != cardW || cardLp.height != cardH) {
+            cardLp.width = cardW;
+            cardLp.height = cardH;
+            card.setLayoutParams(cardLp);
+            post(new Runnable() {
+                @Override
+                public void run() {
+                    if (card != null) {
+                        moveCard(card.getTranslationX(), card.getTranslationY());
+                    }
+                }
+            });
+        }
+    }
+
+    void onConfigurationChangedGeometry() {
+        updateCardGeometry();
     }
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (handleKeyEvent(event)) return true;
+        return super.dispatchKeyEvent(event);
+    }
+
+    boolean handleKeyEvent(KeyEvent event) {
         String raw = null;
         switch (event.getKeyCode()) {
             case KeyEvent.KEYCODE_DPAD_UP: raw = "BTN_DPAD_UP"; break;
@@ -518,13 +586,17 @@ final class PerfOverlayMenuView extends FrameLayout {
             }
             return true;
         }
-        return super.dispatchKeyEvent(event);
+        return false;
     }
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
         if (handleStick(event)) return true;
         return super.dispatchGenericMotionEvent(event);
+    }
+
+    boolean handleStickMotion(MotionEvent event) {
+        return handleStick(event);
     }
 
     private boolean handleStick(MotionEvent e) {
@@ -721,6 +793,14 @@ final class PerfOverlayMenuView extends FrameLayout {
     /** Attach the live backdrop after the card is already on screen. */
     void setBackdrop(Backdrop b) {
         if (card == null || b == null) return;
+        if (ownedBackdrop != null && ownedBackdrop != b
+                && ownedBackdrop.bitmap != null && !ownedBackdrop.bitmap.isRecycled()) {
+            try {
+                ownedBackdrop.bitmap.recycle();
+            } catch (Throwable ignored) {
+            }
+        }
+        ownedBackdrop = b;
         card.setBackdrop(b);
         card.setBackdropScreenAnchored(true);
         card.setLiquidEffect(true);
@@ -728,9 +808,33 @@ final class PerfOverlayMenuView extends FrameLayout {
         card.invalidate();
     }
 
+    /** Remove callbacks and recycle the owned backdrop when the menu is closed. */
+    void release() {
+        removeCallbacks(stickRepeat);
+        hideNavFocus();
+        if (card != null) {
+            card.animate().cancel();
+            Backdrop b = card.getBackdrop();
+            if (b != null) {
+                card.setBackdrop(null);
+                if (b.bitmap != null && !b.bitmap.isRecycled()) {
+                    try {
+                        b.bitmap.recycle();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        ownedBackdrop = null;
+    }
+
     void setPerformanceMode(int mode) {
         performanceMode = Math.max(0, Math.min(2, mode));
         applyModeChipStyle();
+    }
+
+    void setOverlayLocked(boolean locked) {
+        if (lockToggle != null) lockToggle.setChecked(locked);
     }
 
     /** The direct-touch fallback is only offered where Touch Mapper is not active. */
@@ -746,14 +850,14 @@ final class PerfOverlayMenuView extends FrameLayout {
             }
         }
         if (editPlacementHint != null) {
-            editPlacementHint.setText(enabled
+            editPlacementHint.setText(Loc.s(getContext(), enabled
                     ? "Drag the card to move it; pinch with two fingers to resize. Mapping pauses until you tap Done."
-                    : "The overlay is directly draggable and pinch-resizable while it is visible.");
+                    : "The overlay is directly draggable and pinch-resizable while it is visible."));
         }
         if (bottomHint != null) {
-            bottomHint.setText(enabled
+            bottomHint.setText(Loc.s(getContext(), enabled
                     ? "Hold the performance shortcut to reopen this menu. Move & resize keeps mapping paused until Done."
-                    : "Long-press the overlay to reopen this menu.");
+                    : "Long-press the overlay to reopen this menu."));
         }
     }
 
@@ -774,10 +878,10 @@ final class PerfOverlayMenuView extends FrameLayout {
     private void moveCard(float tx, float ty) {
         if (card == null || getWidth() <= 0 || getHeight() <= 0) return;
         int pad = dp(8);
-        float minX = pad - card.getLeft();
-        float maxX = getWidth() - pad - card.getWidth() - card.getLeft();
-        float minY = pad - card.getTop();
-        float maxY = getHeight() - pad - card.getHeight() - card.getTop();
+        float minX = getPaddingLeft() + pad - card.getLeft();
+        float maxX = getWidth() - getPaddingRight() - pad - card.getWidth() - card.getLeft();
+        float minY = getPaddingTop() + pad - card.getTop();
+        float maxY = getHeight() - getPaddingBottom() - pad - card.getHeight() - card.getTop();
         if (minX > maxX) tx = (minX + maxX) / 2f;
         else tx = Math.max(minX, Math.min(maxX, tx));
         if (minY > maxY) ty = (minY + maxY) / 2f;
@@ -804,13 +908,13 @@ final class PerfOverlayMenuView extends FrameLayout {
     private void adjustOpacity(int delta) {
         opacityPercent = Math.max(25, Math.min(100, opacityPercent + delta));
         if (opacityValue != null) opacityValue.setText(opacityPercent + "%");
-        if (card != null) card.setSurfaceAlpha(opacityPercent / 100f);
+        // Only the floating panel follows the opacity setting; this control
+        // card stays at a readable opacity of its own.
         listener.onOpacityChanged(opacityPercent);
     }
 
     void setCardAlpha(int percent) {
         opacityPercent = Math.max(25, Math.min(100, percent));
-        if (card != null) card.setSurfaceAlpha(opacityPercent / 100f);
         if (opacityValue != null) opacityValue.setText(opacityPercent + "%");
     }
 
@@ -833,8 +937,9 @@ final class PerfOverlayMenuView extends FrameLayout {
     private TextView stepButton(String s) {
         TextView t = text(s, 15f, 0xF2FFFFFF, false);
         t.setGravity(Gravity.CENTER);
-        t.setMinWidth(dp(32));
-        t.setPadding(dp(8), dp(2), dp(8), dp(2));
+        t.setMinWidth(dp(44));
+        t.setMinHeight(dp(40));
+        t.setPadding(dp(8), dp(4), dp(8), dp(4));
         t.setBackground(Ui.rounded(0x22FFFFFF, dp(10), 0x33FFFFFF, dp(1)));
         return t;
     }
@@ -850,12 +955,13 @@ final class PerfOverlayMenuView extends FrameLayout {
         parent.addView(t, lp);
     }
 
-    private void addToggle(LinearLayout parent, String name, boolean value,
-                           BoolCallback callback) {
+    private ToggleRow addToggle(LinearLayout parent, String name, boolean value,
+                                BoolCallback callback) {
         ToggleRow row = new ToggleRow(getContext(), name, value, callback);
         navItems.add(row);
         parent.addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return row;
     }
 
     private BoolCallback metric(final BoolSetter setter) {
@@ -892,15 +998,18 @@ final class PerfOverlayMenuView extends FrameLayout {
     }
 
     /** Label and a small ON/OFF pill; tapping anywhere on the row toggles. */
-    private final class ToggleRow extends LinearLayout {
+    private final class ToggleRow extends LinearLayout implements android.widget.Checkable {
         private final TextView pill;
+        private final String labelText;
         private boolean checked;
 
         ToggleRow(Context c, String label, boolean checked, final BoolCallback callback) {
             super(c);
+            this.labelText = label;
             setOrientation(HORIZONTAL);
             setGravity(Gravity.CENTER_VERTICAL);
-            setPadding(0, dp(2), 0, dp(2));
+            setPadding(0, dp(6), 0, dp(6));
+            setMinimumHeight(dp(44));
             this.checked = checked;
 
             TextView name = text(label, 12f, 0xE6FFFFFF, false);
@@ -911,21 +1020,32 @@ final class PerfOverlayMenuView extends FrameLayout {
 
             pill = text("", 9f, 0xFF061015, true);
             pill.setGravity(Gravity.CENTER);
-            pill.setPadding(dp(6), dp(3), dp(6), dp(3));
+            pill.setPadding(dp(6), dp(4), dp(6), dp(4));
             LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
-                    dp(40), ViewGroup.LayoutParams.WRAP_CONTENT);
+                    dp(46), ViewGroup.LayoutParams.WRAP_CONTENT);
             pillLp.leftMargin = dp(8);
             addView(pill, pillLp);
             stylePill();
             name.setClickable(true);
             pill.setClickable(true);
+            setFocusable(true);
+            setClickable(true);
+            setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View host,
+                                                              android.view.accessibility.AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setCheckable(true);
+                    info.setChecked(ToggleRow.this.checked);
+                    info.setClassName("android.widget.Switch");
+                }
+            });
 
             OnClickListener click = new OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     Haptics.click(v);
-                    ToggleRow.this.checked = !ToggleRow.this.checked;
-                    stylePill();
+                    toggle();
                     callback.onChanged(ToggleRow.this.checked);
                 }
             };
@@ -934,12 +1054,33 @@ final class PerfOverlayMenuView extends FrameLayout {
             pill.setOnClickListener(click);
         }
 
-        private void stylePill() {
-            pill.setText(checked ? "ON" : "OFF");
-            pill.setTextColor(checked ? 0xFF061015 : 0x99FFFFFF);
-            pill.setBackground(Ui.rounded(checked ? accent : 0x18FFFFFF, dp(9)));
+        @Override
+        public void setChecked(boolean value) {
+            if (checked == value) {
+                stylePill();
+                return;
+            }
+            checked = value;
+            stylePill();
         }
 
+        @Override
+        public boolean isChecked() {
+            return checked;
+        }
+
+        @Override
+        public void toggle() {
+            setChecked(!checked);
+        }
+
+        private void stylePill() {
+            pill.setText(Loc.s(getContext(), checked ? "ON" : "OFF"));
+            pill.setTextColor(checked ? 0xFF061015 : 0x99FFFFFF);
+            pill.setBackground(Ui.rounded(checked ? accent : 0x18FFFFFF, dp(9)));
+            setContentDescription(labelText + " · " + Loc.s(getContext(),
+                    checked ? "ON" : "OFF"));
+        }
     }
 
     private final class GlassCard extends LinearLayout {

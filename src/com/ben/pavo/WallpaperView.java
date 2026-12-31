@@ -27,6 +27,12 @@ final class WallpaperView extends View {
 
     interface Listener {
         void onWallpaperChanged();
+
+        /** Another app changed the system wallpaper while Pavo used its own. */
+        void onExternalWallpaperChanged();
+
+        /** Device mode could not read the wallpaper; use the system window instead. */
+        void onSystemWallpaperUnavailable();
     }
 
     private static Bitmap grainTile;
@@ -39,14 +45,80 @@ final class WallpaperView extends View {
     private Listener listener;
     private boolean wallpaperReceiverRegistered;
     private boolean systemWallpaperMissing;
+    private boolean reportedSystemMissing;
     private int systemWallpaperRetries;
+
+    /**
+     * True when this device lets Pavo read the system wallpaper: either the
+     * media permission is granted or the privileged PServer/root channel can
+     * copy the wallpaper file without asking the user for photo access.
+     */
+    static boolean canLoadSystemWallpaper(Context c) {
+        if (c == null) return false;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                if (c.checkSelfPermission("android.permission.READ_MEDIA_IMAGES")
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    return true;
+                }
+            } else if (c.checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE")
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (PServer.available()) return true;
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /** System wallpaper id last written by Pavo's own mirror into the system. */
+    private static volatile long lastSyncedSystemId = Long.MIN_VALUE;
+    private static volatile int ownSyncInFlight;
+
+    static long lastSyncedSystemId() {
+        return lastSyncedSystemId;
+    }
+
+    static void noteSystemSynced(long id) {
+        if (id != Long.MIN_VALUE) lastSyncedSystemId = id;
+    }
 
     private final BroadcastReceiver wallpaperReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (intent != null && Intent.ACTION_WALLPAPER_CHANGED.equals(intent.getAction())) {
-                refreshWallpaper();
+            if (intent == null || !Intent.ACTION_WALLPAPER_CHANGED.equals(intent.getAction())) {
+                return;
             }
+            // Pavo paints its bundled, custom and video walls itself. Applying
+            // that image to the system also broadcasts a change; reloading here
+            // would mirror it again and fight a wallpaper set by another app.
+            if (mode == Prefs.MODE_DEVICE) {
+                if (listener != null) listener.onExternalWallpaperChanged();
+                return;
+            }
+            if (ownSyncInFlight > 0) return;
+            long id = systemWallpaperId();
+            if (id != -1L && id == lastSyncedSystemId) return;
+            boolean live = false;
+            try {
+                android.app.WallpaperInfo info = WallpaperManager.getInstance(getContext())
+                        .getWallpaperInfo();
+                if (info != null && info.getComponent() != null) {
+                    String pkg = info.getComponent().getPackageName();
+                    String cls = info.getComponent().getClassName();
+                    live = !(("com.android.systemui".equals(pkg))
+                            && cls != null && cls.contains("ImageWallpaper"));
+                }
+            } catch (Throwable ignored) {
+            }
+            if (!live && (id == -1L || id == lastSyncedSystemId)) return;
+            // A third-party app set the device wallpaper: follow it instead of
+            // keeping the old bundled choice or mirroring over it.
+            new Prefs(getContext()).setWallpaperMode(Prefs.MODE_DEVICE);
+            if (listener != null) listener.onExternalWallpaperChanged();
         }
     };
 
@@ -75,12 +147,14 @@ final class WallpaperView extends View {
     void setMode(int m) {
         String builtin = m == Prefs.MODE_AURORA ? new Prefs(getContext()).builtinWallpaper() : "";
         if (mode == m && (m != Prefs.MODE_AURORA || builtin.equals(loadedBuiltin))) {
-            reload();
+            // Same source: keep the cached decode/blur. refreshOnResume() and
+            // explicit refreshWallpaper() handle actual content changes.
             return;
         }
         mode = m;
         loadedBuiltin = builtin;
         systemWallpaperRetries = 0;
+        reportedSystemMissing = false;
         clearSourceCache();
         reload();
     }
@@ -97,6 +171,8 @@ final class WallpaperView extends View {
     /** Reload after the system wallpaper changes. */
     void refreshWallpaper() {
         systemWallpaperRetries = 0;
+        reportedSystemMissing = false;
+        syncedKey = "";
         clearSourceCache();
         reload();
     }
@@ -191,8 +267,13 @@ final class WallpaperView extends View {
         super.onAttachedToWindow();
         if (!wallpaperReceiverRegistered) {
             try {
-                getContext().registerReceiver(wallpaperReceiver,
-                        new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED));
+                IntentFilter filter = new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED);
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    getContext().registerReceiver(wallpaperReceiver, filter,
+                            Context.RECEIVER_EXPORTED);
+                } else {
+                    getContext().registerReceiver(wallpaperReceiver, filter);
+                }
                 wallpaperReceiverRegistered = true;
             } catch (Throwable ignored) {
             }
@@ -237,6 +318,14 @@ final class WallpaperView extends View {
         rebuildBlur();
         syncSystemWallpaper(next, w, h);
         invalidate();
+        if (systemWallpaperMissing && mode == Prefs.MODE_DEVICE) {
+            if (!reportedSystemMissing) {
+                reportedSystemMissing = true;
+                if (notifyWallpaper && listener != null) {
+                    listener.onSystemWallpaperUnavailable();
+                }
+            }
+        }
         if (systemWallpaperMissing && mode == Prefs.MODE_DEVICE
                 && systemWallpaperRetries < 8) {
             systemWallpaperRetries++;
@@ -266,7 +355,12 @@ final class WallpaperView extends View {
         String source = mode == Prefs.MODE_VIDEO ? prefs.videoWallpaper()
                 : mode == Prefs.MODE_CUSTOM ? "custom"
                 : (builtin.isEmpty() ? "aurora" : "builtin:" + builtin);
-        String key = mode + "|" + source + "|" + w + "x" + h;
+        String stamp = "";
+        if (mode == Prefs.MODE_CUSTOM) {
+            File custom = new File(getContext().getFilesDir(), "wallpaper.png");
+            stamp = "|" + custom.lastModified() + "|" + custom.length();
+        }
+        String key = mode + "|" + source + "|" + w + "x" + h + stamp;
         if (key.equals(syncedKey)) return;
         syncedKey = key;
         final Bitmap copy;
@@ -279,14 +373,34 @@ final class WallpaperView extends View {
         final WallpaperManager manager = WallpaperManager.getInstance(getContext());
         new Thread(new Runnable() {
             @Override public void run() {
+                ownSyncInFlight++;
                 try {
                     manager.setBitmap(copy);
+                    lastSyncedSystemId = manager.getWallpaperId(WallpaperManager.FLAG_SYSTEM);
                 } catch (Throwable ignored) {
                 } finally {
+                    ownSyncInFlight = Math.max(0, ownSyncInFlight - 1);
                     copy.recycle();
                 }
             }
         }, "pavo-system-wallpaper").start();
+    }
+
+    /** Release bitmap caches when the hosting activity is destroyed. */
+    void release() {
+        if (sourceCache != null) {
+            sourceCache.recycle();
+            sourceCache = null;
+        }
+        if (screen != null) {
+            screen.recycle();
+            screen = null;
+        }
+        if (blurred != null) {
+            blurred.recycle();
+            blurred = null;
+        }
+        syncedKey = "";
     }
 
     private Bitmap obtainSource() {
@@ -385,6 +499,12 @@ final class WallpaperView extends View {
 
     private Bitmap loadSystemWallpaper() {
         lastSystemWallpaperId = systemWallpaperId();
+        Bitmap bitmap = loadSystemWallpaperFromManager();
+        if (bitmap == null) bitmap = loadSystemWallpaperFromServer();
+        return bitmap;
+    }
+
+    private Bitmap loadSystemWallpaperFromManager() {
         try {
             WallpaperManager manager = WallpaperManager.getInstance(getContext());
             Drawable d = manager == null ? null : manager.getDrawable();
@@ -402,6 +522,62 @@ final class WallpaperView extends View {
             Canvas c = new Canvas(b);
             d.setBounds(0, 0, bw, bh);
             d.draw(c);
+            return b;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Android 14+ hides WallpaperManager.getDrawable() behind photo permission.
+     * On PServer/root devices copy the system wallpaper file with the privileged
+     * service instead, so the launcher does not need a runtime media prompt.
+     */
+    private Bitmap loadSystemWallpaperFromServer() {
+        try {
+            if (!PServer.available()) return null;
+            File cache = getContext().getCacheDir();
+            if (cache == null) return null;
+            long id = lastSystemWallpaperId;
+            if (id == Long.MIN_VALUE) id = -2L;
+            File target = new File(cache, "system_wallpaper_" + id + ".img");
+            File[] old = cache.listFiles();
+            if (old != null) {
+                for (File f : old) {
+                    if (f == null || !f.isFile() || f.equals(target)) continue;
+                    String name = f.getName();
+                    if (name.startsWith("system_wallpaper_")
+                            && name.endsWith(".img")) {
+                        // Keep the previous one briefly for fast switches; drop older.
+                        if (Math.abs(f.lastModified() - target.lastModified()) > 120000L) {
+                            f.delete();
+                        }
+                    }
+                }
+            }
+            if (!target.isFile() || target.length() == 0) {
+                int userId = android.os.Process.myUid() / 100000;
+                String src = "/data/system/users/" + userId + "/wallpaper";
+                String dst = target.getAbsolutePath();
+                String cmd = "cp '" + src + "' '" + dst + "' 2>&1 && chmod 644 '"
+                        + dst + "' 2>&1";
+                PServer.exec(cmd, 2000L);
+            }
+            if (!target.isFile() || target.length() == 0) return null;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(target.getAbsolutePath(), bounds);
+            int max = 2560;
+            int sample = 1;
+            while (bounds.outWidth > 0 && bounds.outHeight > 0
+                    && (bounds.outWidth / sample > max
+                    || bounds.outHeight / sample > max)) {
+                sample *= 2;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            Bitmap b = BitmapFactory.decodeFile(target.getAbsolutePath(), opts);
+            if (b != null) target.setLastModified(System.currentTimeMillis());
             return b;
         } catch (Throwable ignored) {
             return null;
@@ -446,8 +622,8 @@ final class WallpaperView extends View {
             int max = 2560;
             int sample = 1;
             while (bounds.outWidth > 0 && bounds.outHeight > 0
-                    && (bounds.outWidth / (sample * 2) >= max
-                    || bounds.outHeight / (sample * 2) >= max)) {
+                    && (bounds.outWidth / sample > max
+                    || bounds.outHeight / sample > max)) {
                 sample *= 2;
             }
             BitmapFactory.Options opts = new BitmapFactory.Options();

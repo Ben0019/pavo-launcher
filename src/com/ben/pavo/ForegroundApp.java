@@ -28,8 +28,8 @@ final class ForegroundApp {
         if (context == null) return;
         File existing = new File(context.getFilesDir(), FILE);
         long nowMs = System.currentTimeMillis();
-        if (nowMs - lastRequestAtMs < 2500L) return;
-        if (existing.isFile() && nowMs - existing.lastModified() < 2500L) return;
+        if (nowMs - lastRequestAtMs < 1800L) return;
+        if (existing.isFile() && nowMs - existing.lastModified() < 1800L) return;
         lastRequestAtMs = nowMs;
         String dir = context.getFilesDir().getAbsolutePath();
         // Prefer the focused window. On some Android 15 builds topResumedActivity
@@ -50,17 +50,18 @@ final class ForegroundApp {
                 + "mv -f " + tmp + " " + FILE + " 2>/dev/null\n";
         File cache = context.getCacheDir();
         if (cache == null) return;
-        File script;
+        File script = null;
         try {
             script = File.createTempFile("pavo-top-", ".sh", cache);
             try (FileOutputStream out = new FileOutputStream(script)) {
                 out.write(body.getBytes("UTF-8"));
             }
             script.setReadable(true, false);
+            boolean launched = PServer.run("sh " + quote(script.getAbsolutePath()));
+            if (!launched && script.exists()) script.delete();
         } catch (Throwable ignored) {
-            return;
+            if (script != null && script.exists()) script.delete();
         }
-        PServer.run("sh " + quote(script.getAbsolutePath()));
     }
 
     static String read(Context context) {
@@ -70,7 +71,7 @@ final class ForegroundApp {
         if (context != null) {
             File file = new File(context.getFilesDir(), FILE);
             if (file.isFile()
-                    && System.currentTimeMillis() - file.lastModified() <= 12_000L) {
+                    && System.currentTimeMillis() - file.lastModified() <= 6_000L) {
                 String pkg = parse(file);
                 if (pkg != null) return pkg;
             }

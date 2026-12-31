@@ -146,6 +146,21 @@ final class FusionHudRenderer {
     private final ArrayDeque<Float> fpsHistory = new ArrayDeque<>();
     private RectF graphRect;
     private RectF presetPillRect;
+    private final float[] hsvScratch = new float[3];
+    private final float[] graphVals = new float[GRAPH_CAP];
+    private LinearGradient bgGradient;
+    private int bgGradientH = -1;
+    private int bgGradientAlpha = -1;
+    private LinearGradient graphFillGradient;
+    private float graphGradTop = Float.NaN;
+    private float graphGradBottom = Float.NaN;
+    private float layoutFit = 1f;
+    private float maxContentWidth = 0f;
+    private int drawViewW;
+    private int drawViewH;
+    private int drawBottomInset;
+    private String lastTargetKey;
+    private boolean presetDirty;
 
     private Prefs prefs;
     private PerfStats stats;
@@ -205,6 +220,15 @@ final class FusionHudRenderer {
         }
     }
 
+    /** Limit the horizontal strip to the available view width; it wraps/scale-fits. */
+    void setMaxWidth(float maxWidth) {
+        float next = Math.max(0f, maxWidth);
+        if (Math.abs(next - maxContentWidth) < 0.5f) return;
+        maxContentWidth = next;
+        dirty = true;
+        if (contentW > 0f || stats != null) rebuild();
+    }
+
     boolean isHorizontal() {
         return horizontal;
     }
@@ -212,14 +236,24 @@ final class FusionHudRenderer {
     void invalidatePreset() {
         presetLabel = null;
         presetReadAt = 0L;
+        presetDirty = true;
         dirty = true;
+        rebuild();
     }
 
     boolean hitPresetChip(float x, float y) {
+        return hitPresetChip(x, y, drawViewW, drawViewH - drawBottomInset);
+    }
+
+    boolean hitPresetChip(float x, float y, float viewW, float viewH) {
         if (presetPillRect == null) return false;
+        float offX = viewW > 0f ? Math.max(0f, (viewW - contentW) / 2f) : 0f;
+        float offY = viewH > 0f ? Math.max(0f, (viewH - contentH) / 2f) : 0f;
+        float px = x - offX;
+        float py = y - offY;
         float slop = sp(6f);
-        return x >= presetPillRect.left - slop && x <= presetPillRect.right + slop
-                && y >= presetPillRect.top - slop && y <= presetPillRect.bottom + slop;
+        return px >= presetPillRect.left - slop && px <= presetPillRect.right + slop
+                && py >= presetPillRect.top - slop && py <= presetPillRect.bottom + slop;
     }
 
     void applyPrefs(Prefs p) {
@@ -239,6 +273,7 @@ final class FusionHudRenderer {
         presetLabel = readPreset(p);
         engineLabel = presetLabel;
         presetReadAt = SystemClock.uptimeMillis();
+        presetDirty = false;
         accent = ThemeColors.accent();
         dirty = true;
         rebuild();
@@ -246,6 +281,17 @@ final class FusionHudRenderer {
 
     void update(PerfStats s) {
         stats = s;
+        String key = (s.targetPkg == null ? "" : s.targetPkg) + "/"
+                + (s.targetCls == null ? "" : s.targetCls) + "|"
+                + (s.gameLabel == null ? "" : s.gameLabel);
+        boolean hasTarget = s.targetPkg != null && !s.targetPkg.isEmpty();
+        if (hasTarget) {
+            if (lastTargetKey != null && !lastTargetKey.equals(key)) {
+                graphSamples.clear();
+                fpsHistory.clear();
+            }
+            lastTargetKey = key;
+        }
         refreshPresetLabel();
         float fps = fpsNow();
         if (fps > 0f) {
@@ -259,7 +305,10 @@ final class FusionHudRenderer {
     }
 
     void setLocked(boolean v) {
+        if (locked == v) return;
         locked = v;
+        dirty = true;
+        rebuild();
     }
 
     void setOpacity(int percent) {
@@ -267,17 +316,15 @@ final class FusionHudRenderer {
     }
 
     float width() {
-        if (dirty) rebuild();
         return contentW;
     }
 
     float height() {
-        if (dirty) rebuild();
         return contentH;
     }
 
     boolean graphShown() {
-        return showGraph && showFps && stats != null && stats.fpsValid;
+        return showGraph && showFps && stats != null && stats.fpsValid && hasGraphSamples();
     }
 
     private boolean hasGraphSamples() {
@@ -303,7 +350,7 @@ final class FusionHudRenderer {
     // ------------------------------------------------------------------
 
     private float sp(float v) {
-        return v * density * scale;
+        return v * density * scale * layoutFit;
     }
 
     private float measure(String text, float sizePx) {
@@ -342,10 +389,9 @@ final class FusionHudRenderer {
     private int blend(int color) {
         float i = Math.max(0f, Math.min(1f, colorIntensity));
         if (i >= 0.999f) return color;
-        float[] hsv = new float[3];
-        Color.colorToHSV(color, hsv);
-        hsv[1] *= i;
-        return Color.HSVToColor(Color.alpha(color), hsv);
+        Color.colorToHSV(color, hsvScratch);
+        hsvScratch[1] *= i;
+        return Color.HSVToColor(Color.alpha(color), hsvScratch);
     }
 
     private static Span span(String text, int color, float size) {
@@ -456,9 +502,20 @@ final class FusionHudRenderer {
     private void refreshPresetLabel() {
         long now = SystemClock.uptimeMillis();
         Prefs p = prefs != null ? prefs : new Prefs(ctx);
+        if (!presetDirty && stats != null && stats.presetLabel != null
+                && !stats.presetLabel.isEmpty()) {
+            presetReadAt = now;
+            if (!stats.presetLabel.equals(engineLabel)) {
+                engineLabel = stats.presetLabel;
+                presetLabel = engineLabel;
+            }
+            return;
+        }
         boolean auto = p.autoPerfEnabled();
-        if (!auto && !"AUTO".equals(engineLabel) && now - presetReadAt < 1000L) return;
+        if (!presetDirty && !auto && !"AUTO".equals(engineLabel)
+                && now - presetReadAt < 1000L) return;
         presetReadAt = now;
+        presetDirty = false;
         String label = readPreset(p);
         if (!label.equals(engineLabel)) {
             engineLabel = label;
@@ -467,16 +524,52 @@ final class FusionHudRenderer {
     }
 
     private String fanModeLabel() {
-        Prefs p = prefs != null ? prefs : new Prefs(ctx);
-        if (p.autoPerfEnabled()) {
-            return AutoPerfMode.fanBiasLabel(ctx, p.autoPerfFanBias());
-        }
-        return FanProfile.activeLabel(ctx);
+        String mode = stats == null ? null : stats.fanModeLabel;
+        if (mode == null || mode.trim().isEmpty()) return Loc.s(ctx, "STOCK");
+        return mode;
+    }
+
+    private int fanDuty() {
+        return stats == null ? -1 : stats.fanPercent;
+    }
+
+    private String fanRpmText() {
+        if (stats == null) return null;
+        int rpm = PerfSampler.fanRpm(stats);
+        if (rpm < 0) return null;
+        String value = String.format(Loc.displayLocale(ctx),
+                Loc.s(ctx, "%,d RPM"), rpm);
+        return PerfSampler.fanRpmEstimated(stats) ? "~" + value : value;
     }
 
     private void rebuild() {
         if (!dirty) return;
         dirty = false;
+        resetGeometry();
+        if (stats == null) {
+            layoutFit = 1f;
+            buildWaiting();
+            return;
+        }
+        if (horizontal) {
+            layoutFit = 1f;
+            buildHorizontalPill();
+            if (maxContentWidth > 0f && contentW > maxContentWidth + 0.5f) {
+                float next = Math.max(0.55f,
+                        layoutFit * Math.max(0.5f, maxContentWidth / Math.max(1f, contentW)));
+                if (next < layoutFit - 0.005f) {
+                    layoutFit = next;
+                    resetGeometry();
+                    buildHorizontalPill();
+                }
+            }
+        } else {
+            layoutFit = 1f;
+            buildSquareTiles();
+        }
+    }
+
+    private void resetGeometry() {
         boxes.clear();
         dots.clear();
         glyphs.clear();
@@ -488,15 +581,6 @@ final class FusionHudRenderer {
         presetPillRect = null;
         contentW = 0f;
         contentH = 0f;
-        if (stats == null) {
-            buildWaiting();
-            return;
-        }
-        if (horizontal) {
-            buildHorizontalPill();
-        } else {
-            buildSquareTiles();
-        }
     }
 
     private void buildWaiting() {
@@ -513,6 +597,43 @@ final class FusionHudRenderer {
     // Option A — Fusion Pill (Horizontal Strip Mode)
     // ------------------------------------------------------------------
 
+    private final class StripSection {
+        List<Span> spans;
+        float sectionW;
+        boolean hasDot;
+        int dotColor;
+        boolean graph;
+        float baselinePx;
+        String pillText;
+        float pillW;
+        float pillH;
+        int pillColor;
+    }
+
+    private StripSection metricSection(List<Span> spans, int dotColor, boolean graph,
+                                       float baselinePx, float dotR, float graphW) {
+        StripSection sec = new StripSection();
+        sec.spans = spans;
+        sec.hasDot = dotColor != 0;
+        sec.dotColor = dotColor;
+        sec.graph = graph;
+        sec.baselinePx = baselinePx;
+        float w = runWidth(spans);
+        if (sec.hasDot) w += dotR * 2f + sp(5f);
+        if (graph) w += graphW;
+        sec.sectionW = w;
+        return sec;
+    }
+
+    private static List<Span> tempSpansInPlace(List<Span> target, float c, float numPx,
+                                               float unitPx) {
+        if (c <= 0f) return target;
+        int col = PerfOverlayView.heat((c - 32f) / 55f);
+        target.add(span(String.valueOf(Math.round(c)), col, numPx));
+        target.add(span("\u00b0", COL_DIM, unitPx));
+        return target;
+    }
+
     private void buildHorizontalPill() {
         final float padX = sp(12f);
         final float padY = sp(7f);
@@ -525,55 +646,41 @@ final class FusionHudRenderer {
         final float dotR = sp(2.6f);
         final float gap = sp(10f);
         final float sepH = sp(14f);
+        final float graphW = sp(7f) + sp(38f);
 
-        float stripH = Math.max(lineH(fpsPx), lineH(pillPx) + sp(8f)) + padY * 2f;
-        float cy = stripH / 2f;
-        float x = padX;
+        float rowH = Math.max(lineH(fpsPx), lineH(pillPx) + sp(8f)) + padY * 2f;
+        float maxW = maxContentWidth > 0f ? Math.max(sp(80f), maxContentWidth) : Float.MAX_VALUE;
+        List<StripSection> sections = new ArrayList<>();
 
-        // 1) Solid preset pill badge on left
         String engine = showEngine && engineLabel != null && !engineLabel.isEmpty()
                 ? engineLabel : "PAVO";
-        float pillPadX = sp(7f);
-        float pillH = lineH(pillPx) + sp(6f);
-        float pillW = measure(engine, pillPx) + pillPadX * 2f;
-        RectF pillR = new RectF(x, cy - pillH / 2f, x + pillW, cy + pillH / 2f);
-        presetPillRect = pillR;
-        boxes.add(new RoundBox(pillR, sp(7f), presetColor(), 0, 0f));
-        placeRun(x + pillPadX, cy - lineH(pillPx) / 2f - ascent(pillPx),
-                listOf(span(engine, COL_DARK_TEXT, pillPx)));
-        x += pillW + gap;
+        if (engine.length() > 14) engine = engine.substring(0, 13) + "\u2026";
+        StripSection pill = new StripSection();
+        pill.pillText = engine;
+        pill.pillW = measure(engine, pillPx) + sp(7f) * 2f;
+        pill.pillH = lineH(pillPx) + sp(6f);
+        pill.pillColor = presetColor();
+        pill.sectionW = pill.pillW;
+        sections.add(pill);
 
-        boolean hasPrev = false;
-
-        // 2) Hero FPS + inline frametime sparkline
         if (showFps) {
             int fpsCol = stats.fpsValid ? PerfOverlayView.fpsColor(stats.fps) : COL_DIM;
-            List<Span> fpsRun = listOf(
+            List<Span> run = listOf(
                     span(fpsText(), fpsCol, fpsPx),
                     span(" FPS", COL_DIM, unitPx));
-            x = placeRun(x, cy - lineH(fpsPx) / 2f - ascent(fpsPx), fpsRun);
-            if (showGraph && stats.fpsValid && hasGraphSamples()) {
-                x += sp(7f);
-                float gw = sp(38f);
-                float gh = sp(14f);
-                graphRect = new RectF(x, cy - gh / 2f, x + gw, cy + gh / 2f);
-                x += gw;
-            }
-            hasPrev = true;
+            boolean graph = showGraph && stats.fpsValid && hasGraphSamples();
+            sections.add(metricSection(run, 0, graph, fpsPx, dotR, graphW));
         }
-
-        // 3) CPU
         if (showCpuTemp || showCpuClock || showCpuUsage) {
-            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
-            x = addStripDot(x, cy, dotR, COL_CPU);
             List<Span> run = new ArrayList<>();
             run.add(span("CPU ", COL_DIM, keyPx));
             if (showCpuUsage) {
-                run.add(span(stats.cpuUsageKnown ? stats.cpuUsage + "%" : "\u2014", COL_VALUE, valPx));
+                run.add(span(stats.cpuUsageKnown ? stats.cpuUsage + "%" : "\u2014",
+                        COL_VALUE, valPx));
             }
             if (showCpuTemp && stats.cpuTempC > 0f) {
                 if (showCpuUsage) run.add(span(" ", COL_DIM, subPx));
-                run.addAll(tempSpans(stats.cpuTempC, subPx, subPx * 0.85f));
+                tempSpansInPlace(run, stats.cpuTempC, subPx, subPx * 0.85f);
             }
             if (showCpuClock && stats.cpuHz > 0) {
                 if (showCpuUsage || (showCpuTemp && stats.cpuTempC > 0f)) {
@@ -581,22 +688,18 @@ final class FusionHudRenderer {
                 }
                 run.add(span(PerfOverlayView.fmtHz(stats.cpuHz), COL_SUB, subPx));
             }
-            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
-            hasPrev = true;
+            sections.add(metricSection(run, COL_CPU, false, valPx, dotR, graphW));
         }
-
-        // 4) GPU
         if (showGpuTemp || showGpuClock || showGpuUsage) {
-            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
-            x = addStripDot(x, cy, dotR, COL_GPU);
             List<Span> run = new ArrayList<>();
             run.add(span("GPU ", COL_DIM, keyPx));
             if (showGpuUsage) {
-                run.add(span(stats.gpuUsageKnown ? stats.gpuUsage + "%" : "\u2014", COL_VALUE, valPx));
+                run.add(span(stats.gpuUsageKnown ? stats.gpuUsage + "%" : "\u2014",
+                        COL_VALUE, valPx));
             }
             if (showGpuTemp && stats.gpuTempC > 0f) {
                 if (showGpuUsage) run.add(span(" ", COL_DIM, subPx));
-                run.addAll(tempSpans(stats.gpuTempC, subPx, subPx * 0.85f));
+                tempSpansInPlace(run, stats.gpuTempC, subPx, subPx * 0.85f);
             }
             if (showGpuClock && stats.gpuHz > 0) {
                 if (showGpuUsage || (showGpuTemp && stats.gpuTempC > 0f)) {
@@ -604,61 +707,95 @@ final class FusionHudRenderer {
                 }
                 run.add(span(PerfOverlayView.fmtHz(stats.gpuHz), COL_SUB, subPx));
             }
-            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
-            hasPrev = true;
+            sections.add(metricSection(run, COL_GPU, false, valPx, dotR, graphW));
         }
-
-        // 5) RAM
         if (showRam && stats.memTotalKb > 0) {
-            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
-            x = addStripDot(x, cy, dotR, COL_RAM);
             List<Span> run = listOf(
                     span("RAM ", COL_DIM, keyPx),
                     span(ramUsedText() + "G", COL_VALUE, valPx));
-            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
-            hasPrev = true;
+            sections.add(metricSection(run, COL_RAM, false, valPx, dotR, graphW));
         }
-
-        // 6) Power
         if (showBattery && stats.powerW > 0f) {
-            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
-            x = addStripDot(x, cy, dotR, COL_POWER);
-            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx),
-                    listOf(span(fmt1(stats.powerW) + "W", COL_VALUE, valPx)));
-            hasPrev = true;
+            List<Span> run = listOf(span(fmt1(stats.powerW) + "W", COL_VALUE, valPx));
+            sections.add(metricSection(run, COL_POWER, false, valPx, dotR, graphW));
         }
-
-        // 7) Battery
         if (showBattery && stats.battery >= 0) {
-            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
-            x = addStripDot(x, cy, dotR, COL_BAT);
-            int batCol = stats.battery <= 20 ? PerfOverlayView.batteryColor(stats.battery) : COL_VALUE;
+            int batCol = stats.battery <= 20
+                    ? PerfOverlayView.batteryColor(stats.battery) : COL_VALUE;
             List<Span> run = new ArrayList<>();
             run.add(span(stats.battery + "%", batCol, valPx));
             if (stats.batteryTempC > 0f) {
                 run.add(span(" ", COL_DIM, subPx));
-                run.addAll(tempSpans(stats.batteryTempC, subPx, subPx * 0.85f));
+                tempSpansInPlace(run, stats.batteryTempC, subPx, subPx * 0.85f);
             }
             if (stats.charging) run.add(span(" \u26A1", COL_POWER, subPx));
-            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
-            hasPrev = true;
+            sections.add(metricSection(run, COL_BAT, false, valPx, dotR, graphW));
         }
-
-        // 8) Fan
         if (showFan) {
-            if (hasPrev) x = addVerticalSep(x, cy, sepH, gap);
-            x = addStripDot(x, cy, dotR, COL_FAN);
-            int duty = PerfTuner.fanPercent(ctx);
-            List<Span> run = listOf(
-                    span("FAN ", COL_DIM, keyPx),
-                    span(duty >= 0 ? duty + "%" : "\u2014", COL_VALUE, valPx));
-            x = placeRun(x, cy - lineH(valPx) / 2f - ascent(valPx), run);
+            int duty = stats.fanPercent;
+            String mode = fanModeLabel();
+            String rpm = fanRpmText();
+            List<Span> run = new ArrayList<>();
+            run.add(span(Loc.s(ctx, "FAN") + " ", COL_DIM, keyPx));
+            if (mode != null && !mode.isEmpty()) {
+                run.add(span(mode + " ", COL_SUB, subPx));
+            }
+            run.add(span(duty >= 0 ? duty + "%" : "\u2014", COL_VALUE, valPx));
+            if (rpm != null) run.add(span(" \u00b7 " + rpm, COL_SUB, subPx));
+            sections.add(metricSection(run, COL_FAN, false, valPx, dotR, graphW));
         }
 
+        int row = 0;
+        float cy = rowH / 2f;
+        float x = padX;
+        float maxRight = padX;
+        boolean rowHas = false;
+        boolean lastPill = false;
+        for (StripSection sec : sections) {
+            float sepW = rowHas
+                    ? (lastPill ? gap : gap * 0.65f + sp(0.9f) + gap * 0.65f) : 0f;
+            if (rowHas && maxW < Float.MAX_VALUE
+                    && x + sepW + sec.sectionW + padX > maxW) {
+                maxRight = Math.max(maxRight, x);
+                row++;
+                cy = row * rowH + rowH / 2f;
+                x = padX;
+                rowHas = false;
+                lastPill = false;
+                sepW = 0f;
+            }
+            if (rowHas) {
+                if (lastPill) x += gap;
+                else x = addVerticalSep(x, cy, sepH, gap);
+            }
+            if (sec.pillText != null) {
+                RectF pillR = new RectF(x, cy - sec.pillH / 2f,
+                        x + sec.pillW, cy + sec.pillH / 2f);
+                presetPillRect = pillR;
+                boxes.add(new RoundBox(pillR, sp(7f), sec.pillColor, 0, 0f));
+                placeRun(x + sp(7f), cy - lineH(pillPx) / 2f - ascent(pillPx),
+                        listOf(span(sec.pillText, COL_DARK_TEXT, pillPx)));
+                x += sec.pillW;
+            } else {
+                if (sec.hasDot) x = addStripDot(x, cy, dotR, sec.dotColor);
+                x = placeRun(x, cy - lineH(sec.baselinePx) / 2f - ascent(sec.baselinePx),
+                        sec.spans);
+                if (sec.graph) {
+                    x += sp(7f);
+                    float gw = sp(38f);
+                    float gh = sp(14f);
+                    graphRect = new RectF(x, cy - gh / 2f, x + gw, cy + gh / 2f);
+                    x += gw;
+                }
+            }
+            rowHas = true;
+            lastPill = sec.pillText != null;
+        }
         // Space for subtle corner resize grip (or lock icon)
         x += sp(locked ? 16f : 12f);
-        contentW = x + padX;
-        contentH = stripH;
+        maxRight = Math.max(maxRight, x);
+        contentW = maxRight + padX;
+        contentH = Math.max(rowH, (row + 1) * rowH);
     }
 
     private float addVerticalSep(float x, float cy, float h, float gap) {
@@ -714,11 +851,15 @@ final class FusionHudRenderer {
                     Math.max(0f, Math.min(1f, stats.battery / 100f))));
         }
         if (showFan) {
-            int duty = PerfTuner.fanPercent(ctx);
+            int duty = fanDuty();
             String mode = fanModeLabel();
-            tiles.add(new TileModule("FAN", COL_FAN,
-                    mode != null ? listOf(span(mode, COL_DIM, tileSubPx)) : null,
-                    listOf(span(duty >= 0 ? duty + "%" : "\u2014", COL_VALUE, tileValPx)),
+            String rpm = fanRpmText();
+            List<Span> primary = new ArrayList<>();
+            primary.add(span(duty >= 0 ? duty + "%" : "\u2014", COL_VALUE, tileValPx));
+            if (rpm != null) primary.add(span(" " + rpm, COL_SUB, tileSubPx));
+            tiles.add(new TileModule(Loc.s(ctx, "FAN"), COL_FAN,
+                    listOf(span(mode, COL_DIM, tileSubPx)),
+                    primary,
                     null,
                     duty >= 0 ? Math.max(0f, Math.min(1f, duty / 100f)) : -1f));
         }
@@ -951,29 +1092,42 @@ final class FusionHudRenderer {
     // ------------------------------------------------------------------
 
     void draw(Canvas canvas, int viewW, int viewH) {
-        if (dirty) rebuild();
+        draw(canvas, viewW, viewH, 0);
+    }
+
+    void draw(Canvas canvas, int viewW, int viewH, int contentBottomInset) {
         if (contentW <= 0f || contentH <= 0f) return;
+        drawViewW = viewW;
+        drawViewH = viewH;
+        drawBottomInset = Math.max(0, contentBottomInset);
 
         float radius = sp(horizontal ? 14f : 18f);
         int alpha = Math.round(Math.max(0f, Math.min(1f, opacity)) * 238f);
         int topAlpha = Math.round(alpha * 0.90f);
+        if (bgGradient == null || bgGradientH != viewH || bgGradientAlpha != alpha) {
+            bgGradient = new LinearGradient(0f, 0f, 0f, viewH,
+                    Color.argb(topAlpha, 16, 22, 34),
+                    Color.argb(alpha, 10, 14, 22),
+                    Shader.TileMode.CLAMP);
+            bgGradientH = viewH;
+            bgGradientAlpha = alpha;
+        }
         bgPaint.setAlpha(255);
-        bgPaint.setShader(new LinearGradient(0f, 0f, 0f, viewH,
-                Color.argb(topAlpha, 16, 22, 34),
-                Color.argb(alpha, 10, 14, 22),
-                Shader.TileMode.CLAMP));
+        bgPaint.setShader(bgGradient);
         canvas.drawRoundRect(0f, 0f, viewW, viewH, radius, radius, bgPaint);
         bgPaint.setShader(null);
 
         if (outline) {
             strokePaint.setStrokeWidth(sp(1.1f));
-            strokePaint.setColor(Color.argb(Math.max(24, Math.round(48 * opacity)), 255, 255, 255));
+            strokePaint.setColor(Color.argb(Math.max(24, Math.round(48 * opacity)),
+                    255, 255, 255));
             float h = sp(0.6f);
             canvas.drawRoundRect(h, h, viewW - h, viewH - h, radius, radius, strokePaint);
         }
 
+        int activeH = Math.max(0, viewH - drawBottomInset);
         float offX = Math.max(0f, (viewW - contentW) / 2f);
-        float offY = Math.max(0f, (viewH - contentH) / 2f);
+        float offY = Math.max(0f, (activeH - contentH) / 2f);
         int save = canvas.save();
         canvas.translate(offX, offY);
 
@@ -1010,10 +1164,11 @@ final class FusionHudRenderer {
 
         // Glowing colored dots
         for (Dot d : dots) {
-            int glowCol = (blend(d.color) & 0x00FFFFFF) | 0x44000000;
+            int dotColor = blend(d.color);
+            int glowCol = (dotColor & 0x00FFFFFF) | 0x44000000;
             barPaint.setColor(glowCol);
             canvas.drawCircle(d.cx, d.cy, d.r * 1.9f, barPaint);
-            barPaint.setColor(blend(d.color));
+            barPaint.setColor(dotColor);
             canvas.drawCircle(d.cx, d.cy, d.r, barPaint);
         }
 
@@ -1034,9 +1189,9 @@ final class FusionHudRenderer {
             drawPaint.setTextSize(px);
             drawPaint.setColor(COL_LOCK);
             canvas.drawText("\uD83D\uDD12", Math.max(sp(4f), viewW - sp(18f)),
-                    horizontal ? viewH / 2f + px * 0.35f : sp(17f), drawPaint);
+                    horizontal ? activeH / 2f + px * 0.35f : sp(17f), drawPaint);
         } else {
-            drawResizeGrip(canvas, viewW, viewH);
+            drawResizeGrip(canvas, viewW, activeH);
         }
     }
 
@@ -1051,33 +1206,31 @@ final class FusionHudRenderer {
     }
 
     private void drawGraph(Canvas canvas, RectF rect) {
-        float[] vals = new float[graphSamples.size()];
+        int count = graphSamples.size();
+        if (count < 2 || count > graphVals.length) return;
         int i = 0;
         int valid = 0;
         float peak = 1f;
-        for (Float f : graphSamples) {
-            vals[i] = f;
-            if (!Float.isNaN(f)) {
-                peak = Math.max(peak, f);
-                valid++;
-            }
-            i++;
-        }
-        if (valid < 2) return;
         float min = Float.MAX_VALUE;
         for (Float f : graphSamples) {
-            if (!Float.isNaN(f)) min = Math.min(min, f);
+            float v = f == null || Float.isNaN(f) ? Float.NaN : f;
+            graphVals[i++] = v;
+            if (!Float.isNaN(v)) {
+                peak = Math.max(peak, v);
+                min = Math.min(min, v);
+                valid++;
+            }
         }
-        if (min == Float.MAX_VALUE) return;
+        if (valid < 2 || min == Float.MAX_VALUE) return;
         float span = peak - min;
         graphPaint.setStrokeWidth(sp(1.4f));
         graphPaint.setColor(blend(COL_GRAPH));
-        float step = vals.length > 1 ? rect.width() / (vals.length - 1f) : rect.width();
+        float step = count > 1 ? rect.width() / (count - 1f) : rect.width();
         graphPath.reset();
         graphFillPath.reset();
         int first = -1, last = -1;
-        for (int j = 0; j < vals.length; j++) {
-            if (!Float.isNaN(vals[j])) {
+        for (int j = 0; j < count; j++) {
+            if (!Float.isNaN(graphVals[j])) {
                 if (first < 0) first = j;
                 last = j;
             }
@@ -1086,9 +1239,9 @@ final class FusionHudRenderer {
         float firstX = rect.left + first * step;
         graphFillPath.moveTo(firstX, rect.bottom);
         for (int j = first; j <= last; j++) {
-            if (Float.isNaN(vals[j])) continue;
+            if (Float.isNaN(graphVals[j])) continue;
             float x = rect.left + j * step;
-            float t = span < 0.35f ? 0.5f : (vals[j] - min) / span;
+            float t = span < 0.35f ? 0.5f : (graphVals[j] - min) / span;
             float y = rect.bottom - Math.max(0f, Math.min(1f, t)) * rect.height();
             if (j == first) graphPath.moveTo(x, y);
             else graphPath.lineTo(x, y);
@@ -1097,8 +1250,14 @@ final class FusionHudRenderer {
         graphFillPath.lineTo(rect.left + last * step, rect.bottom);
         graphFillPath.close();
         graphFillPaint.setStyle(Paint.Style.FILL);
-        graphFillPaint.setShader(new LinearGradient(0f, rect.top, 0f, rect.bottom,
-                0x2A5EE08A, 0x005EE08A, Shader.TileMode.CLAMP));
+        if (graphFillGradient == null || graphGradTop != rect.top
+                || graphGradBottom != rect.bottom) {
+            graphFillGradient = new LinearGradient(0f, rect.top, 0f, rect.bottom,
+                    0x2A5EE08A, 0x005EE08A, Shader.TileMode.CLAMP);
+            graphGradTop = rect.top;
+            graphGradBottom = rect.bottom;
+        }
+        graphFillPaint.setShader(graphFillGradient);
         canvas.drawPath(graphFillPath, graphFillPaint);
         graphFillPaint.setShader(null);
         canvas.drawPath(graphPath, graphPaint);

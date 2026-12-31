@@ -26,12 +26,39 @@ import android.widget.Toast;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 final class Apps {
     private Apps() {}
+
+    private static final Object CACHE_LOCK = new Object();
+    private static String cachedQueryLocale;
+    private static List<Entry> cachedQuery;
+    /** LRU of decoded app icons keyed by component + requested pixel size. */
+    private static final java.util.HashSet<String> INSTALLED_CACHE = new java.util.HashSet<>();
+    private static boolean installedCacheReady;
+    private static final LinkedHashMap<String, Bitmap> ICON_CACHE =
+            new LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+                    return size() > 240;
+                }
+            };
+
+    /** Drop query and icon caches after an install, uninstall or locale change. */
+    static void invalidateCache() {
+        synchronized (CACHE_LOCK) {
+            cachedQuery = null;
+            cachedQueryLocale = null;
+            installedCacheReady = false;
+            INSTALLED_CACHE.clear();
+            ICON_CACHE.clear();
+        }
+        IconPack.invalidate();
+    }
 
     static final class Entry {
         final String label;
@@ -52,43 +79,65 @@ final class Apps {
 
     static List<Entry> query(Context context) {
         PackageManager pm = context.getPackageManager();
-        Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
+        String localeKey = Locale.getDefault().toLanguageTag();
+        List<Entry> base;
+        synchronized (CACHE_LOCK) {
+            base = localeKey.equals(cachedQueryLocale) ? cachedQuery : null;
+        }
+        if (base == null) {
+            Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
 
-        Map<String, Entry> byPackage = new HashMap<>();
+            Map<String, Entry> byPackage = new HashMap<>();
 
-        for (ResolveInfo ri : infos) {
-            ActivityInfo ai = ri.activityInfo;
-            if (ai == null || ai.packageName == null || ai.name == null) continue;
+            for (ResolveInfo ri : infos) {
+                ActivityInfo ai = ri.activityInfo;
+                if (ai == null || ai.packageName == null || ai.name == null) continue;
 
-            String pkg = ai.packageName;
-            if (pkg.equals(context.getPackageName())) continue;
-            if (pkg.equals("com.android.launcher3")) continue;
-            if (pkg.equals("com.odin.odinlauncher")) continue;
+                String pkg = ai.packageName;
+                if (pkg.equals(context.getPackageName())) continue;
+                if (pkg.equals("com.android.launcher3")) continue;
+                if (pkg.equals("com.odin.odinlauncher")) continue;
 
-            Intent launch = pm.getLaunchIntentForPackage(pkg);
-            String canonical = launch != null && launch.getComponent() != null
-                    ? launch.getComponent().getClassName()
-                    : ai.name;
+                Intent launch = pm.getLaunchIntentForPackage(pkg);
+                String canonical = launch != null && launch.getComponent() != null
+                        ? launch.getComponent().getClassName()
+                        : ai.name;
 
-            // Usually getLaunchIntentForPackage picks the primary activity. If we
-            // encounter a secondary activity for an already-known package, keep the
-            // canonical one.
-            Entry existing = byPackage.get(pkg);
-            if (existing != null) {
-                if (!existing.activity.equals(canonical) && ai.name.equals(canonical)) {
-                    byPackage.put(pkg, new Entry(labelOf(pm, ri, pkg), pkg, canonical));
+                // Usually getLaunchIntentForPackage picks the primary activity. If we
+                // encounter a secondary activity for an already-known package, keep the
+                // canonical one.
+                Entry existing = byPackage.get(pkg);
+                if (existing != null) {
+                    if (!existing.activity.equals(canonical) && ai.name.equals(canonical)) {
+                        byPackage.put(pkg, new Entry(labelOf(pm, ri, pkg), pkg, canonical));
+                    }
+                    continue;
                 }
-                continue;
+
+                byPackage.put(pkg, new Entry(labelOf(pm, ri, pkg), pkg, canonical));
             }
 
-            byPackage.put(pkg, new Entry(labelOf(pm, ri, pkg), pkg, canonical));
+            ArrayList<Entry> list = new ArrayList<>(byPackage.values());
+            final Collator collator = Collator.getInstance(Locale.getDefault());
+            list.sort((a, b) -> collator.compare(a.label, b.label));
+            synchronized (CACHE_LOCK) {
+                if (localeKey.equals(cachedQueryLocale) && cachedQuery != null) {
+                    base = cachedQuery;
+                } else {
+                    cachedQuery = new ArrayList<>(list);
+                    cachedQueryLocale = localeKey;
+                    base = cachedQuery;
+                }
+            }
         }
-
-        ArrayList<Entry> list = new ArrayList<>(byPackage.values());
-        final Collator collator = Collator.getInstance(Locale.getDefault());
-        list.sort((a, b) -> collator.compare(a.label, b.label));
-        return list;
+        // Entries are cheap copies so each caller can attach icons at its own
+        // requested size without sharing mutable icon fields.
+        ArrayList<Entry> out = new ArrayList<>(base.size());
+        for (Entry e : base) {
+            out.add(new Entry(e.label, e.pkg, e.activity));
+        }
+        return out;
     }
 
     private static String labelOf(PackageManager pm, ResolveInfo ri, String fallback) {
@@ -98,9 +147,34 @@ final class Apps {
     }
 
     static void loadIcons(Context context, List<Entry> entries, int px) {
+        if (context == null || entries == null) return;
         PackageManager pm = context.getPackageManager();
+        // Callers pass the active icon size; keep a little headroom for label
+        // scaling but cap it so a large launcher preference cannot decode huge
+        // bitmaps for every app in the drawer.
+        int size = Math.max(24, Math.min(px, 192));
         for (Entry e : entries) {
-            if (e.icon == null) e.icon = iconOf(pm, e, px);
+            if (e == null || e.icon != null) continue;
+            String key = e.pkg + "/" + (e.activity == null ? "" : e.activity) + "@" + size;
+            Bitmap cached;
+            synchronized (CACHE_LOCK) {
+                cached = ICON_CACHE.get(key);
+            }
+            if (cached != null && !cached.isRecycled()) {
+                e.icon = cached;
+                continue;
+            }
+            Bitmap decoded = iconOf(pm, e, size);
+            if (decoded == null) continue;
+            synchronized (CACHE_LOCK) {
+                Bitmap existing = ICON_CACHE.get(key);
+                if (existing != null && !existing.isRecycled()) {
+                    e.icon = existing;
+                } else {
+                    ICON_CACHE.put(key, decoded);
+                    e.icon = decoded;
+                }
+            }
         }
     }
 
@@ -112,19 +186,27 @@ final class Apps {
         }
         if (d == null) return letterTile(e.label, px);
 
-        Bitmap raw = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
-        Canvas rc = new Canvas(raw);
-        d.setBounds(0, 0, px, px);
-        d.draw(rc);
+        Bitmap raw = null;
+        try {
+            raw = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
+            Canvas rc = new Canvas(raw);
+            d.setBounds(0, 0, px, px);
+            d.draw(rc);
 
-        Bitmap out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
-        Canvas c = new Canvas(out);
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        p.setShader(new BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-        float r = px * 0.225f;
-        c.drawRoundRect(new RectF(0, 0, px, px), r, r, p);
-        raw.recycle();
-        return out;
+            Bitmap out = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(out);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            p.setShader(new BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
+            float r = px * 0.225f;
+            c.drawRoundRect(new RectF(0, 0, px, px), r, r, p);
+            return out;
+        } catch (Throwable ignored) {
+            return letterTile(e.label, px);
+        } finally {
+            if (raw != null && !raw.isRecycled()) {
+                try { raw.recycle(); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     /** Resolve a single launchable entry from a saved component (may be uninstalled). */
@@ -141,8 +223,25 @@ final class Apps {
     }
 
     static boolean isInstalled(Context context, String pkg) {
+        if (context == null || pkg == null || pkg.isEmpty()) return false;
         try {
+            synchronized (CACHE_LOCK) {
+                if (!installedCacheReady) {
+                    INSTALLED_CACHE.clear();
+                    for (android.content.pm.PackageInfo pi : context.getPackageManager()
+                            .getInstalledPackages(0)) {
+                        if (pi != null && pi.packageName != null) {
+                            INSTALLED_CACHE.add(pi.packageName);
+                        }
+                    }
+                    installedCacheReady = true;
+                }
+                if (INSTALLED_CACHE.contains(pkg)) return true;
+            }
+            // A package may have been installed between receiver events; fall
+            // back to a direct check before declaring a home item missing.
             context.getPackageManager().getPackageInfo(pkg, 0);
+            synchronized (CACHE_LOCK) { INSTALLED_CACHE.add(pkg); }
             return true;
         } catch (Throwable t) {
             return false;
@@ -1175,24 +1274,63 @@ final class Apps {
     }
 
     static void launch(Context context, Entry e) {
+        if (context == null || e == null || e.pkg == null || e.activity == null
+                || e.activity.isEmpty()) {
+            if (context != null) {
+                LToast.makeText(context, "Can't open " + (e == null ? "" : e.label),
+                        Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
         Intent i = new Intent(Intent.ACTION_MAIN);
         i.addCategory(Intent.CATEGORY_LAUNCHER);
         i.setComponent(e.component());
         i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         try {
             context.startActivity(i);
-        } catch (Throwable t) {
-            LToast.makeText(context, "Can't open " + e.label, Toast.LENGTH_SHORT).show();
+        } catch (Throwable first) {
+            try {
+                Intent fallback = context.getPackageManager().getLaunchIntentForPackage(e.pkg);
+                if (fallback != null) {
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(fallback);
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+            LToast.makeText(context, String.format(
+                    Loc.s(context, "Can't open %s"), e.label),
+                    Toast.LENGTH_SHORT).show();
         }
     }
 
+    /**
+     * Package whose details page should be shown. Synthetic built-in entries use
+     * com.ben.pavo.* ids that are not installed packages, so they must fall back
+     * to Pavo's own package rather than opening a nonexistent app-info page.
+     */
+    static String detailsPackage(Context context, Entry e) {
+        if (context == null) return null;
+        String own = context.getPackageName();
+        if (e == null || e.pkg == null || e.pkg.isEmpty()) return own;
+        if (isInstalled(context, e.pkg)) return e.pkg;
+        if (e.pkg.equals(own) || e.pkg.startsWith(own + ".")) return own;
+        return e.pkg;
+    }
+
     static void appInfo(Context context, Entry e) {
+        if (context == null || e == null) return;
+        String pkg = detailsPackage(context, e);
+        if (pkg == null || pkg.isEmpty()) return;
         Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.fromParts("package", e.pkg, null));
+                Uri.fromParts("package", pkg, null));
         i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             context.startActivity(i);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            LToast.makeText(context, String.format(
+                    Loc.s(context, "Can't open %s"), e.label),
+                    Toast.LENGTH_SHORT).show();
         }
     }
 }

@@ -12,7 +12,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.SystemClock;
 
 /** Applies the user's fan curve while the Fan Control app is closed. */
 public final class FanCurveService extends Service {
@@ -21,7 +20,7 @@ public final class FanCurveService extends Service {
     static final String ACTION_STOP = "com.ben.pavo.FAN_CURVE_STOP";
     static final String ACTION_DISABLE = "com.ben.pavo.FAN_CURVE_DISABLE";
     private static final String CHANNEL = "aurora_fan_curve";
-    private static final int NOTIFICATION_ID = 202;
+    private static final int NOTIFICATION_ID = ServiceNotifications.FAN;
 
     private static volatile boolean active;
 
@@ -30,18 +29,12 @@ public final class FanCurveService extends Service {
     private HandlerThread thread;
     private Handler handler;
     private volatile boolean running;
-    private boolean loopStarted;
-    private int lastDuty = -1;
-    private String lastCurve = "";
-    private final FanCurveController controller = new FanCurveController();
-    private final FanTempGuard tempGuard = new FanTempGuard();
-    private boolean manualHeld;
-    private boolean modeNormalized;
-    private boolean yieldedToExternal;
-    private long startedAt;
+    private volatile boolean loopStarted;
+    private final FanLoop loop = new FanLoop();
 
     static void start(Context c) {
         if (c == null) return;
+        FanControl.cancelPendingRelease();
         Intent i = new Intent(c, FanCurveService.class).setAction(ACTION_START);
         try {
             ServiceNotifications.start(c, i);
@@ -51,6 +44,7 @@ public final class FanCurveService extends Service {
 
     static void update(Context c) {
         if (c == null) return;
+        FanControl.cancelPendingRelease();
         Intent i = new Intent(c, FanCurveService.class).setAction(ACTION_UPDATE);
         try {
             c.startService(i);
@@ -79,7 +73,8 @@ public final class FanCurveService extends Service {
     public void onCreate() {
         super.onCreate();
         active = true;
-        running = true;
+        running = false;
+        loopStarted = false;
         thread = new HandlerThread("PavoFanCurve");
         thread.start();
         handler = new Handler(thread.getLooper());
@@ -87,21 +82,32 @@ public final class FanCurveService extends Service {
         if (nm != null && Build.VERSION.SDK_INT >= 26) {
             NotificationChannel ch = new NotificationChannel(CHANNEL, Loc.s(this, "Fan curve"),
                     NotificationManager.IMPORTANCE_MIN);
-            ch.setDescription("Temperature-based fan curve");
+            ch.setDescription(Loc.s(this, "Temperature-based fan control is active"));
             ch.setShowBadge(false);
             nm.createNotificationChannel(ch);
         }
+    }
+
+    private void stopLoopState() {
+        running = false;
+        loopStarted = false;
+        FanControl.resetControlTemp();
+        loop.stop(this);
+        if (handler != null) handler.removeCallbacks(tick);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_START;
         Prefs prefs = new Prefs(this);
-        // Satisfy startForegroundService() before any early stop below.
-        startForeground(NOTIFICATION_ID, notification(prefs));
-        ServiceNotifications.hideLaterIfHosted(this, NOTIFICATION_ID, 7000L);
+        boolean needsFg = ServiceNotifications.needsForeground(intent);
+        if (needsFg) {
+            // Satisfy startForegroundService() before any early stop below.
+            startForeground(NOTIFICATION_ID, notification());
+            ServiceNotifications.hideLaterIfHosted(this, NOTIFICATION_ID, 7000L);
+        }
         if (ACTION_STOP.equals(action)) {
-            loopStarted = false;
+            stopLoopState();
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -110,15 +116,16 @@ public final class FanCurveService extends Service {
             // A real off switch: Smart is itself a managed mode that this
             // service drives, so selecting it would just restart the loop on the
             // next launch. Turn Pavo fan control off and hand the fan back.
-            loopStarted = false;
+            stopLoopState();
             prefs.setFanControlEnabled(false);
             FanControl.release(this);
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()) {
-            loopStarted = false;
+        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()
+                || !FanControl.hasFan(this)) {
+            stopLoopState();
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -127,7 +134,7 @@ public final class FanCurveService extends Service {
         if (!FanProfile.isLoopMode(prefs, appMode)) {
             // STOCK (FAN_SMART) hands the fan to the system; retired CURVE
             // migrates to STOCK and never starts this service.
-            loopStarted = false;
+            stopLoopState();
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -137,15 +144,9 @@ public final class FanCurveService extends Service {
             // fan must not reset the controller or its warm-up.
             return START_STICKY;
         }
+        running = true;
         loopStarted = true;
-        startedAt = SystemClock.uptimeMillis();
-        FanWatchdog.arm(this);
-        lastDuty = -1;
-        manualHeld = false;
-        modeNormalized = false;
-        yieldedToExternal = false;
-        lastCurve = "";
-        controller.reset();
+        loop.begin(this);
         if (handler != null) {
             handler.removeCallbacks(tick);
             handler.post(tick);
@@ -160,46 +161,17 @@ public final class FanCurveService extends Service {
         public void run() {
             if (!running) return;
             Prefs prefs = new Prefs(FanCurveService.this);
-            if (prefs.autoPerfEnabled()) {
-                running = false;
-                loopStarted = false;
-                stopForeground(true);
-                stopSelf();
-                return;
-            }
-            if (!prefs.fanControlEnabled()) {
-                running = false;
-                loopStarted = false;
-                if (!FanEngine.isRunning() && !PerAppFanService.isRunning()) {
-                    FanWatchdog.disarm(FanCurveService.this);
-                }
+            if (prefs.autoPerfEnabled() || !prefs.fanControlEnabled()
+                    || !FanControl.hasFan(FanCurveService.this)) {
+                stopLoopState();
                 try { stopForeground(true); } catch (Throwable ignored) {}
                 stopSelf();
                 return;
             }
-            FanWatchdog.beat(FanCurveService.this);
-            if (ExternalTuner.ownsFan(FanCurveService.this)) {
-                // A game in the Winlator fork drives the fan: writing our curve too makes the
-                // two loops take turns, which is the audible up/down. Take it back afresh after.
-                yieldedToExternal = true;
-                lastCurve = "";
-                manualHeld = false;
-                modeNormalized = false;
-                Handler h = handler;
-                if (h != null) h.postDelayed(this, 1000L);
-                return;
-            }
-            boolean resumedFromExternal = yieldedToExternal;
-            if (resumedFromExternal) {
-                yieldedToExternal = false;
-                lastCurve = "";
-                manualHeld = false;
-                modeNormalized = false;
-                controller.reset();
-            }
             int appMode = prefs.fanAppMode();
             if (!FanProfile.isLoopMode(prefs, appMode)) {
-                stopForeground(true);
+                stopLoopState();
+                try { stopForeground(true); } catch (Throwable ignored) {}
                 stopSelf();
                 return;
             }
@@ -207,69 +179,19 @@ public final class FanCurveService extends Service {
             boolean hold = appMode == FanActivity.MODE_HOLD;
             String curve = FanCurve.managedCurve(prefs, appMode);
             if (curve == null) {
-                stopForeground(true);
+                stopLoopState();
+                try { stopForeground(true); } catch (Throwable ignored) {}
                 stopSelf();
                 return;
             }
-            if (!modeNormalized) {
-                modeNormalized = true;
-                // Leave the firmware on a sane preset. Our duty writes below
-                // override its curve and cancel its loop; if this service is
-                // ever reclaimed, the vendor curve keeps the blower running
-                // instead of leaving it at whatever the last mode was.
-                PerfTuner.setFanMode(FanCurveService.this, PerfTuner.FAN_SMART);
-            }
-            float[] temps = PerfTuner.readTemperaturesRaw();
-            float hal = FanCurve.sourceTemp(temps[0], temps[1], prefs.fanTempSource());
-            float temp = Math.max(hal, 0f);
-            boolean warmup = SystemClock.uptimeMillis() - startedAt < 3000L;
-            temp = tempGuard.resolve(temp);
-            // High is always full speed, driven by the same controller so it
-            // holds a flat duty instead of being re-written every tick.
-            if (!curve.equals(lastCurve)) {
-                lastCurve = curve;
-                controller.reset();
-                // Keep the fan where it is and ease from there, unless we are
-                // taking back from an external tuner (its duty may be 100%).
-                if (!resumedFromExternal) {
-                    controller.seed(PerfTuner.fanPercent(FanCurveService.this));
-                }
-            }
-            // High is a hard maximum: do not ease into it or let the curve
-            // controller round it down.
-            controller.setResponse(prefs.fanResponse());
-            int duty = high ? 100
-                    : controller.next(curve, temp, SystemClock.uptimeMillis(), false, hold);
-            if (warmup) duty = -1;  // start silently, keep the current speed
-            if (duty >= 0) {
-                lastDuty = duty;
-                // The vendor provider cancels its own four second curve and
-                // writes the duty node directly, so the requested duty holds
-                // without the 4<->6 mode fight that made the fan step audibly.
-                if (!VendorFan.setPercent(duty)) {
-                    // Fallback for builds without the provider: take manual
-                    // control once, then move only the duty.
-                    if (manualHeld) {
-                        PerfTuner.setFanDuty(duty);
-                    } else {
-                        PerfTuner.setFanManual(duty);
-                        manualHeld = true;
-                    }
-                }
-            } else if (!warmup
-                    && PerfTuner.fanManualDrifted(FanCurveService.this,
-                            controller.applied())) {
-                // A preset or the game panel moved the fan away from the
-                // curve; re-assert it instead of waiting for the temperature.
-                if (!VendorFan.setPercent(controller.applied())) {
-                    PerfTuner.setFanManual(controller.applied());
-                }
-            }
-            handler.postDelayed(this, high ? 750L : hold ? 1000L : 500L);
+            long next = loop.step(FanCurveService.this, prefs, curve, high, hold);
+            if (!running || next < 0L) return;
+            Handler h = handler;
+            if (h != null) h.postDelayed(this, next);
         }
     };
 
-    private Notification notification(Prefs prefs) {
+    private Notification notification() {
         PendingIntent open = PendingIntent.getActivity(this, 0,
                 new Intent(this, FanActivity.class),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -292,42 +214,11 @@ public final class FanCurveService extends Service {
     @Override
     public void onDestroy() {
         active = false;
-        running = false;
-        loopStarted = false;
-        // Hand the blower back to the firmware curve on the way out, unless the
-        // accessibility engine took over the loop or the user picked a mode
-        // (OFF/LOW/MANUAL) that is applied separately.
-        final Context app = getApplicationContext();
-        // The watchdog stays armed when another Pavo loop took over.
-        if (!FanEngine.isRunning() && !PerAppFanService.isRunning()
-                && !new Prefs(app).autoPerfEnabled()) {
-            FanWatchdog.disarm(app);
-        }
-        Prefs prefs = new Prefs(app);
-        int selected = prefs.fanAppMode();
-        boolean managed = FanProfile.isLoopMode(prefs, selected);
-        if (managed && prefs.fanControlEnabled() && !FanEngine.isRunning()
-                && !PerAppFanService.isRunning()) {
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        Thread.sleep(500L);
-                    } catch (InterruptedException ignored) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                    // A new host may have taken over; don't clobber its duty.
-                    if (FanEngine.isRunning() || FanCurveService.isActive()
-                            || PerAppFanService.isRunning()
-                            || new Prefs(app).autoPerfEnabled()
-                            || ExternalTuner.ownsFan(app)) return;
-                    PerfTuner.releaseFanToFirmware(app);
-                }
-            }, "PavoFanRelease").start();
-        }
-        if (handler != null) handler.removeCallbacksAndMessages(null);
+        stopLoopState();
         if (thread != null) thread.quitSafely();
+        // Release after a short grace period so a host handoff or explicit
+        // static mode (OFF/LOW/MANUAL) wins; force-pending hand-backs are kept.
+        FanControl.scheduleReleaseFromLoop(getApplicationContext(), 500L);
         super.onDestroy();
     }
 

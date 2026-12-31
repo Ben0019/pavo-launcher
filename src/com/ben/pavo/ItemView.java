@@ -477,7 +477,13 @@ final class ItemView extends LinearLayout {
                 handler.removeCallbacks(longRunnable);
                 setPressed(false);
                 if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
-                if (dragging && listener != null) listener.onItemDragCancel(this);
+                boolean cancelledLong = longFired && !dragging;
+                if ((dragging || cancelledLong) && listener != null) {
+                    listener.onItemDragCancel(this);
+                }
+                longFired = false;
+                dragging = false;
+                moved = false;
                 return true;
         }
         return super.onTouchEvent(e);
@@ -485,6 +491,18 @@ final class ItemView extends LinearLayout {
 
     private void detachLongPress() {
         longFired = false;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        handler.removeCallbacks(longRunnable);
+        if (longFired || dragging) {
+            longFired = false;
+            dragging = false;
+            moved = false;
+            if (listener != null) listener.onItemDragCancel(this);
+        }
+        super.onDetachedFromWindow();
     }
 
     @Override

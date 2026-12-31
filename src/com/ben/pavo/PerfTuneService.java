@@ -40,6 +40,12 @@ public final class PerfTuneService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private boolean tickInFlight;
+    private boolean destroyed;
+    private boolean foregroundStarted;
+    private boolean stopReleaseQueued;
+    private boolean hideLaterScheduled;
+    private String holdAppliedKey;
+    private long lastHoldApplyAt;
     private boolean thermalHold;
     private boolean modePaused;
     private volatile float lastTempC;
@@ -88,8 +94,12 @@ public final class PerfTuneService extends Service {
     }
 
     static void start(Context context) {
+        if (context == null) return;
         Intent intent = new Intent(context, PerfTuneService.class);
-        ServiceNotifications.start(context, intent);
+        try {
+            ServiceNotifications.start(context, intent);
+        } catch (Throwable ignored) {
+        }
     }
 
     /** Stop the hold without touching the saved HOLD preference. */
@@ -112,18 +122,49 @@ public final class PerfTuneService extends Service {
     public void onCreate() {
         super.onCreate();
         running = true;
+        destroyed = false;
         createChannel();
+    }
+
+    private void ensureForeground(Intent intent) {
+        if (!ServiceNotifications.needsForeground(intent)) return;
+        // Always satisfy a new startForegroundService() contract; the row may
+        // have been hidden while accessibility was hosting earlier.
+        try {
+            startForeground(NOTIFICATION_ID, notification(false, false));
+            foregroundStarted = true;
+        } catch (Throwable ignored) {
+        }
+        if (!hideLaterScheduled) {
+            hideLaterScheduled = true;
+            ServiceNotifications.hideLater(this, NOTIFICATION_ID);
+        }
+    }
+
+    private boolean submitIo(Runnable task) {
+        if (destroyed || io.isShutdown()) return false;
+        try {
+            io.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            return false;
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        // Satisfy startForegroundService() before any early stop below.
-        if (ServiceNotifications.needsForeground(intent)) {
-            startForeground(NOTIFICATION_ID, notification(false, false));
-            ServiceNotifications.hideLater(this, NOTIFICATION_ID);
-        }
+        ensureForeground(intent);
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             new Prefs(this).setPerfHoldEnabled(false);
+            final Context stopApp = getApplicationContext();
+            stopReleaseQueued = true;
+            submitIo(new Runnable() {
+                @Override public void run() {
+                    if (!ExternalTuner.ownsClocks(stopApp)) {
+                        PerfTuner.releaseClocksToSystem(stopApp);
+                    }
+                }
+            });
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -142,9 +183,9 @@ public final class PerfTuneService extends Service {
                 && (globalCfg == null || PerfProfiles.STOCK.equals(globalCfg.profile))) {
             // Stock profile is system-owned; never hold Pavo stock caps. Do
             // the release on the worker and only then stop, so onDestroy's
-            // shutdownNow() cannot discard the release before it runs.
+            // orderly shutdown() lets the release finish before teardown.
             final Context app = getApplicationContext();
-            io.execute(new Runnable() {
+            submitIo(new Runnable() {
                 @Override
                 public void run() {
                     if (!ExternalTuner.ownsClocks(app)) {
@@ -168,10 +209,10 @@ public final class PerfTuneService extends Service {
         }
         // A previous process may have died mid-pulse; never inherit a stuck boost.
         boostActive = false;
-        PerfTuner.setSchedBoost(false);
-        io.execute(new Runnable() {
+        submitIo(new Runnable() {
             @Override
             public void run() {
+                PerfTuner.setSchedBoost(false);
                 PerfTuner.prepare();
             }
         });
@@ -182,10 +223,34 @@ public final class PerfTuneService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        destroyed = true;
         handler.removeCallbacksAndMessages(null);
-        // Never leave WALT boosted if the hold is killed mid-pulse.
-        PerfTuner.setSchedBoost(false);
-        io.shutdownNow();
+        final Context destroyApp = getApplicationContext();
+        Prefs destroyPrefs = new Prefs(destroyApp);
+        final boolean releaseOnDestroy = !stopReleaseQueued
+                && !destroyPrefs.autoPerfEnabled()
+                && !ExternalTuner.ownsClocks(destroyApp)
+                && !destroyPrefs.tunerServicesEnabled();
+        // Never leave WALT boosted if the hold is killed mid-pulse; queue the
+        // cleanup after any in-flight apply instead of blocking the main thread.
+        try {
+            io.execute(new Runnable() {
+                @Override public void run() {
+                    PerfTuner.setSchedBoost(false);
+                    if (releaseOnDestroy) {
+                        PerfTuner.releaseClocksToSystem(destroyApp);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+        // Let the currently running apply finish cleanly instead of cutting a
+        // multi-node clock write in half; queued ticks check running/destroyed.
+        io.shutdown();
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignored) {
+        }
         super.onDestroy();
     }
 
@@ -202,50 +267,60 @@ public final class PerfTuneService extends Service {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            if (tickInFlight) return;
+            if (tickInFlight || destroyed || !running) return;
             tickInFlight = true;
-            io.execute(new Runnable() {
+            boolean submitted = submitIo(new Runnable() {
                 @Override
                 public void run() {
-                    final boolean[] result = applyOnce();
+                    if (destroyed || !running) {
+                        handler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                tickInFlight = false;
+                            }
+                        });
+                        return;
+                    }
+                    boolean[] result;
+                    try {
+                        result = applyOnce();
+                    } catch (Throwable t) {
+                        result = new boolean[]{false, false};
+                    }
+                    final boolean[] finalResult = result;
                     handler.post(new Runnable() {
                         @Override
                         public void run() {
                             tickInFlight = false;
-                            if (!running) return;
-                            boolean hot = result[0];
-                            boolean paused = result.length > 1 && result[1];
+                            if (!running || destroyed) return;
+                            boolean hot = finalResult[0];
+                            boolean paused = finalResult.length > 1 && finalResult[1];
                             if (hot != thermalHold || paused != modePaused) {
                                 thermalHold = hot;
                                 modePaused = paused;
                                 NotificationManager nm = (NotificationManager)
                                         getSystemService(NOTIFICATION_SERVICE);
                                 if (nm != null) {
-                                    ServiceNotifications.update(PerfTuneService.this, NOTIFICATION_ID,
-                                            notification(hot, paused));
+                                    ServiceNotifications.update(PerfTuneService.this,
+                                            NOTIFICATION_ID, notification(hot, paused));
                                 }
                             }
                             long delay;
                             if (paused) {
-                                // Waiting for the firmware mode to settle.
                                 delay = 1000L;
                             } else if (lastHoldMode) {
-                                // HOLD tracks the ceiling, so keep the fast
-                                // loop that undoes vendor cap lifts.
-                                delay = lastTempC >= 45f ? 60L : 150L;
+                                // HOLD adjusts at 1 Hz; a 4 Hz poll catches vendor
+                                // cap lifts without hundreds of sysfs opens/sec.
+                                delay = lastTempC >= 45f ? 250L : 400L;
                             } else {
-                                // A plain preset is a static cap. Under load,
-                                // poll ten times a second so a cap lift is
-                                // undone before it can be seen in the clocks.
-                                // The poll only reads nodes; no shell is spawned
-                                // unless the caps actually moved.
-                                delay = (hot || lastTempC >= 60f) ? 100L : 500L;
+                                delay = (hot || lastTempC >= 60f) ? 300L : 750L;
                             }
                             schedule(delay);
                         }
                     });
                 }
             });
+            if (!submitted) tickInFlight = false;
         }
     };
 
@@ -261,9 +336,11 @@ public final class PerfTuneService extends Service {
             });
             return new boolean[]{false, false};
         }
-        TuneConfig gcfg = new TuneStore(this).global();
-        if (!hasActiveTargets(prefs)
-                && (gcfg == null || PerfProfiles.STOCK.equals(gcfg.profile))) {
+        TuneStore store = new TuneStore(this);
+        TuneConfig gcfg = store.global();
+        boolean overrides = store.hasOverrides();
+        if ((!overrides && (gcfg == null || PerfProfiles.STOCK.equals(gcfg.profile)))
+                || (!hasActiveTargets(prefs) && !overrides)) {
             if (!ExternalTuner.ownsClocks(this)) {
                 PerfTuner.releaseClocksToSystem(getApplicationContext());
             }
@@ -285,13 +362,20 @@ public final class PerfTuneService extends Service {
             return new boolean[]{false, false};
         }
         // A game in the Winlator fork is tuning the clocks itself: leave them to it.
-        if (ExternalTuner.ownsClocks(this)) return new boolean[]{false, true};
+        if (ExternalTuner.ownsClocks(this)) {
+            if (boostActive) {
+                PerfTuner.setSchedBoost(false);
+                boostActive = false;
+            }
+            return new boolean[]{false, true};
+        }
         expireBoost();
         // HOLD and the safety guard use the hottest junction, not the filtered
         // HAL sensor, so the target cannot be crossed by a lagging value.
         float[] temps = PerfTuner.readTemperaturesRaw();
         lastTempC = Math.max(temps[0], temps[1]);
-        boolean holdMode = prefs.fanAppMode() == FanActivity.MODE_HOLD;
+        FanProfile activeFan = TuneControl.activeFanProfile(this);
+        boolean holdMode = activeFan != null && activeFan.mode == FanActivity.MODE_HOLD;
         // A preset is an upper cap. Releasing it when the chip is hot raises
         // the clocks and makes the heat worse, so keep holding it and let the
         // vendor thermal service throttle below the cap if it needs to. HOLD
@@ -316,33 +400,52 @@ public final class PerfTuneService extends Service {
             if (!PerfTuner.applyModeClocks(this, mode)) return new boolean[]{false, true};
             // The firmware mode changed; re-assert this preset's caps next.
             staticKey = null;
+            holdAppliedKey = null;
             prefs = new Prefs(this);
         }
-        // Hold whatever profile was applied last: the per-app watcher stores its
-        // targets here, so a per-app profile stays pinned even if that service is
-        // busy, thermal-holding or restarted.
-        TuneConfig cfg = new TuneConfig();
-        cfg.p0Max = prefs.tuneP0Max();
-        cfg.p0Min = prefs.tuneP0Min();
-        cfg.p0Gov = prefs.tuneP0Gov();
-        cfg.p6Max = prefs.tuneP6Max();
-        cfg.p6Min = prefs.tuneP6Min();
-        cfg.p6Gov = prefs.tuneP6Gov();
-        cfg.gpuMax = prefs.tuneGpuMax();
-        cfg.gpuMin = prefs.tuneGpuMin();
-        if (cfg.p0Max <= 0 || cfg.p6Max <= 0 || cfg.gpuMax <= 0) {
-            cfg = new TuneStore(this).global();
+        // Hold whatever profile was applied last. When no per-app overrides
+        // exist the global config is authoritative, so a stale per-app target
+        // left in Prefs can never leak into the global hold after Auto off.
+        TuneConfig cfg = null;
+        if (!overrides) {
+            TuneConfig global = store.global();
+            if (global != null && global.isUsable()
+                    && !PerfProfiles.STOCK.equals(global.profile)) {
+                cfg = global.copy();
+            }
+        } else {
+            cfg = new TuneConfig();
+            cfg.p0Max = prefs.tuneP0Max();
+            cfg.p0Min = prefs.tuneP0Min();
+            cfg.p0Gov = prefs.tuneP0Gov();
+            cfg.p6Max = prefs.tuneP6Max();
+            cfg.p6Min = prefs.tuneP6Min();
+            cfg.p6Gov = prefs.tuneP6Gov();
+            cfg.gpuMax = prefs.tuneGpuMax();
+            cfg.gpuMin = prefs.tuneGpuMin();
+            cfg.profile = PerfProfiles.CUSTOM;
+            if (!cfg.isUsable()) cfg = null;
         }
         if (cfg == null) {
             return new boolean[]{false, false};
         }
+        if (cfg.profile == null || cfg.profile.isEmpty()) cfg.profile = PerfProfiles.CUSTOM;
+        PerfTuner.State probe = holdState();
+        if (probe == null || !cfg.normalizeForState(probe)) {
+            return new boolean[]{false, false};
+        }
         long now = SystemClock.uptimeMillis();
+        boolean wasHold = lastHoldMode;
         lastHoldMode = holdMode;
+        if (wasHold && !holdMode) {
+            staticKey = null;
+            lastStaticApplyAt = 0L;
+        }
         // HOLD is a thermal ceiling: the fan curve ends at the user's hold
         // point, and the CPU/GPU max steps down until the target is met. It
         // steps back up as the load allows, up to the current preset's caps.
         if (holdMode) {
-            PerfTuner.State state = holdState();
+            PerfTuner.State state = probe;
             // Anchor the hold at the selected preset's own peak clock. HOLD
             // always starts at, for example, SMALL's 3.07 GHz and steps down
             // from there, whatever lower point a manual tune left behind.
@@ -351,9 +454,11 @@ public final class PerfTuneService extends Service {
             int ceilGpu = cfg.gpuMax;
             if (PerfProfiles.isProfile(cfg.profile)) {
                 PerfProfiles.Spec spec = PerfProfiles.get(cfg.profile, state);
-                if (spec.p0Max > 0) ceilP0 = spec.p0Max;
-                if (spec.p6Max > 0) ceilP6 = spec.p6Max;
-                if (spec.gpuMax > 0) ceilGpu = spec.gpuMax;
+                if (spec != null) {
+                    if (spec.p0Max > 0) ceilP0 = spec.p0Max;
+                    if (spec.p6Max > 0) ceilP6 = spec.p6Max;
+                    if (spec.gpuMax > 0) ceilGpu = spec.gpuMax;
+                }
             }
             String ceil = ceilP0 + ":" + ceilP6 + ":" + ceilGpu
                     + ":" + cfg.p0Min + ":" + cfg.p6Min + ":" + cfg.gpuMin;
@@ -365,11 +470,11 @@ public final class PerfTuneService extends Service {
                 holdActive = true;
                 lastHoldAdjust = 0L;
             }
-            float target = prefs.fanHoldTargetC();
+            float target = activeFan != null && activeFan.mode == FanActivity.MODE_HOLD
+                    ? activeFan.holdTargetC : prefs.fanHoldTargetC();
             float cpu = temps[0];
             float gpu = temps[1];
             float source = FanCurve.sourceTemp(cpu, gpu, prefs.fanTempSource());
-            PerfTuner.Root.ensure();
             if (now - lastHoldAdjust >= 1000L) {
                 lastHoldAdjust = now;
                 if (source > target + 1f) {
@@ -391,13 +496,32 @@ public final class PerfTuneService extends Service {
                     holdGpuMax = stepUpGpu(state.gpu, holdGpuMax, ceilGpu);
                 }
             }
-            PerfTuner.setCpu(state.efficiency, holdP0Max, cfg.p0Min, cfg.p0Gov);
-            PerfTuner.setCpu(state.performance, holdP6Max, cfg.p6Min, cfg.p6Gov);
-            PerfTuner.setGpu(state.gpu, holdGpuMax, cfg.gpuMin);
+            String appliedKey = holdP0Max + ":" + holdP6Max + ":" + holdGpuMax + ":"
+                    + cfg.p0Min + ":" + cfg.p6Min + ":" + cfg.gpuMin + ":"
+                    + cfg.p0Gov + ":" + cfg.p6Gov;
+            boolean holdDrifted = PerfTuner.capsDrifted(state.efficiency,
+                    holdP0Max, cfg.p0Min, cfg.p0Gov)
+                    || PerfTuner.capsDrifted(state.performance,
+                    holdP6Max, cfg.p6Min, cfg.p6Gov)
+                    || PerfTuner.gpuCapsDrifted(state.gpu, holdGpuMax, cfg.gpuMin);
+            if (!appliedKey.equals(holdAppliedKey) || holdDrifted) {
+                if (PerfTuner.Root.ensure()) {
+                    boolean ok = PerfTuner.setCpu(state.efficiency,
+                            holdP0Max, cfg.p0Min, cfg.p0Gov);
+                    ok &= PerfTuner.setCpu(state.performance,
+                            holdP6Max, cfg.p6Min, cfg.p6Gov);
+                    ok &= PerfTuner.setGpu(state.gpu, holdGpuMax, cfg.gpuMin);
+                    if (ok) {
+                        holdAppliedKey = appliedKey;
+                        lastHoldApplyAt = now;
+                    }
+                }
+            }
             maybeKickBigCores(prefs);
             return new boolean[]{false, false};
         }
         holdActive = false;
+        holdAppliedKey = null;
         // A plain preset is a fixed ceiling; the governor does the load
         // scaling. Re-apply only when something changes (or once every few
         // seconds to undo a vendor lift) instead of on every tick: writing
@@ -406,7 +530,7 @@ public final class PerfTuneService extends Service {
         String key = cfg.p0Max + ":" + cfg.p0Min + ":" + cfg.p0Gov + ":"
                 + cfg.p6Max + ":" + cfg.p6Min + ":" + cfg.p6Gov + ":"
                 + cfg.gpuMax + ":" + cfg.gpuMin;
-        PerfTuner.State state = holdState();
+        PerfTuner.State state = probe;
         // The vendor performance service intermittently lifts the caps back to
         // the stock maximum. Compare the live nodes each tick and only rewrite
         // when they moved, so the cap is held without a shell on every tick.
@@ -417,15 +541,20 @@ public final class PerfTuneService extends Service {
                 || PerfTuner.gpuCapsDrifted(state.gpu, cfg.gpuMax, cfg.gpuMin);
         if (!key.equals(staticKey) || drifted
                 || (!hot && now - lastStaticApplyAt >= 30000L)) {
-            PerfTuner.Root.ensure();
-            // performance_mode is the firmware's fan policy switch: writing a
-            // non-zero value makes its daemon set fan_mode=0 (fan off). The
-            // tuner owns clocks directly, so leave that setting alone.
-            PerfTuner.setCpu(state.efficiency, cfg.p0Max, cfg.p0Min, cfg.p0Gov);
-            PerfTuner.setCpu(state.performance, cfg.p6Max, cfg.p6Min, cfg.p6Gov);
-            PerfTuner.setGpu(state.gpu, cfg.gpuMax, cfg.gpuMin);
-            staticKey = key;
-            lastStaticApplyAt = now;
+            if (PerfTuner.Root.ensure()) {
+                // performance_mode is the firmware's fan policy switch: writing a
+                // non-zero value makes its daemon set fan_mode=0 (fan off). The
+                // tuner owns clocks directly, so leave that setting alone.
+                boolean ok = PerfTuner.setCpu(state.efficiency,
+                        cfg.p0Max, cfg.p0Min, cfg.p0Gov);
+                ok &= PerfTuner.setCpu(state.performance,
+                        cfg.p6Max, cfg.p6Min, cfg.p6Gov);
+                ok &= PerfTuner.setGpu(state.gpu, cfg.gpuMax, cfg.gpuMin);
+                if (ok) {
+                    staticKey = key;
+                    lastStaticApplyAt = now;
+                }
+            }
         }
         maybeKickBigCores(prefs);
         return new boolean[]{hot, false};
@@ -597,16 +726,19 @@ public final class PerfTuneService extends Service {
                 ? new Notification.Builder(this, CHANNEL)
                 : new Notification.Builder(this);
         b.setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle(hot ? Loc.s(this, "Performance hold · thermal guard")
+                .setContentTitle(paused ? Loc.s(this, "Performance hold paused")
+                        : hot ? Loc.s(this, "Performance hold · thermal guard")
                         : Loc.s(this, "Performance hold active"))
-                .setContentText(Loc.s(this, "Maintaining your CPU and GPU clock caps."))
+                .setContentText(paused
+                        ? Loc.s(this, "Waiting for the external tuner to finish")
+                        : Loc.s(this, "Maintaining your CPU and GPU clock caps."))
                 .setContentIntent(content)
                 .setOngoing(true).setGroup("pavo_services")
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .addAction(new Notification.Action.Builder(
                         android.graphics.drawable.Icon.createWithResource(
                                 this, R.mipmap.ic_launcher),
-                        "Stop hold", stopIntent).build());
+                        Loc.s(this, "Stop hold"), stopIntent).build());
         return b.build();
     }
 
@@ -615,8 +747,9 @@ public final class PerfTuneService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel channel = new NotificationChannel(CHANNEL,
-                "Performance hold", NotificationManager.IMPORTANCE_MIN);
-        channel.setDescription("Keeps Pavo's CPU and GPU clock caps applied.");
+                Loc.s(this, "Performance hold"), NotificationManager.IMPORTANCE_MIN);
+        channel.setDescription(Loc.s(this,
+                "Keeps Pavo's CPU and GPU clock caps applied."));
         channel.setShowBadge(false);
         nm.createNotificationChannel(channel);
     }

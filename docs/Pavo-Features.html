@@ -103,7 +103,7 @@
     <h1 style="font-size:52pt;margin-top:14mm">Pavo.</h1>
     <div class="kicker">Everything on the device,<br>under the thumbs.</div>
     <div class="chips">
-      <span class="chip">Version 1.0.42</span>
+      <span class="chip">Version 1.0.63</span>
       <span class="chip pink">Quick Controls edition</span>
     </div>
   </div>
@@ -114,7 +114,7 @@
     <div><div class="k">Reference device</div><div class="v">AYN Odin 3 · Android 15</div></div>
     <div><div class="k">Licence</div><div class="v">Apache 2.0</div></div>
   </div>
-  <div class="footline">November 2026 · github.com/Ben0019/pavo-launcher</div>
+  <div class="footline">December 2026 · github.com/Ben0019/pavo-launcher</div>
 </section>
 
 <!-- 2 · CONTENTS -->
@@ -149,7 +149,7 @@
   </div>
 
   <div class="card">
-    <div class="micro" style="margin-bottom:2.5mm">New in 1.0.42 · Quick controls</div>
+    <div class="micro" style="margin-bottom:2.5mm">Quick controls · feature overview</div>
     <div class="cols3">
       <ul>
         <li><b>Edge grab handle</b> — a slim accent bar pinned to any screen edge.</li>
@@ -171,10 +171,10 @@
 
   <div class="card plain">
     <div class="micro" style="margin-bottom:2mm">Also in this build</div>
-    <p style="margin:0">Handle width, height, opacity and visibility are adjustable from Overlay &amp; Drawer, and the handle is hidden from screenshots and screen recordings while a capture runs. Region capture saves to <span class="accent">Pictures/Pavo Screenshots</span> with a <span class="accent">_region</span> suffix. Fan HOLD now anchors to the selected preset's peak clock and runs the blower at the set speed, cooldown ramps are smoothed, and the SMALL, MEDIUM and LARGE fan curves are quieter at the same temperatures. The performance overlay adds a live FAN duty row. All new strings ship in the 25 launcher languages.</p>
+    <p style="margin:0">Handle width, height, opacity and visibility are adjustable from Overlay &amp; Drawer, and the handle is hidden from screenshots and screen recordings while a capture runs. Region capture saves to <span class="accent">Pictures/Pavo Screenshots</span> with a <span class="accent">_region</span> suffix. Fan HOLD now anchors to the selected preset's peak clock and runs the blower at the set speed, cooldown ramps are smoothed, and the SMALL, MEDIUM and LARGE fan curves are quieter at the same temperatures. The performance overlay shows a live fan readout with mode, duty and RPM (estimated when no tachometer is present). The interface uses 25 bundled language catalogues with English fallback for strings not yet translated.</p>
   </div>
 
-  <div class="footer"><span>Pavo · Feature overview</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · Feature overview</span><span>1.0.63</span></div>
 </section>
 
 <!-- 2b · SOUND TUNER -->
@@ -208,7 +208,7 @@
     <div class="micro" style="margin-bottom:2mm">Curve migration</div>
     <p style="margin:0">Existing five-band curves are redistributed onto the ten-band grid once, by log-frequency interpolation. The five-value presets are expanded automatically, so saved tunings keep their shape.</p>
   </div>
-  <div class="footer"><span>Pavo · Sound Tuner</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · Sound Tuner</span><span>1.0.63</span></div>
 </section>
 
 <!-- 2c · JOYSTICKS -->
@@ -244,24 +244,24 @@
     <div class="micro" style="margin-bottom:2mm">Controller identity</div>
     <p style="margin:0">The virtual pad advertises itself as an Xbox Wireless Controller. When a game rejects synthetic controllers, turn on that app's BYPASS: the daemon stops, the virtual pad disappears and the game sees the physical controller only.</p>
   </div>
-  <div class="footer"><span>Pavo · Joysticks</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · Joysticks</span><span>1.0.63</span></div>
 </section>
 
 <!-- 3 · QUICK CONTROLS -->
 <section class="page">
   <div class="micro">15 · Quick controls</div>
   <h2>One swipe from the edge.<br>Everything, over the game.</h2>
-  <p style="max-width:160mm">A compact glass card that floats above the running app without pausing it. Brightness, volume, performance, fan and refresh rate sit in one reachable column, with capture actions along the bottom.</p>
+  <p style="max-width:160mm">A compact glass card that floats above the running app without pausing it. Brightness, volume, Auto, performance, fan and refresh rate sit in one scrollable column, with capture tools at the bottom.</p>
 
   <div class="cols2" style="margin-top:4mm">
     <div>
       <h3>Panel</h3>
       <ul>
-        <li><b>BRI / VOL</b> — tall vertical sliders. Both write while you drag: no release step.</li>
-        <li><b>PERF</b> — SMALL / MEDIUM / LARGE / STOCK with the tuner's own profile colours.</li>
-        <li><b>FAN</b> — SMALL, MEDIUM, LARGE, HOLD, OFF, SMART, HIGH, CURVE in a 2×4 grid, coloured like Fan Control.</li>
-        <li><b>REF</b> — Auto, 60 Hz and 120 Hz.</li>
-        <li>Chips wrap tightly, titles are centred, the card is sized to the two-column grid.</li>
+        <li><b>BRI / VOL</b> — brightness and volume sliders. Both write while you drag: no release step.</li>
+        <li><b>AUTO</b> — turns Auto performance on or off; manual controls lock while it runs.</li>
+        <li><b>PERF</b> — SMALL / MEDIUM / LARGE / STOCK / CUSTOM with the tuner's own profile colours.</li>
+        <li><b>FAN</b> — SMART, OFF, LOW, MANUAL, SMALL, MEDIUM, LARGE, HOLD, CUSTOM and HIGH in a 2×5 grid, coloured like Fan Control. Auto swaps the grid for Silent / Auto / Cool.</li>
+        <li><b>REF</b> — Auto and the panel's supported refresh rates.</li>
       </ul>
     </div>
     <div>
@@ -297,19 +297,19 @@
     <div class="micro" style="margin-bottom:2mm">Layout</div>
     <div class="cols2">
       <dl class="kv">
-        <dt>Row 1</dt><dd>BRI/VOL card (104 dp) + PERF card (78 dp)</dd>
-        <dt>Row 2</dt><dd>FAN card (104 dp) + REF card (78 dp)</dd>
-        <dt>Card height</dt><dd>150 dp for every preset card</dd>
+        <dt>Panel</dt><dd>Single 250 dp glass column that scrolls when it is taller than the screen</dd>
+        <dt>Order</dt><dd>Display &amp; sound · Auto · Performance · Fan · Refresh rate · Tools</dd>
+        <dt>Fan grid</dt><dd>2 rows × 5 chips; Auto replaces it with Silent / Auto / Cool</dd>
       </dl>
       <dl class="kv">
-        <dt>Panel width</dt><dd>Exactly two columns plus padding — 212 dp</dd>
-        <dt>Actions</dt><dd>Three equal buttons along the bottom</dd>
-        <dt>Labels</dt><dd>BRIT · VOL · PERF · FAN · REF, centred and tracked</dd>
+        <dt>Tools</dt><dd>Screenshot, Record and Map, with long-press variants</dd>
+        <dt>Labels</dt><dd>Brightness, Volume, Auto, Performance, Fan, Refresh rate, Tools</dd>
+        <dt>Ownership</dt><dd>Fan choices follow Fan Control and never overwrite Auto or another tuner</dd>
       </dl>
     </div>
   </div>
 
-  <div class="footer"><span>Pavo · Quick controls</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · Quick controls</span><span>1.0.63</span></div>
 </section>
 
 <!-- 4 · HANDLE -->
@@ -349,6 +349,7 @@
     <ul>
       <li>The panel is a trusted accessibility overlay, so games that hide non-system overlays still show it.</li>
       <li>Brightness and volume write through the privileged channel and the audio service; both are throttled to about 50 ms while dragging.</li>
+      <li>Fan choices share Fan Control's saved mode and manual speed. When Fan Control, Auto or another tuner owns the fan, Quick Controls shows that state and leaves the fan alone.</li>
       <li>The mapper overlay opened from MAP keeps its own per-app layout — buttons, sticks, combos and zones are stored against the package.</li>
     </ul>
   </div>
@@ -369,7 +370,7 @@
     </div>
   </div>
 
-  <div class="footer"><span>Pavo · Quick controls</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · Quick controls</span><span>1.0.63</span></div>
 </section>
 
 <!-- 5 · RGB -->
@@ -448,7 +449,7 @@
     </div>
   </div>
 
-  <div class="footer"><span>Pavo · RGB lighting</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · RGB lighting</span><span>1.0.63</span></div>
 </section>
 
 <!-- 6 · REST -->
@@ -459,19 +460,19 @@
   <div class="cols2" style="margin-top:4mm">
     <div>
       <div class="item"><span class="num">01</span><span class="name">Home screen</span></div>
-      <p class="note" style="margin:1mm 0 3mm">Paged icon grid, folders, resizable widgets, clock/weather/status header, transparent dock, layout backup and restore as a ZIP.</p>
+      <p class="note" style="margin:1mm 0 3mm">Paged icon grid, folders, resizable widgets, clock/weather/status header, transparent dock, setup backup and restore as a ZIP (layout, custom icons, wallpaper, controller map, tuner/fan/touch profiles; charge rules stay local).</p>
       <div class="item"><span class="num">02</span><span class="name">App drawer &amp; navigation</span></div>
       <p class="note" style="margin:1mm 0 3mm">Full drawer, dock pop-up drawer, predictive back, install shortcuts, focus-first D-pad navigation.</p>
       <div class="item"><span class="num">03</span><span class="name">Appearance &amp; wallpaper</span></div>
-      <p class="note" style="margin:1mm 0 3mm">Liquid-glass dock, drawers and sheets; wallpaper-derived accent, icon packs, per-surface transparency, OLED protection.</p>
+      <p class="note" style="margin:1mm 0 3mm">Liquid-glass dock, drawers and sheets; wallpaper-derived accent, icon packs, per-surface transparency, OLED protection. Built-in, custom, video and live wallpapers, including third-party wallpaper apps and live-wallpaper providers.</p>
       <div class="item"><span class="num">04</span><span class="name">Performance tuning</span></div>
-      <p class="note" style="margin:1mm 0 3mm">Per-cluster clocks, governors and GPU frequency table; presets and per-app profiles, background hold, thermal guard.</p>
+      <p class="note" style="margin:1mm 0 3mm">Independent efficiency and performance cluster clocks and governors, GPU frequency table, presets that preserve each cluster’s valid minimum, a live thermal board, per-app profiles, background hold and thermal guard.</p>
       <div class="item"><span class="num">05</span><span class="name">Performance overlay &amp; logs</span></div>
-      <p class="note" style="margin:1mm 0 3mm">CPU/GPU temperature, clock and load, RAM, FPS graph, per-core rows, battery temperature and power draw.</p>
+      <p class="note" style="margin:1mm 0 3mm">CPU/GPU temperature, clock and load, RAM, FPS graph, per-core rows, battery temperature and power draw, plus fan mode, duty and RPM (estimated when no tachometer is present).</p>
       <div class="item"><span class="num">06</span><span class="name">Stress testing</span></div>
       <p class="note" style="margin:1mm 0 3mm">CPU, GPU and combined runs with fixed clocks or a tuning profile; live graph, averages, maxima, throttle and hold figures.</p>
       <div class="item"><span class="num">07</span><span class="name">Fan control</span></div>
-      <p class="note" style="margin:1mm 0 3mm">Off, Low, Smart, High, Curve and Manual; 15-point curve, CPU/GPU/BOTH source, per-app profiles.</p>
+      <p class="note" style="margin:1mm 0 3mm">STOCK (firmware or editable saved curve), OFF, HIGH, SMALL, MEDIUM, LARGE, HOLD, CUSTOM and manual speed; 15-point curves, CPU/GPU/BOTH source, per-app profiles, Auto (Silent / Auto / Cool) and clean handover with other tuners.</p>
     </div>
     <div>
       <div class="item"><span class="num">08</span><span class="name">Device health &amp; charging</span></div>
@@ -509,7 +510,7 @@
     </div>
   </div>
 
-  <div class="footer"><span>Pavo · Feature overview</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · Feature overview</span><span>1.0.63</span></div>
 </section>
 
 <!-- 7 · CONTROLLERS / SETUP -->
@@ -597,12 +598,12 @@
       </ul>
       <ul>
         <li>All captures are media-scanned, so they appear in Gallery immediately.</li>
-        <li>Layout backups save as a setup ZIP.</li>
+        <li>Setup backups save as a ZIP with layout, custom icons, wallpaper, controller map and tuner/fan/touch settings; charging safety rules are not included.</li>
       </ul>
     </div>
   </div>
 
-  <div class="footer"><span>Pavo · Feature overview</span><span>1.0.45</span></div>
+  <div class="footer"><span>Pavo · Feature overview</span><span>1.0.63</span></div>
 </section>
 
 </body>

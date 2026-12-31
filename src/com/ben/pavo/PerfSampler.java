@@ -4,14 +4,18 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.BatteryManager;
+import android.os.Build;
 
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -37,16 +41,75 @@ final class PerfSampler {
             + "comp=$(printf '%s\\n' \"$top\" | grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+' | head -n1)\n"
             + "pkg=${comp%%/*}; cls=${comp#*/}\n"
             + "case \"$cls\" in .*) cls=\"$pkg$cls\";; esac\n"
+            + "case \"$comp\" in */*/*) pkg=; cls=;; esac\n"
+            + "case \"$pkg\" in *.*) ;; *) pkg=; cls=;; esac\n"
+            + "case \"$cls\" in *.*) ;; *) pkg=; cls=;; esac\n"
+            + "case \"$pkg\" in ''|*[!A-Za-z0-9_.]*) pkg=; cls=;; esac\n"
+            + "case \"$cls\" in ''|*[!A-Za-z0-9_.$]*) pkg=; cls=;; esac\n"
+            + "if [ -z \"$comp\" ] || [ -z \"$pkg\" ] || [ -z \"$cls\" ] || [ \"$pkg\" = \"$comp\" ]; then pkg=; cls=; fi\n"
             + "full=\"$pkg/$cls\"\n"
+            + "game=\n"
+            + "gcache=\"${out%/*}/aurora-fps.game\"\n"
+            + "now=$(date +%s)\n"
+            + "case \"$pkg\" in\n"
+            + "  com.ludashi.benchmark|com.winplay.amphora|*winlator*|*winplay*|*ludashi*)\n"
+            + "    case \"$cls\" in\n"
+            + "      *XServerDisplayActivity*)\n"
+            + "        gcached=0\n"
+            + "        if [ -f \"$gcache\" ]; then\n"
+            + "          IFS='|' read -r cfull ctime cgame < \"$gcache\"\n"
+            + "          if [ \"$cfull\" = \"$full\" ] && [ -n \"$ctime\" ] && [ $((now - ctime)) -le 5 ]; then\n"
+            + "            gcached=1\n"
+            + "            [ \"$cgame\" != '-' ] && game=\"$cgame\"\n"
+            + "          fi\n"
+            + "        fi\n"
+            + "        if [ \"$gcached\" = 0 ]; then\n"
+            + "          for root in /storage/emulated/0/Winlator/WinplayLogs /storage/emulated/0/winlator/WinplayLogs /sdcard/Winlator/WinplayLogs; do\n"
+            + "            [ -d \"$root\" ] || continue\n"
+            + "            latest=$(find \"$root\" -type f -name '*_session_*.txt' -exec stat -c '%Y|%n' {} \\; 2>/dev/null | sort -nr | head -n1 | cut -d'|' -f2-)\n"
+            + "            [ -n \"$latest\" ] || continue\n"
+            + "            mt=$(stat -c %Y \"$latest\" 2>/dev/null)\n"
+            + "            if [ -n \"$mt\" ] && [ $((now - mt)) -le 86400 ]; then\n"
+            + "              game=$(grep -m1 '^game=' \"$latest\" 2>/dev/null | cut -d= -f2-)\n"
+            + "              [ -z \"$game\" ] && game=$(basename \"$(dirname \"$latest\")\")\n"
+            + "              [ -n \"$game\" ] && break\n"
+            + "            fi\n"
+            + "          done\n"
+            + "          game=$(printf '%s' \"$game\" | tr -d '\\r\\n\\t|' | cut -c1-80)\n"
+            + "          tmpg=\"$gcache.$tok\"\n"
+            + "          printf '%s|%s|%s\\n' \"$full\" \"$now\" \"${game:--}\" > \"$tmpg\" 2>/dev/null && mv \"$tmpg\" \"$gcache\" 2>/dev/null\n"
+            + "        fi\n"
+            + "        ;;\n"
+            + "    esac\n"
+            + "    ;;\n"
+            + "esac\n"
             + "{\n"
+            + "game=$(printf '%s' \"$game\" | tr -d '\\r\\n\\t|' | cut -c1-80)\n"
             + "echo \"TOKEN:$tok\"\n"
             + "echo \"APP:$full\"\n"
+            + "[ -n \"$game\" ] && echo \"GAME:$game\"\n"
             + "pid=$(pidof \"$pkg\" 2>/dev/null | awk '{print $1}')\n"
-            + "if [ -n \"$pid\" ]; then rss=$(grep VmRSS /proc/$pid/status 2>/dev/null | awk '{print $2}'); [ -n \"$rss\" ] && echo \"RSS:$rss\"; fi\n"
-            + "cands=$(dumpsys SurfaceFlinger --list 2>/dev/null | grep -F \"$full\" "
+            + "if [ -n \"$pid\" ]; then\n"
+            + "  if [ -n \"$game\" ]; then\n"
+            + "    uid=$(stat -c %u /proc/$pid 2>/dev/null)\n"
+            + "    rss=0\n"
+            + "    if [ -n \"$uid\" ]; then\n"
+            + "      for p in $(ps -A -o PID,UID 2>/dev/null | awk -v u=\"$uid\" '$2==u{print $1}'); do\n"
+            + "        r=$(awk '/^VmRSS:/{print $2; exit}' /proc/$p/status 2>/dev/null)\n"
+            + "        [ -n \"$r\" ] && rss=$((rss+r))\n"
+            + "      done\n"
+            + "    fi\n"
+            + "    [ \"$rss\" -gt 0 ] && echo \"RSS:$rss\"\n"
+            + "  else\n"
+            + "    rss=$(grep VmRSS /proc/$pid/status 2>/dev/null | awk '{print $2}')\n"
+            + "    [ -n \"$rss\" ] && echo \"RSS:$rss\"\n"
+            + "  fi\n"
+            + "fi\n"
+            + "cands=\n"
+            + "if [ -n \"$pkg\" ] && [ -n \"$cls\" ]; then cands=$(dumpsys SurfaceFlinger --list 2>/dev/null | grep -F \"$full\" "
             + "| grep -vE 'ActivityRecordInputSink|ActivityRecord|Splash Screen|Background for|animation-leash|Bounds for|Pavo performance overlay|ClusterTune|Cluster Tune' "
-            + "| sed -E 's/^RequestedLayerState\\{([0-9a-f]+ )?//; s/ parentId=.*$//' | head -n 8)\n"
-            + "cached=$(cat \"$out.layer\" 2>/dev/null)\n"
+            + "| sed -E 's/^RequestedLayerState\\{([0-9a-f]+ )?//; s/ parentId=.*$//' | head -n 8); fi\n"
+            + "cached=$(cat \"${out%/*}/aurora-fps.layer\" 2>/dev/null)\n"
             + "svs=$(printf '%s\\n' \"$cands\" | grep -F 'SurfaceView[')\n"
             + "svbest=; svframe=\n"
             + "if [ -n \"$svs\" ]; then\n"
@@ -253,10 +316,12 @@ final class PerfSampler {
         return b < 0 ? text.substring(a) : text.substring(a, b);
     }
 
-    private static File pserverScript;
-    private static long pserverOffUntil;
-    private static String pserverToken;
-    private static long pserverStartedNs;
+    private File pserverScript;
+    private long pserverOffUntil;
+    private String pserverToken;
+    private File pserverOut;
+    private long pserverStartedNs;
+    private long pserverSeq;
 
     private final int coreCount;
     private final long[] prevTotal = new long[PerfStats.MAX_CORES];
@@ -288,6 +353,7 @@ final class PerfSampler {
     private long prevNetAt;
     private String cachedTargetPkg;
     private String cachedTargetCls;
+    private String cachedGameLabel;
     private long cachedAppRamKb;
     private String writtenLayerHint;
 
@@ -339,6 +405,7 @@ final class PerfSampler {
         readMemory(s);
         readBattery(context, s);
         readNetwork(s);
+        readMetadata(context, s);
         if (wantFps) readFps(s, context);
         s.thermalHot = s.cpuTempC >= 75f || s.gpuTempC >= 75f;
         if (s.thermalHot) s.throttle = "THERMAL";
@@ -346,6 +413,88 @@ final class PerfSampler {
         else if (s.gpuCapped) s.throttle = "GPU CAP";
         else s.throttle = "NONE";
         return s;
+    }
+
+    /**
+     * RPM paired with each sampled {@link PerfStats}. PerfStats is shared with
+     * other surfaces, so the sampler keeps the extra reading keyed by sample
+     * and releases it once the sample is no longer referenced.
+     */
+    private static final Map<PerfStats, int[]> FAN_RPM =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    /** Tachometer RPM for a sample, or -1 when unknown. */
+    static int fanRpm(PerfStats s) {
+        if (s == null) return -1;
+        int[] v = FAN_RPM.get(s);
+        return v == null ? -1 : v[0];
+    }
+
+    /** True when the RPM was estimated from duty because no tachometer exists. */
+    static boolean fanRpmEstimated(PerfStats s) {
+        if (s == null) return false;
+        int[] v = FAN_RPM.get(s);
+        return v != null && v[1] != 0;
+    }
+
+    private static void recordFanRpm(PerfStats s, int rpm, boolean estimated) {
+        FAN_RPM.put(s, new int[]{rpm, estimated ? 1 : 0});
+    }
+
+    /** Fan duty, fan mode label, RPM and active preset, read off the main thread. */
+    private void readMetadata(Context context, PerfStats s) {
+        if (context == null) return;
+        try {
+            Prefs p = new Prefs(context);
+            boolean auto = p.autoPerfEnabled();
+            if (auto) {
+                s.presetLabel = "AUTO";
+                String bias = AutoPerfMode.fanBiasLabel(context, p.autoPerfFanBias());
+                s.fanModeLabel = bias == null || bias.isEmpty()
+                        ? Loc.s(context, "AUTO") : bias;
+            } else {
+                TuneConfig cfg = new TuneStore(context).global();
+                String name = cfg == null || cfg.profile == null || cfg.profile.isEmpty()
+                        ? PerfProfiles.MEDIUM : cfg.profile;
+                s.presetLabel = name.toUpperCase(Locale.US);
+                String mode = FanProfile.activeLabel(context);
+                s.fanModeLabel = mode == null || mode.trim().isEmpty()
+                        ? Loc.s(context, "STOCK") : mode;
+            }
+        } catch (Throwable ignored) {
+        }
+        int duty = -1;
+        try {
+            duty = PerfTuner.fanPercent(context);
+        } catch (Throwable ignored) {
+        }
+        s.fanPercent = duty;
+        int rpm = -1;
+        boolean estimated = false;
+        try {
+            String dir = PerfTuner.fanDirPath();
+            if (dir != null && !dir.isEmpty()) {
+                File fanDir = new File(dir);
+                if (PerfTuner.fanIsHwmon()) {
+                    rpm = Math.max(0, readInt(new File(fanDir, "fan1_input"), 0));
+                } else {
+                    rpm = Math.max(0, readInt(new File(fanDir, "speed"), 0));
+                }
+            }
+        } catch (Throwable ignored) {
+            rpm = 0;
+        }
+        if (rpm <= 0) {
+            if (duty > 0) {
+                rpm = PerfTuner.estimatedRpm(duty);
+                estimated = true;
+            } else if (duty == 0) {
+                rpm = 0;
+            } else {
+                rpm = -1;
+            }
+        }
+        recordFanRpm(s, rpm, estimated);
     }
 
     /** Upload/download throughput since the previous sample. */
@@ -362,9 +511,11 @@ final class PerfSampler {
         long now = android.os.SystemClock.uptimeMillis();
         if (prevNetRx >= 0 && now > prevNetAt) {
             long dt = now - prevNetAt;
-            s.netRxBps = Math.max(0L, (rx - prevNetRx) * 1000L / dt);
-            s.netTxBps = Math.max(0L, (tx - prevNetTx) * 1000L / dt);
-            s.netKnown = true;
+            if (dt <= 10_000L) {
+                s.netRxBps = Math.max(0L, (rx - prevNetRx) * 1000L / dt);
+                s.netTxBps = Math.max(0L, (tx - prevNetTx) * 1000L / dt);
+                s.netKnown = true;
+            }
         }
         prevNetRx = rx;
         prevNetTx = tx;
@@ -890,8 +1041,10 @@ final class PerfSampler {
     private void readBattery(Context context, PerfStats s) {
         try {
             BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
-            Intent battery = context.registerReceiver(null,
-                    new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            IntentFilter batteryFilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            Intent battery = Build.VERSION.SDK_INT >= 33
+                    ? context.registerReceiver(null, batteryFilter, Context.RECEIVER_NOT_EXPORTED)
+                    : context.registerReceiver(null, batteryFilter);
             int pct = bm == null ? -1 : bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
             if (pct < 0 && battery != null) {
                 int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
@@ -899,7 +1052,8 @@ final class PerfSampler {
                 if (level >= 0 && scale > 0) pct = Math.round(level * 100f / scale);
             }
             if (pct < 0) pct = readInt(new File("/sys/class/power_supply/battery/capacity"), -1);
-            s.battery = Math.max(0, Math.min(100, pct));
+            // -1 means unknown; never collapse that to 0% and pretend the battery is empty.
+            s.battery = pct < 0 ? -1 : Math.max(0, Math.min(100, pct));
 
             long currentUa = 0;
             if (bm != null) {
@@ -976,10 +1130,16 @@ final class PerfSampler {
         long now = System.nanoTime();
         if (cachedLayer == null && now < noLayerUntil) {
             applyFpsHold(s, now);
-            return;
+        } else {
+            readFpsViaPServer(s, context, now);
+            if (!s.fpsValid) applyFpsHold(s, System.nanoTime());
         }
-        readFpsViaPServer(s, context, now);
-        if (!s.fpsValid) applyFpsHold(s, System.nanoTime());
+        if (cachedTargetPkg != null && !cachedTargetPkg.isEmpty()) {
+            s.targetPkg = cachedTargetPkg;
+            s.targetCls = cachedTargetCls;
+            s.gameLabel = cachedGameLabel;
+            if (cachedAppRamKb > 0L) s.appRamKb = cachedAppRamKb;
+        }
     }
 
     /** Keep the last good reading over a missed/blocked sample. */
@@ -999,14 +1159,20 @@ final class PerfSampler {
         fpsMisses = 0;
         cachedLayer = null;
         noLayerUntil = 0;
+        fpsRecentLayer = null;
+        fpsRecentCount = 0;
+        fpsRecentIndex = 0;
+        fpsFrameLayer = null;
+        fpsFrameLast = -1;
+        fpsFrameAtNs = 0;
     }
 
     /** Store the resolved layer for the next run; PServer commands must stay short. */
     private void writeLayerHint(File cache, String layer) {
         String next = layer == null ? "" : layer;
-        if (next.equals(writtenLayerHint)) return;
-        writtenLayerHint = next;
         File hint = new File(cache, "aurora-fps.layer");
+        if (next.equals(writtenLayerHint) && (next.isEmpty() || hint.isFile())) return;
+        writtenLayerHint = next;
         try {
             if (next.isEmpty()) {
                 hint.delete();
@@ -1019,7 +1185,7 @@ final class PerfSampler {
         }
     }
 
-    private static boolean pserverActive(Context context, long now) {
+    private boolean pserverActive(Context context, long now) {
         if (context == null || now < pserverOffUntil) return false;
         return PServer.available();
     }
@@ -1030,6 +1196,7 @@ final class PerfSampler {
      * slow layer scan on a SurfaceView app still resolves within a tick or two.
      */
     private void readFpsViaPServer(PerfStats s, Context context, long now) {
+        if (now < pserverOffUntil || context == null) return;
         File cache = context.getCacheDir();
         if (cache == null) return;
         if (pserverScript == null || !pserverScript.exists()) {
@@ -1039,41 +1206,59 @@ final class PerfSampler {
                 return;
             }
         }
-        File out = new File(cache, "aurora-fps.txt");
         boolean consumed = false;
-        if (pserverToken != null) {
-            String text = readAllText(out);
+        if (pserverToken != null && pserverOut != null) {
+            String text = readAllText(pserverOut);
             if (text != null && text.contains("TOKEN:" + pserverToken)) {
+                String token = pserverToken;
+                File out = pserverOut;
                 pserverToken = null;
+                pserverOut = null;
                 try {
                     out.delete();
                 } catch (Throwable ignored) {
                 }
                 parseFpsLatency(s, text, true, now, FPS_STALE_NS);
                 consumed = true;
+            } else if (text != null) {
+                // Wrong/partial file: drop it and back off briefly instead of
+                // reading a stale response forever.
+                File out = pserverOut;
+                pserverToken = null;
+                pserverOut = null;
+                try {
+                    out.delete();
+                } catch (Throwable ignored) {
+                }
+                pserverOffUntil = now + 500_000_000L;
             } else if (now - pserverStartedNs > 4_000_000_000L) {
                 // The daemon never came back with this run; try again next tick
                 // instead of disabling the meter for a minute.
+                File out = pserverOut;
                 pserverToken = null;
+                pserverOut = null;
+                try {
+                    out.delete();
+                } catch (Throwable ignored) {
+                }
             }
         }
+        if (now < pserverOffUntil) return;
         // Keep the pipeline full: a run started right after a sample is read
         // on the next tick, so the overlay still refreshes once per sample.
         if (pserverToken == null) {
-            String token = Long.toString(now);
+            String token = Long.toString(now) + "-" + (++pserverSeq);
+            File out = new File(cache, "aurora-fps-" + token + ".txt");
             // The PServer transaction has a tight length limit, so the cached
             // layer is handed over in a sibling file instead of an argument.
             writeLayerHint(cache, cachedLayer);
-            try {
-                out.delete();
-            } catch (Throwable ignored) {
-            }
             if (!PServer.run("sh " + pserverScript.getAbsolutePath() + " "
                     + out.getAbsolutePath() + " " + token)) {
                 pserverOffUntil = now + PSERVER_OFF_NS;
                 return;
             }
             pserverToken = token;
+            pserverOut = out;
             pserverStartedNs = now;
         }
         if (consumed) return;
@@ -1088,20 +1273,39 @@ final class PerfSampler {
         long frameCount = -1;
         List<Long> times = new ArrayList<>();
         String[] lines = out.split("\n");
+        String parsedGame = null;
+        boolean sawApp = false;
+        boolean emulatorTarget = false;
         for (String line : lines) {
             line = line.trim();
             if (line.isEmpty()) continue;
             if (line.startsWith("APP:")) {
+                sawApp = true;
                 String comp = line.substring("APP:".length()).trim();
                 int slash = comp.indexOf('/');
-                if (slash > 0) {
+                if (slash > 0 && slash < comp.length() - 1 && comp.indexOf('/', slash + 1) < 0) {
                     String pkg = comp.substring(0, slash);
-                    if (cachedTargetPkg != null && !cachedTargetPkg.equals(pkg)) {
-                        resetFpsHold();
-                    }
+                    String cls = comp.substring(slash + 1);
+                    boolean changed = !pkg.equals(cachedTargetPkg)
+                            || !cls.equals(cachedTargetCls);
+                    if (changed) resetFpsHold();
                     cachedTargetPkg = pkg;
-                    cachedTargetCls = comp.substring(slash + 1);
+                    cachedTargetCls = cls;
+                    emulatorTarget = isEmulatorTarget(pkg, cls);
+                    if (changed || !emulatorTarget) cachedGameLabel = null;
+                } else {
+                    if (cachedTargetPkg != null || cachedTargetCls != null) resetFpsHold();
+                    cachedTargetPkg = null;
+                    cachedTargetCls = null;
+                    cachedAppRamKb = 0L;
+                    cachedGameLabel = null;
+                    emulatorTarget = false;
                 }
+                continue;
+            }
+            if (line.startsWith("GAME:")) {
+                String game = sanitizeGameLabel(line.substring("GAME:".length()));
+                if (!game.isEmpty()) parsedGame = game;
                 continue;
             }
             if (line.startsWith("RSS:")) {
@@ -1148,6 +1352,8 @@ final class PerfSampler {
             times.add(actual);
             if (actual > newest) newest = actual;
         }
+        if (parsedGame != null) cachedGameLabel = parsedGame;
+        else if (sawApp && !emulatorTarget) cachedGameLabel = null;
         if (resolved) {
             if (layerFound) {
                 cachedLayer = layer;
@@ -1160,23 +1366,28 @@ final class PerfSampler {
             // once per presented game frame.
             s.targetPkg = cachedTargetPkg;
             s.targetCls = cachedTargetCls;
+            s.gameLabel = cachedGameLabel;
             s.appRamKb = cachedAppRamKb;
             if (layer != null && layer.equals(fpsFrameLayer)
                     && fpsFrameLast >= 0 && now > fpsFrameAtNs) {
                 long delta = frameCount - fpsFrameLast;
                 long dt = now - fpsFrameAtNs;
-                if (delta > 0 && dt > 200_000_000L) {
+                if (delta > 0 && dt > 200_000_000L && dt <= FPS_STALE_NS) {
                     long raw = Math.round(delta * 1_000_000_000.0 / dt);
-                    if (raw > 0 && raw <= 240) {
-                        s.fps = (int) raw;
+                    long cap = fpsCap(refreshNs);
+                    int fps = pushFpsRecent(layer, raw, cap);
+                    if (fps > 0) {
+                        s.fps = fps;
                         s.fpsValid = true;
-                        lastFps = s.fps;
+                        lastFps = fps;
                         lastFpsValid = true;
                         lastFpsAtNs = now;
                         lastFpsPkg = cachedTargetPkg;
                         fpsMisses = 0;
                     }
                 }
+            } else if (layer != null && !layer.equals(fpsFrameLayer)) {
+                fpsFrameLast = -1;
             }
             fpsFrameLayer = layer;
             fpsFrameLast = frameCount;
@@ -1196,6 +1407,7 @@ final class PerfSampler {
         }
         s.targetPkg = cachedTargetPkg;
         s.targetCls = cachedTargetCls;
+        s.gameLabel = cachedGameLabel;
         s.appRamKb = cachedAppRamKb;
         long age = now - newest;
         if (age > staleLimit) {
@@ -1225,16 +1437,63 @@ final class PerfSampler {
             raw = count;
         }
         raw = Math.round(raw);
-        // Never report more frames than the panel can show.
-        long cap = refreshNs > 0 ? Math.round(1_000_000_000.0 / refreshNs * 1.10) : 240;
-        raw = Math.max(0, Math.min(Math.max(1, cap), raw));
+        int fps = pushFpsRecent(layer, raw, fpsCap(refreshNs));
+        if (fps <= 0) return;
+        s.fps = fps;
+        s.fpsValid = true;
+        lastFps = fps;
+        lastFpsValid = true;
+        lastFpsAtNs = now;
+        lastFpsPkg = cachedTargetPkg;
+        fpsMisses = 0;
+    }
+
+    private static boolean isEmulatorTarget(String pkg, String cls) {
+        if (pkg == null || cls == null) return false;
+        String p = pkg.toLowerCase(Locale.US);
+        boolean emulatorPkg = p.contains("winlator") || p.contains("winplay")
+                || p.contains("ludashi") || p.contains("amphora");
+        return emulatorPkg && cls.contains("XServerDisplayActivity");
+    }
+
+    private static String sanitizeGameLabel(String raw) {
+        if (raw == null) return "";
+        StringBuilder b = new StringBuilder(Math.min(80, raw.length()));
+        boolean space = false;
+        for (int i = 0; i < raw.length() && b.length() < 80; i++) {
+            char ch = raw.charAt(i);
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == '|') ch = ' ';
+            if (ch < 0x20 || ch == 0x7f) continue;
+            if (Character.isWhitespace(ch)) {
+                if (!space && b.length() > 0) b.append(' ');
+                space = true;
+            } else {
+                b.append(ch);
+                space = false;
+            }
+        }
+        int end = b.length();
+        while (end > 0 && b.charAt(end - 1) == ' ') end--;
+        return b.substring(0, end).trim();
+    }
+
+    /** Never report more frames than the panel can show (10% headroom). */
+    private static long fpsCap(long refreshNs) {
+        long cap = refreshNs > 0
+                ? Math.round(1_000_000_000.0 / refreshNs * 1.10) : 240L;
+        return Math.max(1L, Math.min(240L, cap));
+    }
+
+    private int pushFpsRecent(String layer, long raw, long cap) {
+        raw = Math.max(0L, Math.min(Math.max(1L, cap), raw));
+        if (raw <= 0L) return 0;
         if (fpsRecentLayer == null || !fpsRecentLayer.equals(layer)) {
             fpsRecentLayer = layer;
             fpsRecentCount = 0;
             fpsRecentIndex = 0;
             // Seed the new layer with the last good reading so a one-sample
             // empty window does not flash 1 fps on a layer transition.
-            if (lastFpsValid && now - lastFpsAtNs <= FPS_HOLD_NS) {
+            if (lastFpsValid && System.nanoTime() - lastFpsAtNs <= FPS_HOLD_NS) {
                 fpsRecent[0] = lastFps;
                 fpsRecentCount = 1;
                 fpsRecentIndex = 1;
@@ -1246,13 +1505,7 @@ final class PerfSampler {
         long[] sorted = new long[fpsRecentCount];
         System.arraycopy(fpsRecent, 0, sorted, 0, fpsRecentCount);
         java.util.Arrays.sort(sorted);
-        s.fps = (int) sorted[sorted.length / 2];
-        s.fpsValid = true;
-        lastFps = s.fps;
-        lastFpsValid = true;
-        lastFpsAtNs = now;
-        lastFpsPkg = cachedTargetPkg;
-        fpsMisses = 0;
+        return (int) sorted[sorted.length / 2];
     }
 
     private static long readLong(File f) {

@@ -48,14 +48,6 @@ final class QuickPanelView extends FrameLayout {
     private static final int FAN_HOLD = FanProfile.MODE_HOLD;
     private static final int FAN_CUSTOM = FanProfile.MODE_CUSTOM;
 
-    private static final int[] FAN_MODES = {
-            FAN_OFF, FAN_SMART, FAN_HIGH
-    };
-
-    private static final int[] FAN_PRESETS = {
-            FAN_SMALL, FAN_MEDIUM, FAN_LARGE, FAN_HOLD
-    };
-
     private static final int CARD_FILL = 0x0FFFFFFF;
     private static final int CARD_EDGE = 0x1AFFFFFF;
     private static final int TEXT = 0xE6FFFFFF;
@@ -66,6 +58,15 @@ final class QuickPanelView extends FrameLayout {
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService displayIo = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicInteger pendingBrightness =
+            new java.util.concurrent.atomic.AtomicInteger(-1);
+    private final java.util.concurrent.atomic.AtomicBoolean brightnessWorkerQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicInteger pendingRefresh =
+            new java.util.concurrent.atomic.AtomicInteger(Integer.MIN_VALUE);
+    private final java.util.concurrent.atomic.AtomicBoolean refreshWorkerQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private final List<TextView> perfChips = new ArrayList<>();
     private final List<String> perfNames = new ArrayList<>();
@@ -89,7 +90,7 @@ final class QuickPanelView extends FrameLayout {
     private int cardW;
     private int topInset;
     private int edge;
-    private boolean closing;
+    private volatile boolean closing;
     private TextView brightnessValue;
     private TextView volumeValue;
     private final ArrayList<View> navItems = new ArrayList<>();
@@ -114,6 +115,9 @@ final class QuickPanelView extends FrameLayout {
     private long lastBrightnessAt;
     private int lastVolumePercent = -1;
     private long lastVolumeAt;
+    private LinearLayout refreshRowView;
+    private boolean brightnessUserTouched;
+    private long lastDisplayErrorAt;
 
     QuickPanelView(Context c, Backdrop backdrop, Listener listener) {
         super(c);
@@ -226,6 +230,7 @@ final class QuickPanelView extends FrameLayout {
         });
 
         syncChips();
+        loadDisplayState();
     }
 
     // ------------------------------------------------------------------
@@ -284,21 +289,22 @@ final class QuickPanelView extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 100));
         content.addView(cols, rowLp);
 
-        int brightness = readBrightnessPercent();
         brightnessValue = valueLabel();
-        brightnessValue.setText(brightness + "%");
+        brightnessValue.setText("50%");
         brightnessValue.setGravity(Gravity.CENTER);
         cols.addView(sliderColumn(Loc.s(context, "Brightness"),
-                brightnessValue, brightness, new PanelVerticalSlider.Listener() {
+                brightnessValue, 50, new PanelVerticalSlider.Listener() {
                     @Override
                     public void onProgress(int percent, boolean released) {
-                        brightnessValue.setText(percent + "%");
+                        int applied = Math.max(1, Math.min(100, percent));
+                        brightnessValue.setText(applied + "%");
+                        brightnessUserTouched = true;
                         long now = SystemClock.uptimeMillis();
-                        if (!released && percent == lastBrightnessPercent) return;
+                        if (!released && applied == lastBrightnessPercent) return;
                         if (!released && now - lastBrightnessAt < 50) return;
-                        lastBrightnessPercent = percent;
+                        lastBrightnessPercent = applied;
                         lastBrightnessAt = now;
-                        DisplayTuner.setBrightness(percent);
+                        queueBrightness(applied);
                     }
                 }), new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -427,25 +433,25 @@ final class QuickPanelView extends FrameLayout {
     private void buildFanRow(LinearLayout content) {
         fanHeader = sectionHeader(Loc.s(context, "Fan"));
         content.addView(fanHeader);
-        int[] fanAll = new int[]{
-                FAN_SMALL, FAN_MEDIUM, FAN_LARGE, FAN_HOLD,
-                FAN_OFF, FAN_SMART, FAN_HIGH, FAN_CUSTOM
-        };
-        int fanSelected = prefs.fanAppMode();
-        for (int r = 0; r < 2; r++) {
+        int[] fanAll = FanProfile.ALL_MODES;
+        int fanSelected = FanProfile.activeMode(context);
+        int columns = 5;
+        int rows = (fanAll.length + columns - 1) / columns;
+        for (int r = 0; r < rows; r++) {
             LinearLayout gridRow = new LinearLayout(context);
             gridRow.setOrientation(LinearLayout.HORIZONTAL);
             LinearLayout.LayoutParams gridRowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 26));
-            if (r == 0) gridRowLp.bottomMargin = Ui.dp(context, 6);
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 30));
+            if (r < rows - 1) gridRowLp.bottomMargin = Ui.dp(context, 5);
             content.addView(gridRow, gridRowLp);
             if (r == 0) fanManualRow1 = gridRow;
-            else fanManualRow2 = gridRow;
-            for (int c = 0; c < 4; c++) {
-                int idx = r * 4 + c;
+            else if (r == 1) fanManualRow2 = gridRow;
+            for (int c = 0; c < columns; c++) {
+                int idx = r * columns + c;
                 if (idx >= fanAll.length) break;
                 final int fanMode = fanAll[idx];
-                TextView chip = chip(Loc.s(context, fanName(fanMode)), true);
+                String label = FanProfile.label(context, fanMode);
+                TextView chip = chip(label == null ? "" : label, true);
                 chip.setMinHeight(0);
                 chip.setPadding(Ui.dp(context, 1), 0, Ui.dp(context, 1), 0);
                 chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -460,7 +466,7 @@ final class QuickPanelView extends FrameLayout {
                 });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-                if (c < 3) lp.rightMargin = Ui.dp(context, 5);
+                if (c < columns - 1) lp.rightMargin = Ui.dp(context, 4);
                 gridRow.addView(chip, lp);
                 registerNav(chip);
                 fanChips.add(chip);
@@ -472,8 +478,10 @@ final class QuickPanelView extends FrameLayout {
         fanAutoRow = new LinearLayout(context);
         fanAutoRow.setOrientation(LinearLayout.HORIZONTAL);
         fanAutoRow.setVisibility(GONE);
-        content.addView(fanAutoRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 26)));
+        LinearLayout.LayoutParams autoRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 30));
+        autoRowLp.topMargin = Ui.dp(context, 5);
+        content.addView(fanAutoRow, autoRowLp);
         String autoBias = prefs.autoPerfFanBias();
         for (int i = 0; i < AutoPerfTuner.FAN_BIAS_IDS.length; i++) {
             final String bias = AutoPerfTuner.FAN_BIAS_IDS[i];
@@ -501,27 +509,163 @@ final class QuickPanelView extends FrameLayout {
         }
 
         content.addView(sectionHeader(Loc.s(context, "Refresh rate")));
-        LinearLayout refreshRow = new LinearLayout(context);
-        refreshRow.setOrientation(LinearLayout.HORIZONTAL);
-        content.addView(refreshRow, new LinearLayout.LayoutParams(
+        refreshRowView = new LinearLayout(context);
+        refreshRowView.setOrientation(LinearLayout.HORIZONTAL);
+        content.addView(refreshRowView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 30)));
+    }
 
-        DisplayTuner.Snapshot snapshot = null;
-        try {
-            snapshot = DisplayTuner.read(context);
-        } catch (Throwable ignored) {
+    private void loadDisplayState() {
+        if (displayIo == null || displayIo.isShutdown()) return;
+        displayIo.execute(new Runnable() {
+            @Override
+            public void run() {
+                DisplayTuner.Snapshot snapshot = null;
+                try {
+                    snapshot = DisplayTuner.read(context);
+                } catch (Throwable ignored) {
+                }
+                int rawBrightness = 128;
+                try {
+                    rawBrightness = Settings.System.getInt(context.getContentResolver(),
+                            Settings.System.SCREEN_BRIGHTNESS, 128);
+                } catch (Throwable ignored) {
+                }
+                final int brightnessPercent =
+                        DisplayTuner.brightnessPercentForRaw(context, rawBrightness);
+                final DisplayTuner.Snapshot finalSnapshot = snapshot;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (closing) return;
+                        if (!brightnessUserTouched && brightnessSlider != null) {
+                            brightnessSlider.setProgress(brightnessPercent);
+                            brightnessValue.setText(brightnessPercent + "%");
+                        }
+                        applyRefreshSnapshot(finalSnapshot);
+                    }
+                });
+            }
+        });
+    }
+
+    private void applyRefreshSnapshot(DisplayTuner.Snapshot snapshot) {
+        if (refreshRowView == null) return;
+        int[] rates = snapshot == null ? null : snapshot.refreshRates;
+        if (rates == null || rates.length == 0) rates = new int[]{60, 120};
+        refreshRowView.removeAllViews();
+        for (TextView old : refreshChips) {
+            navItems.remove(old);
+            navRadii.remove(old);
+            if (navFocus == old) navFocus = null;
         }
-        int current = 0;
-        int[] rates = new int[]{60, 120};
-        if (snapshot != null) {
-            rates = snapshot.refreshRates;
-            current = snapshot.minRefresh <= 0 ? 0 : snapshot.minRefresh;
+        refreshChips.clear();
+        refreshValues.clear();
+        int selection = 0;
+        if (snapshot != null && !snapshot.refreshAuto) {
+            int target = snapshot.peakRefresh > 0 ? snapshot.peakRefresh
+                    : snapshot.minRefresh;
+            if (target >= 30) {
+                int bestDelta = Integer.MAX_VALUE;
+                int best = 0;
+                for (int hz : rates) {
+                    if (hz < 30) continue;
+                    int delta = Math.abs(hz - target);
+                    if (delta < bestDelta) {
+                        bestDelta = delta;
+                        best = hz;
+                    }
+                }
+                if (best > 0 && bestDelta <= 2) selection = best;
+            }
         }
-        addRefreshChip(refreshRow, Loc.s(context, "Auto"), 0, current == 0);
+        refreshSelection = selection;
+        addRefreshChip(refreshRowView, Loc.s(context, "Auto"), 0, selection == 0);
         for (int hz : rates) {
             if (hz < 30) continue;
-            addRefreshChip(refreshRow, hz + " Hz", hz, hz == current);
+            addRefreshChip(refreshRowView, hz + " Hz", hz, hz == selection);
         }
+    }
+
+    private void queueBrightness(int percent) {
+        if (closing || displayIo == null || displayIo.isShutdown()) return;
+        pendingBrightness.set(percent);
+        if (brightnessWorkerQueued.compareAndSet(false, true)) {
+            displayIo.execute(brightnessWorker);
+        }
+    }
+
+    private final Runnable brightnessWorker = new Runnable() {
+        @Override
+        public void run() {
+            while (true) {
+                int percent = pendingBrightness.getAndSet(-1);
+                if (percent >= 0) {
+                    boolean ok = false;
+                    try {
+                        ok = DisplayTuner.setBrightness(context, percent);
+                    } catch (Throwable ignored) {
+                    }
+                    if (!ok) displayError("Could not change brightness");
+                }
+                if (pendingBrightness.get() >= 0) continue;
+                brightnessWorkerQueued.set(false);
+                if (pendingBrightness.get() >= 0
+                        && brightnessWorkerQueued.compareAndSet(false, true)) continue;
+                break;
+            }
+        }
+    };
+
+    private void queueRefresh(int hz) {
+        if (closing || displayIo == null || displayIo.isShutdown()) return;
+        pendingRefresh.set(hz);
+        if (refreshWorkerQueued.compareAndSet(false, true)) {
+            displayIo.execute(refreshWorker);
+        }
+    }
+
+    private final Runnable refreshWorker = new Runnable() {
+        @Override
+        public void run() {
+            while (true) {
+                int hz = pendingRefresh.getAndSet(Integer.MIN_VALUE);
+                if (hz != Integer.MIN_VALUE) {
+                    boolean ok = false;
+                    try {
+                        ok = DisplayTuner.setRefresh(context, hz, hz == 0);
+                    } catch (Throwable ignored) {
+                    }
+                    final boolean success = ok;
+                    final int selected = hz;
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (closing) return;
+                            if (success) {
+                                refreshSelection = selected;
+                                styleRefreshChips();
+                            } else {
+                                displayError("Could not change refresh rate");
+                            }
+                        }
+                    });
+                }
+                if (pendingRefresh.get() != Integer.MIN_VALUE) continue;
+                refreshWorkerQueued.set(false);
+                if (pendingRefresh.get() != Integer.MIN_VALUE
+                        && refreshWorkerQueued.compareAndSet(false, true)) continue;
+                break;
+            }
+        }
+    };
+
+    private synchronized void displayError(String message) {
+        if (closing) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastDisplayErrorAt < 1200L) return;
+        lastDisplayErrorAt = now;
+        toast(Loc.s(context, message));
     }
 
     private TextView sectionHeader(String text) {
@@ -996,9 +1140,7 @@ final class QuickPanelView extends FrameLayout {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
-                DisplayTuner.setRefresh(context, hz, hz == 0);
-                refreshSelection = hz;
-                styleRefreshChips();
+                queueRefresh(hz);
             }
         });
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
@@ -1030,31 +1172,69 @@ final class QuickPanelView extends FrameLayout {
             @Override
             public void run() {
                 try {
-                    AutoPerfMode.stopForManual(context);
-                    PerfTuner.State state = PerfTuner.readState(context);
-                    boolean custom = PerfProfiles.CUSTOM.equals(name);
-                    TuneStore store = new TuneStore(context);
+                    final Context app = context.getApplicationContext();
+                    final Prefs p = new Prefs(app);
+                    if (p.autoPerfEnabled() || AutoPerfService.isRunning()) {
+                        toast(Loc.s(app, "Auto mode is active"));
+                        postSyncChips();
+                        return;
+                    }
+                    if (ExternalTuner.ownsClocks(app)) {
+                        toast(Loc.s(app, "Another app is controlling performance"));
+                        postSyncChips();
+                        return;
+                    }
+                    final TuneStore store = new TuneStore(app);
                     if (PerfProfiles.STOCK.equals(name)) {
-                        // STOCK hands CPU/GPU/clocks/governors back to the system.
-                        PerfTuner.releaseClocksToSystem(context);
+                        PerfTuner.State state = PerfTuner.readState(app);
+                        if (state == null) {
+                            toast(Loc.s(app, "Presets need PServer"));
+                            postSyncChips();
+                            return;
+                        }
                         TuneConfig old = store.global();
-                        TuneConfig cfg = state != null
-                                ? TuneConfig.systemDefaults(state,
-                                        old != null ? old.fanMode : prefs.fanAppMode(),
-                                        old != null ? old.fanPct : prefs.fanManualPercent(),
-                                        old != null ? old.performanceMode : 0,
-                                        PerfProfiles.STOCK)
-                                : (old != null ? old : new TuneConfig());
-                        cfg.profile = PerfProfiles.STOCK;
+                        TuneConfig cfg = TuneConfig.systemDefaults(state,
+                                old != null ? old.fanMode : p.fanAppMode(),
+                                old != null ? old.fanPct : p.fanManualPercent(),
+                                old != null ? old.performanceMode : 0,
+                                PerfProfiles.STOCK);
                         if (old != null) cfg.fanSpeed = old.fanSpeed;
-                        store.setGlobal(cfg);
-                        prefs.setPerfHoldEnabled(false);
-                        prefs.clearTuneTargets();
-                        PerfTuneService.stop(context);
-                        main.post(new Runnable() {
-                            @Override public void run() { syncChips(); }
-                        });
-                        toast(name + " " + Loc.s(context, "APPLIED"));
+                        cfg.profile = PerfProfiles.STOCK;
+                        if (!cfg.normalizeForState(state) || !cfg.isUsable()
+                                || !store.saveContextConfig(null, PerfProfiles.STOCK, cfg)) {
+                            toast(Loc.s(app, "Could not apply the preset"));
+                            postSyncChips();
+                            return;
+                        }
+                        p.setPerfHoldEnabled(false);
+                        p.clearTuneTargets();
+                        TuneControl.reconcile(app);
+                        postSyncChips();
+                        toast(appliedMessage(app, name));
+                        return;
+                    }
+                    PerfTuner.State state = PerfTuner.readState(app);
+                    if (state == null) {
+                        toast(Loc.s(app, "Presets need PServer"));
+                        postSyncChips();
+                        return;
+                    }
+                    if (p.autoPerfEnabled() || AutoPerfService.isRunning()) {
+                        toast(Loc.s(app, "Auto mode is active"));
+                        postSyncChips();
+                        return;
+                    }
+                    if (ExternalTuner.ownsClocks(app)) {
+                        toast(Loc.s(app, "Another app is controlling performance"));
+                        postSyncChips();
+                        return;
+                    }
+                    boolean custom = PerfProfiles.CUSTOM.equals(name);
+                    PerfProfiles.Spec factory = PerfProfiles.get(
+                            custom ? PerfProfiles.MEDIUM : name, state);
+                    if (factory == null) {
+                        toast(Loc.s(app, "Presets need PServer"));
+                        postSyncChips();
                         return;
                     }
                     TuneConfig stored;
@@ -1064,98 +1244,123 @@ final class QuickPanelView extends FrameLayout {
                             // First use starts from whichever tuning is active.
                             stored = store.global();
                         }
-                        if (stored == null && state != null) {
-                            stored = TuneConfig.fromState(state);
-                        }
                     } else {
                         stored = store.preset(name);
                     }
-                    PerfProfiles.Spec factory = PerfProfiles.get(
-                            custom ? PerfProfiles.MEDIUM : name, state);
-                    int p0Max = stored != null && stored.p0Max > 0
-                            ? stored.p0Max : factory.p0Max;
-                    int p0Min = stored != null ? stored.p0Min : factory.p0Min;
-                    int p6Max = stored != null && stored.p6Max > 0
-                            ? stored.p6Max : factory.p6Max;
-                    int p6Min = stored != null ? stored.p6Min : factory.p6Min;
-                    int gpuMax = stored != null && stored.gpuMax > 0
-                            ? stored.gpuMax : factory.gpuMax;
-                    int gpuMin = stored != null ? stored.gpuMin : factory.gpuMin;
-                    String gov = stored != null && stored.p0Gov != null
-                            && !stored.p0Gov.isEmpty() ? stored.p0Gov : factory.governor;
-                    PerfTuner.Root.ensure();
-                    PerfTuner.setCpu(state.efficiency, p0Max, p0Min, gov);
-                    PerfTuner.setCpu(state.performance, p6Max, p6Min, gov);
-                    PerfTuner.setGpu(state.gpu, gpuMax, gpuMin);
-
-                    prefs.setTuneTargets(p0Max, p0Min, gov, p6Max, p6Min, gov, gpuMax, gpuMin);
-                    prefs.setPerfHoldEnabled(true);
-                    // Applying a preset from Quick Controls is an explicit opt-in
-                    // to the background tuner services.
-                    prefs.setTunerServicesEnabled(true);
-                    prefs.setHoldMode(PerfTuner.currentMode(context));
-                    TuneConfig cfg = store.global();
-                    if (cfg == null) cfg = new TuneConfig();
-                    cfg.p0Max = p0Max;
-                    cfg.p0Min = p0Min;
-                    cfg.p6Max = p6Max;
-                    cfg.p6Min = p6Min;
-                    cfg.gpuMax = gpuMax;
-                    cfg.gpuMin = gpuMin;
-                    cfg.p0Gov = gov;
-                    cfg.p6Gov = gov;
-                    if (custom && stored != null) {
+                    boolean hasStored = stored != null && stored.isUsable();
+                    TuneConfig prev = store.global();
+                    TuneConfig cfg = prev != null ? prev.copy() : TuneConfig.fromState(state);
+                    cfg.p0Max = hasStored ? stored.p0Max : factory.p0Max;
+                    cfg.p0Min = hasStored ? stored.p0Min : factory.p0Min;
+                    cfg.p0Gov = hasStored && stored.p0Gov != null
+                            && !stored.p0Gov.isEmpty() ? stored.p0Gov : factory.p0Gov;
+                    cfg.p6Max = hasStored ? stored.p6Max : factory.p6Max;
+                    cfg.p6Min = hasStored ? stored.p6Min : factory.p6Min;
+                    cfg.p6Gov = hasStored && stored.p6Gov != null
+                            && !stored.p6Gov.isEmpty() ? stored.p6Gov : factory.p6Gov;
+                    cfg.gpuMax = hasStored ? stored.gpuMax : factory.gpuMax;
+                    cfg.gpuMin = hasStored ? stored.gpuMin : factory.gpuMin;
+                    if (custom && hasStored) {
                         cfg.performanceMode = stored.performanceMode;
                     }
                     cfg.profile = name;
-                    store.setGlobal(cfg);
-                    PerfTuneService.start(context);
-                    if (store.hasOverrides()) PerAppTuneService.start(context);
-                    main.post(new Runnable() {
-                        @Override public void run() { syncChips(); }
-                    });
-                    toast(name + " " + Loc.s(context, "APPLIED"));
+                    if (!cfg.normalizeForState(state) || !cfg.isUsable()) {
+                        toast(Loc.s(app, "Could not apply the preset"));
+                        postSyncChips();
+                        return;
+                    }
+                    if (!TuneControl.applyOnce(app, cfg)) {
+                        boolean auto = p.autoPerfEnabled() || AutoPerfService.isRunning();
+                        boolean external = ExternalTuner.ownsClocks(app);
+                        toast(Loc.s(app, auto ? "Auto mode is active"
+                                : external ? "Another app is controlling performance"
+                                : "Could not apply the preset"));
+                        postSyncChips();
+                        return;
+                    }
+                    if (!store.saveContextConfig(null, name, cfg)) {
+                        toast(Loc.s(app, "Could not apply the preset"));
+                        postSyncChips();
+                        return;
+                    }
+                    p.setTuneTargets(cfg.p0Max, cfg.p0Min, cfg.p0Gov,
+                            cfg.p6Max, cfg.p6Min, cfg.p6Gov, cfg.gpuMax, cfg.gpuMin);
+                    p.setPerfHoldEnabled(true);
+                    // Applying a preset from Quick Controls is an explicit opt-in
+                    // to the background tuner services.
+                    p.setTunerServicesEnabled(true);
+                    p.setHoldMode(PerfTuner.currentMode(app));
+                    TuneControl.reconcile(app);
+                    postSyncChips();
+                    toast(appliedMessage(app, name));
                 } catch (Throwable t) {
                     toast(Loc.s(context, "Could not apply the preset"));
+                    postSyncChips();
                 }
             }
         });
     }
 
+    private void postSyncChips() {
+        main.post(new Runnable() {
+            @Override public void run() {
+                if (!closing) syncChips();
+            }
+        });
+    }
+
+    private static String appliedMessage(Context app, String profile) {
+        return String.format(Loc.displayLocale(app),
+                Loc.s(app, "%s applied"), Loc.s(app, profile));
+    }
+
     private void applyFan(final int mode) {
+        final int normalized = FanProfile.normalizeMode(mode);
         for (int i = 0; i < fanChips.size(); i++) {
-            styleFanChip(fanChips.get(i), fanValues.get(i), fanValues.get(i) == mode);
+            styleFanChip(fanChips.get(i), fanValues.get(i),
+                    fanValues.get(i) == normalized);
         }
         io.execute(new Runnable() {
             @Override
             public void run() {
                 try {
                     AutoPerfMode.stopForManualFan(context);
-                    new FanProfile(mode, prefs.fanManualPercent(), prefs.fanCurve())
-                            .saveToPrefs(prefs);
-                    if (mode == FAN_SMART && !prefs.hasFanStockCurve()) {
-                        // Untouched STOCK = system controls the fan.
-                        FanControl.handBack(context);
+                    Context app = context.getApplicationContext();
+                    Prefs p = new Prefs(app);
+                    FanProfileStore store = new FanProfileStore(app);
+                    String fg = FanProfile.normalizeForegroundPackage(app,
+                            ForegroundApp.read(app));
+                    FanProfile override = fg == null ? null : store.app(fg);
+                    if (override != null) {
+                        // Edit the foreground app's profile; keep its other fields.
+                        override.mode = normalized;
+                        store.setApp(fg, override);
                     } else {
-                        boolean managed = FanProfile.isLoopMode(prefs, mode);
-                        if (managed) {
-                            // Picking a Pavo fan mode is an explicit opt-in.
-                            prefs.setFanControlEnabled(true);
-                            FanControl.start(context);
-                        } else {
-                            FanControl.stop(context);
-                            if (mode == FAN_OFF && prefs.fanControlEnabled()) PerfTuner.setFanOff(context);
-                        }
-                        if (mode == FAN_HOLD) {
-                            prefs.setPerfHoldEnabled(true);
-                            prefs.setTunerServicesEnabled(true);
-                            PerfTuneService.start(context);
-                        }
+                        FanProfile profile = FanProfile.fromPrefs(p);
+                        profile.mode = normalized;
+                        profile.saveToPrefs(p);
                     }
+                    if (normalized != PerfTuner.FAN_SMART) {
+                        // Any explicit non-STOCK mode opts into Pavo fan control,
+                        // including OFF when the master switch was off.
+                        p.setFanControlEnabled(true);
+                    }
+                    if (normalized == FAN_HOLD && override == null) {
+                        p.setPerfHoldEnabled(true);
+                        p.setTunerServicesEnabled(true);
+                        PerfTuneService.start(app);
+                    }
+                    // Reconcile owns loop/static/per-app transitions; untouched
+                    // STOCK hands the fan back to firmware there.
+                    FanControl.reconcile(app);
+                    if (store.hasOverrides()) PerAppFanService.refresh(app);
                     main.post(new Runnable() {
-                        @Override public void run() { syncChips(); }
+                        @Override public void run() {
+                            if (!closing) syncChips();
+                        }
                     });
-                    toast(Loc.s(context, fanName(mode)));
+                    String label = FanProfile.label(context, normalized);
+                    toast(label == null ? Loc.s(context, "STOCK") : label);
                 } catch (Throwable t) {
                     toast(Loc.s(context, "Could not apply the fan preset"));
                 }
@@ -1261,12 +1466,15 @@ final class QuickPanelView extends FrameLayout {
         if (fanManualRow1 != null) fanManualRow1.setVisibility(auto ? GONE : VISIBLE);
         if (fanManualRow2 != null) fanManualRow2.setVisibility(auto ? GONE : VISIBLE);
         if (fanAutoRow != null) fanAutoRow.setVisibility(auto ? VISIBLE : GONE);
-        int fan = prefs.fanAppMode();
+        int fan = FanProfile.activeMode(context);
         for (int i = 0; i < fanChips.size(); i++) {
             styleFanChip(fanChips.get(i), fanValues.get(i), fanValues.get(i) == fan);
         }
         styleAutoFanChips();
-        if (navFocus != null && !navFocus.isShown()) navFocus = null;
+        if (navFocus != null && (!navFocus.isShown()
+                || navFocus.getVisibility() != VISIBLE || !navFocus.isEnabled())) {
+            focusItem(null);
+        }
     }
 
     private void styleAutoFanChips() {
@@ -1274,29 +1482,6 @@ final class QuickPanelView extends FrameLayout {
         for (int i = 0; i < autoFanChips.size() && i < autoFanBiases.size(); i++) {
             styleAutoFanChip(autoFanChips.get(i), autoFanBiases.get(i),
                     autoFanBiases.get(i).equals(bias));
-        }
-    }
-
-    private static String fanName(int mode) {
-        switch (mode) {
-            case FAN_OFF:
-                return "OFF";
-            case FAN_SMART:
-                return "STOCK";
-            case FAN_HIGH:
-                return "HIGH";
-            case FAN_SMALL:
-                return "SMALL";
-            case FAN_MEDIUM:
-                return "MEDIUM";
-            case FAN_LARGE:
-                return "LARGE";
-            case FAN_HOLD:
-                return "HOLD";
-            case FAN_CUSTOM:
-                return "CUSTOM";
-            default:
-                return "STOCK";
         }
     }
 
@@ -1448,7 +1633,8 @@ final class QuickPanelView extends FrameLayout {
     private void styleFanChip(TextView chip, int mode, boolean selected) {
         if (chip == null) return;
         int color = fanModeColor(mode);
-        markSelected(chip, selected, color);
+        // The label fills the chip; skip the tick so autosized text stays readable.
+        markSelected(chip, selected, color, false);
         if (selected) {
             chip.setTextColor(0xFF071018);
             chip.setBackground(Ui.rounded(color, Ui.dpf(context, 11),
@@ -1459,6 +1645,11 @@ final class QuickPanelView extends FrameLayout {
                     Ui.dpf(context, 10), HeatColor.withAlpha(color, 0x77),
                     Ui.dpf(context, 1)));
         }
+        String label = FanProfile.label(context, mode);
+        String state = Loc.s(context, selected ? "ON" : "OFF");
+        chip.setSelected(selected);
+        chip.setStateDescription(state);
+        chip.setContentDescription((label == null ? "" : label) + " · " + state);
     }
 
     private void styleAutoFanChip(TextView chip, String bias, boolean selected) {
@@ -1475,6 +1666,11 @@ final class QuickPanelView extends FrameLayout {
                     Ui.dpf(context, 10), HeatColor.withAlpha(color, 0x77),
                     Ui.dpf(context, 1)));
         }
+        String label = AutoPerfMode.fanBiasLabel(context, bias);
+        String state = Loc.s(context, selected ? "ON" : "OFF");
+        chip.setSelected(selected);
+        chip.setStateDescription(state);
+        chip.setContentDescription(label + " · " + state);
     }
 
     private static int fanModeColor(int mode) {
@@ -1487,6 +1683,8 @@ final class QuickPanelView extends FrameLayout {
         if (mode == FAN_SMART) return 0xFF5FB8FF;
         if (mode == FAN_HIGH) return 0xFFFF9F43;
         if (mode == FAN_CUSTOM) return 0xFFB98CFF;
+        if (mode == PerfTuner.FAN_LOW) return 0xFF6FB7D9;
+        if (mode == PerfTuner.FAN_MANUAL) return 0xFF7FD1AE;
         return 0xFFB98CFF;
     }
 
@@ -1509,16 +1707,6 @@ final class QuickPanelView extends FrameLayout {
 
     private static int accent() {
         return ThemeColors.accent();
-    }
-
-    private int readBrightnessPercent() {
-        try {
-            int raw = Settings.System.getInt(context.getContentResolver(),
-                    Settings.System.SCREEN_BRIGHTNESS, 128);
-            return Math.max(1, Math.min(100, Math.round(raw * 100f / 255f)));
-        } catch (Throwable ignored) {
-            return 50;
-        }
     }
 
     private void toast(final String message) {
@@ -1594,6 +1782,7 @@ final class QuickPanelView extends FrameLayout {
         closing = true;
         cancelControllerCallbacks();
         if (io != null) io.shutdownNow();
+        if (displayIo != null) displayIo.shutdown();
     }
 
 }

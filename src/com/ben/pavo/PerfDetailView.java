@@ -2,18 +2,21 @@ package com.ben.pavo;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -23,8 +26,8 @@ import java.util.Locale;
 
 /**
  * Detailed, colour-coded performance monitor for the app the overlay is sampling.
- * Like the overlay's control card, it is a non-focusable accessibility overlay so the
- * target app remains in front and keeps producing frame data.
+ * The window is focusable so it can consume controller input while open, but it
+ * stays a normal overlay above the game so the target app keeps drawing frames.
  */
 final class PerfDetailView extends FrameLayout {
     private int accent = 0xFFA9BEFF;
@@ -48,12 +51,18 @@ final class PerfDetailView extends FrameLayout {
     private final TextView power;
     private final TextView peakPower;
     private final TextView throttle;
+    private final TextView fan;
     private final TextView runtime;
     private final TextView batteryUsed;
     private final TextView batteryStartView;
     private final TextView appRam;
     private final TextView systemRam;
     private final FrameGraph graph;
+    private final ScrollView scroll;
+    private final TextView closeButton;
+    private GlassPanel glass;
+    private FrameLayout.LayoutParams cardLp;
+    private long lastScrollAt;
 
     PerfDetailView(Context c, Runnable onClose) {
         super(c);
@@ -61,13 +70,15 @@ final class PerfDetailView extends FrameLayout {
         accent = ThemeColors.accent();
         this.onClose = onClose;
         setClickable(true);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
 
         View scrim = new View(c);
         scrim.setBackgroundColor(0x66000000);
         scrim.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
-                PerfDetailView.this.onClose.run();
+                close();
             }
         });
         addView(scrim, new FrameLayout.LayoutParams(
@@ -75,16 +86,15 @@ final class PerfDetailView extends FrameLayout {
 
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        int cardW = Math.min(dp(780), screenW - dp(28));
-        int cardH = screenH - dp(28);
+        int cardW = Math.max(dp(240), Math.min(dp(780), screenW - dp(28)));
+        int cardH = Math.max(dp(240), screenH - dp(28));
 
-        GlassPanel glass = new GlassPanel(c, null, accent, 0xE20B0E14, 26, true);
+        glass = new GlassPanel(c, null, accent, 0xE20B0E14, 26, true);
         glass.setClickable(true);
-        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                cardW, cardH, Gravity.CENTER);
+        cardLp = new FrameLayout.LayoutParams(cardW, cardH, Gravity.CENTER);
         addView(glass, cardLp);
 
-        ScrollView scroll = new ScrollView(c);
+        scroll = new ScrollView(c);
         scroll.setFillViewport(false);
         scroll.setVerticalScrollBarEnabled(true);
         glass.addView(scroll, new LinearLayout.LayoutParams(
@@ -99,22 +109,37 @@ final class PerfDetailView extends FrameLayout {
         LinearLayout header = new LinearLayout(c);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("PERFORMANCE DETAILS", 10f, accent, false);
+        TextView title = text(Loc.s(c, "PERFORMANCE DETAILS"), 10f, accent, false);
         title.setLetterSpacing(0.14f);
         title.setTypeface(Fonts.uiMedium());
         header.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView close = text("\u00d7", 22f, 0xCCFFFFFF, false);
-        close.setGravity(Gravity.CENTER);
-        close.setIncludeFontPadding(false);
-        close.setPadding(dp(9), 0, dp(5), 0);
-        close.setOnClickListener(new OnClickListener() {
+        closeButton = text("\u00d7", 22f, 0xCCFFFFFF, false);
+        closeButton.setGravity(Gravity.CENTER);
+        closeButton.setIncludeFontPadding(false);
+        closeButton.setMinWidth(dp(44));
+        closeButton.setMinHeight(dp(44));
+        closeButton.setPadding(dp(9), 0, dp(9), 0);
+        closeButton.setContentDescription(Loc.s(c, "Close details"));
+        closeButton.setFocusable(true);
+        closeButton.setFocusableInTouchMode(true);
+        closeButton.setDefaultFocusHighlightEnabled(false);
+        closeButton.setOnFocusChangeListener(new OnFocusChangeListener() {
             @Override
-            public void onClick(View v) {
-                PerfDetailView.this.onClose.run();
+            public void onFocusChange(View v, boolean hasFocus) {
+                v.setBackground(hasFocus
+                        ? Ui.focusRing(getContext(), dp(12)) : null);
+                if (hasFocus) Haptics.tick(v);
             }
         });
-        header.addView(close);
+        closeButton.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Haptics.click(v);
+                close();
+            }
+        });
+        header.addView(closeButton);
         content.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -126,6 +151,8 @@ final class PerfDetailView extends FrameLayout {
         packageName.setPadding(0, dp(2), 0, dp(8));
         content.addView(packageName);
 
+        LinearLayout fpsBlock = new LinearLayout(c);
+        fpsBlock.setOrientation(LinearLayout.VERTICAL);
         LinearLayout fpsRow = new LinearLayout(c);
         fpsRow.setOrientation(LinearLayout.HORIZONTAL);
         fpsRow.setGravity(Gravity.BOTTOM);
@@ -137,15 +164,20 @@ final class PerfDetailView extends FrameLayout {
         fpsBig = text("\u2014", 46f, TEXT, true);
         fpsBig.setPadding(dp(10), 0, dp(4), 0);
         fpsRow.addView(fpsBig);
-        fpsUnit = text("fps", 10f, MUTED, false);
+        fpsUnit = text(Loc.s(c, "fps"), 10f, MUTED, false);
         fpsUnit.setPadding(0, 0, 0, dp(7));
         fpsRow.addView(fpsUnit);
-        fpsRow.addView(new View(c), new LinearLayout.LayoutParams(0, 1, 1f));
+        fpsBlock.addView(fpsRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        avgFps = fpsChip(fpsRow, "AVG");
-        minFps = fpsChip(fpsRow, "MIN");
-        maxFps = fpsChip(fpsRow, "MAX");
-        content.addView(fpsRow, new LinearLayout.LayoutParams(
+        WrapLayout chipWrap = new WrapLayout(c, dp(4), dp(4));
+        chipWrap.setPadding(0, dp(4), 0, 0);
+        avgFps = fpsChip(chipWrap, "AVG");
+        minFps = fpsChip(chipWrap, "MIN");
+        maxFps = fpsChip(chipWrap, "MAX");
+        fpsBlock.addView(chipWrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        content.addView(fpsBlock, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         graph = new FrameGraph(c);
@@ -175,6 +207,7 @@ final class PerfDetailView extends FrameLayout {
         content.addView(powerRow);
         LinearLayout throttleRow = row();
         throttle = statCell(throttleRow, "Throttle");
+        fan = statCell(throttleRow, "Fan");
         content.addView(throttleRow);
 
         addSection(content, "SESSION");
@@ -189,91 +222,266 @@ final class PerfDetailView extends FrameLayout {
         LinearLayout session3 = row();
         systemRam = statCell(session3, "System RAM");
         content.addView(session3);
+
+        setOnApplyWindowInsetsListener(new OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int l = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).left;
+                int t = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).top;
+                int r = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).right;
+                int b = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout()).bottom;
+                if (getPaddingLeft() != l || getPaddingTop() != t
+                        || getPaddingRight() != r || getPaddingBottom() != b) {
+                    setPadding(l, t, r, b);
+                    updateCardSize();
+                }
+                return insets;
+            }
+        });
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        updateCardSize();
+        closeButton.post(new Runnable() {
+            @Override
+            public void run() {
+                if (isAttachedToWindow() && findFocus() == null) closeButton.requestFocus();
+            }
+        });
+    }
+
+    private void updateCardSize() {
+        if (glass == null || cardLp == null) return;
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        int sh = getResources().getDisplayMetrics().heightPixels;
+        int availW = Math.max(dp(160), sw - getPaddingLeft() - getPaddingRight());
+        int availH = Math.max(dp(160), sh - getPaddingTop() - getPaddingBottom());
+        int cardW = Math.max(dp(220), Math.min(dp(780), availW - dp(28)));
+        int cardH = Math.max(dp(200), availH - dp(28));
+        if (cardLp.width != cardW || cardLp.height != cardH) {
+            cardLp.width = cardW;
+            cardLp.height = cardH;
+            glass.setLayoutParams(cardLp);
+        }
+    }
+
+    void close() {
+        if (onClose != null) onClose.run();
+    }
+
+    void onConfigurationChangedGeometry() {
+        updateCardSize();
+        requestLayout();
+    }
+
+    void release() {
+        animate().cancel();
+        if (glass != null) glass.animate().cancel();
+        if (scroll != null) scroll.animate().cancel();
+    }
+
+    /** Controller hook for hosts that route raw keys into the detail view. */
+    boolean handleControllerKey(String key, boolean repeat) {
+        if (key == null) return false;
+        switch (key) {
+            case "BTN_DPAD_UP":
+            case "KEY_UP":
+                if (!repeat) scrollBy(dp(60));
+                return true;
+            case "BTN_DPAD_DOWN":
+            case "KEY_DOWN":
+                if (!repeat) scrollBy(dp(90));
+                return true;
+            case "BTN_SOUTH":
+            case "BTN_GAMEPAD":
+            case "KEY_ENTER":
+                if (!repeat) closeButton.performClick();
+                return true;
+            case "BTN_EAST":
+            case "KEY_BACK":
+                if (!repeat) close();
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void scrollBy(int dy) {
+        if (scroll == null) return;
+        scroll.smoothScrollBy(0, dy);
+        lastScrollAt = SystemClock.uptimeMillis();
+        Haptics.tick(scroll);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int code = event.getKeyCode();
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) {
+            if (down && event.getRepeatCount() == 0) close();
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_BUTTON_A || code == KeyEvent.KEYCODE_DPAD_CENTER
+                || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            if (down && event.getRepeatCount() == 0) {
+                if (closeButton.isFocused()) closeButton.performClick();
+                else close();
+            }
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (event.getScanCode() == 0
+                    && (event.getSource() & InputDevice.SOURCE_JOYSTICK) != 0) {
+                return true;
+            }
+            if (down) {
+                long now = SystemClock.uptimeMillis();
+                if (event.getRepeatCount() == 0 || now - lastScrollAt >= 90L) {
+                    scrollBy(code == KeyEvent.KEYCODE_DPAD_DOWN ? dp(72) : -dp(72));
+                }
+            }
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        int source = event.getSource();
+        boolean gamepad = (source & InputDevice.SOURCE_JOYSTICK) != 0
+                || (source & InputDevice.SOURCE_GAMEPAD) != 0;
+        if (!gamepad) return super.dispatchGenericMotionEvent(event);
+        float y = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+        if (Math.abs(y) < 0.45f) y = event.getAxisValue(MotionEvent.AXIS_Y);
+        if (Math.abs(y) < 0.45f) y = StickScroll.rightY(event);
+        long now = SystemClock.uptimeMillis();
+        if (Math.abs(y) >= 0.42f && now - lastScrollAt >= 90L) {
+            int dy = Math.round(y * dp(56));
+            if (dy == 0) dy = y > 0 ? dp(24) : -dp(24);
+            scrollBy(dy);
+        }
+        return true;
     }
 
     void update(PerfDetailData d) {
         if (d == null) return;
+        Context c = getContext();
         appName.setText(d.appLabel == null || d.appLabel.isEmpty()
-                ? Loc.s(getContext(), "No foreground app") : d.appLabel);
-        packageName.setText(d.pkg == null ? "" : d.pkg);
+                ? Loc.s(c, "No foreground app") : d.appLabel);
+        String pkgText = d.pkg == null ? "" : d.pkg;
+        if (d.emulatorLabel != null && !d.emulatorLabel.isEmpty()) {
+            pkgText = d.emulatorLabel + (pkgText.isEmpty() ? "" : " \u00b7 " + pkgText);
+        }
+        packageName.setText(pkgText);
 
         fpsBig.setText(d.fpsValid ? String.valueOf(d.fps) : "\u2014");
-        fpsUnit.setText("fps");
+        fpsUnit.setText(Loc.s(c, "fps"));
         fpsBig.setTextColor(d.fpsValid ? PerfOverlayView.fpsColor(d.fps) : 0x55FFFFFF);
         if (d.maxFps <= 0) {
-            avgFps.setText("AVG \u2014");
-            minFps.setText("MIN \u2014");
-            maxFps.setText("MAX \u2014");
+            avgFps.setText(Loc.s(c, "AVG \u2014"));
+            minFps.setText(Loc.s(c, "MIN \u2014"));
+            maxFps.setText(Loc.s(c, "MAX \u2014"));
             avgFps.setTextColor(MUTED);
             minFps.setTextColor(MUTED);
             maxFps.setTextColor(MUTED);
         } else {
-            avgFps.setText(Loc.s(getContext(), "AVG ").trim() + " " + d.avgFps);
-            minFps.setText(Loc.s(getContext(), "MIN ").trim() + " " + d.minFps);
-            maxFps.setText(Loc.s(getContext(), "MAX ").trim() + " " + d.maxFps);
+            avgFps.setText(Loc.s(c, "AVG ").trim() + " " + d.avgFps);
+            minFps.setText(Loc.s(c, "MIN ").trim() + " " + d.minFps);
+            maxFps.setText(Loc.s(c, "MAX ").trim() + " " + d.maxFps);
             avgFps.setTextColor(PerfOverlayView.fpsColor(d.avgFps));
             minFps.setTextColor(PerfOverlayView.fpsColor(d.minFps));
             maxFps.setTextColor(PerfOverlayView.fpsColor(d.maxFps));
         }
         graph.setHistory(d.history);
 
-        setMetric(cpuTemp, d.cpuTempC > 0 ? Math.round(d.cpuTempC) + "\u00b0" : "\u2014",
-                d.cpuTempC > 0 ? PerfOverlayView.heat((d.cpuTempC - 32f) / 55f) : 0x55FFFFFF);
+        setMetric(cpuTemp, d.cpuTempC > 0f ? Math.round(d.cpuTempC) + "\u00b0" : "\u2014",
+                d.cpuTempC > 0f ? PerfOverlayView.heat((d.cpuTempC - 32f) / 55f) : 0x55FFFFFF);
         setMetric(cpuLoad, d.cpuUsageKnown ? d.cpuUsage + "%" : "\u2014",
                 d.cpuUsageKnown ? PerfOverlayView.heat(d.cpuUsage / 100f) : 0x55FFFFFF);
         setMetric(cpuClock, PerfOverlayView.fmtHz(d.cpuHz),
                 d.cpuHz > 0 ? PerfOverlayView.heat(d.cpuMaxHz > 0
                         ? d.cpuHz / (float) d.cpuMaxHz : 0f) : 0x55FFFFFF);
 
-        setMetric(gpuTemp, d.gpuTempC > 0 ? Math.round(d.gpuTempC) + "\u00b0" : "\u2014",
-                d.gpuTempC > 0 ? PerfOverlayView.heat((d.gpuTempC - 32f) / 55f) : 0x55FFFFFF);
+        setMetric(gpuTemp, d.gpuTempC > 0f ? Math.round(d.gpuTempC) + "\u00b0" : "\u2014",
+                d.gpuTempC > 0f ? PerfOverlayView.heat((d.gpuTempC - 32f) / 55f) : 0x55FFFFFF);
         setMetric(gpuLoad, d.gpuUsageKnown ? d.gpuUsage + "%" : "\u2014",
                 d.gpuUsageKnown ? PerfOverlayView.heat(d.gpuUsage / 100f) : 0x55FFFFFF);
         setMetric(gpuClock, PerfOverlayView.fmtHz(d.gpuHz),
                 d.gpuHz > 0 ? PerfOverlayView.heat(d.gpuMaxHz > 0
                         ? d.gpuHz / (float) d.gpuMaxHz : 0f) : 0x55FFFFFF);
 
-        power.setText(String.format(Locale.US, "%.1f W", d.powerW));
-        power.setTextColor(PerfOverlayView.heat(d.powerW / 9f));
-        peakPower.setText(String.format(Locale.US, "%.1f W", d.peakPowerW));
-        peakPower.setTextColor(PerfOverlayView.heat(d.peakPowerW / 9f));
+        boolean powerKnown = d.powerW > 0f;
+        power.setText(powerKnown ? String.format(Locale.US, "%.1f W", d.powerW) : "\u2014");
+        power.setTextColor(powerKnown ? PerfOverlayView.powerHeat(d.powerW) : MUTED);
+        boolean peakKnown = d.peakPowerW > 0f;
+        peakPower.setText(peakKnown
+                ? String.format(Locale.US, "%.1f W", d.peakPowerW) : "\u2014");
+        peakPower.setTextColor(peakKnown
+                ? PerfOverlayView.powerHeat(d.peakPowerW) : MUTED);
 
-        throttle.setText(Loc.s(getContext(), d.throttle));
+        throttle.setText(Loc.s(c, d.throttle == null ? "NONE" : d.throttle));
         if ("NONE".equals(d.throttle)) throttle.setTextColor(StatusColors.OK);
         else if ("THERMAL".equals(d.throttle)) throttle.setTextColor(0xFFFF5C6C);
         else throttle.setTextColor(StatusColors.WARN);
+        if (d.fanPercent >= 0) {
+            String mode = d.fanModeLabel == null ? "" : d.fanModeLabel;
+            fan.setText(mode.isEmpty() ? d.fanPercent + "%"
+                    : d.fanPercent + "%  " + mode);
+            fan.setTextColor(PerfOverlayView.heat(d.fanPercent / 100f));
+        } else {
+            fan.setText("\u2014");
+            fan.setTextColor(MUTED);
+        }
 
         runtime.setText(formatDuration(d.runtimeMs));
         runtime.setTextColor(0xD9FFFFFF);
 
-        String batteryText = String.format(Locale.US,
-                Loc.s(getContext(), "Used %.1f%%"), d.batteryUsedPct);
-        if (d.batteryUsedMah > 0) {
-            batteryText += String.format(Locale.US,
-                    Loc.s(getContext(), " · %.0f mAh"), d.batteryUsedMah);
+        boolean batteryKnown = d.battery >= 0 && d.batteryStart >= 0;
+        if (batteryKnown) {
+            String batteryText = String.format(Locale.US,
+                    Loc.s(c, "Used %.1f%%"), d.batteryUsedPct);
+            if (d.batteryUsedMah > 0) {
+                batteryText += String.format(Locale.US,
+                        Loc.s(c, " \u00b7 %.0f mAh"), d.batteryUsedMah);
+            }
+            batteryUsed.setText(batteryText);
+            batteryUsed.setTextColor(PerfOverlayView.heat(
+                    Math.min(1f, d.batteryUsedPct / 18f)));
+        } else {
+            batteryUsed.setText("\u2014");
+            batteryUsed.setTextColor(MUTED);
         }
-        batteryUsed.setText(batteryText);
-        batteryUsed.setTextColor(PerfOverlayView.heat(Math.min(1f, d.batteryUsedPct / 18f)));
         batteryStartView.setText(d.battery >= 0 ? d.battery + "%" : "\u2014");
         batteryStartView.setTextColor(d.battery >= 0
                 ? PerfOverlayView.batteryColor(d.battery) : 0x55FFFFFF);
 
         appRam.setText(fmtBytes(d.appRamKb * 1024L));
-        appRam.setTextColor(0xE6FFFFFF);
-        long usedKb = Math.max(0, d.memTotalKb - d.memAvailKb);
-        systemRam.setText(d.memPercent + "%  " + fmtBytes(usedKb * 1024L)
-                + " / " + fmtBytes(d.memTotalKb * 1024L));
-        systemRam.setTextColor(PerfOverlayView.heat(d.memPercent / 100f));
+        appRam.setTextColor(d.appRamKb > 0 ? 0xE6FFFFFF : MUTED);
+        if (d.memTotalKb > 0) {
+            long usedKb = Math.max(0, d.memTotalKb - d.memAvailKb);
+            systemRam.setText(d.memPercent + "%  " + fmtBytes(usedKb * 1024L)
+                    + " / " + fmtBytes(d.memTotalKb * 1024L));
+            systemRam.setTextColor(PerfOverlayView.heat(d.memPercent / 100f));
+        } else {
+            systemRam.setText("\u2014");
+            systemRam.setTextColor(MUTED);
+        }
     }
 
-    private TextView fpsChip(LinearLayout parent, String name) {
+    private TextView fpsChip(ViewGroup parent, String name) {
         TextView t = text(Loc.s(getContext(), name + " \u2014"), 9.5f, MUTED, true);
         t.setPadding(dp(7), dp(3), dp(7), dp(3));
         t.setBackground(Ui.rounded(0x18FFFFFF, dp(8)));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(4);
-        parent.addView(t, lp);
+        parent.addView(t);
         return t;
     }
 
@@ -282,7 +490,7 @@ final class PerfDetailView extends FrameLayout {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(9), dp(12), dp(9));
         card.setBackground(Ui.rounded(0x14FFFFFF, dp(12), 0x1FFFFFFF, dp(1)));
-        TextView title = text(name, 9f, accent, false);
+        TextView title = text(Loc.s(getContext(), name), 9f, accent, false);
         title.setLetterSpacing(0.12f);
         title.setTypeface(Fonts.uiMedium());
         card.addView(title);
@@ -310,7 +518,7 @@ final class PerfDetailView extends FrameLayout {
         LinearLayout cell = new LinearLayout(getContext());
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setPadding(0, dp(3), dp(16), dp(3));
-        TextView name = text(label, 10f, MUTED, false);
+        TextView name = text(Loc.s(getContext(), label), 10f, MUTED, false);
         cell.addView(name);
         TextView value = text("\u2014", 15f, TEXT, true);
         value.setPadding(0, dp(1), 0, 0);
@@ -321,7 +529,7 @@ final class PerfDetailView extends FrameLayout {
     }
 
     private void addSection(LinearLayout parent, String title) {
-        TextView t = text(title, 9f, 0x66FFFFFF, false);
+        TextView t = text(Loc.s(getContext(), title), 9f, 0x66FFFFFF, false);
         t.setLetterSpacing(0.14f);
         t.setTypeface(Fonts.uiMedium());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -380,6 +588,9 @@ final class PerfDetailView extends FrameLayout {
         private final RectF box = new RectF();
         private final float density;
         private int[] values = new int[0];
+        private LinearGradient fillGradient;
+        private int fillGradientColor;
+        private float fillGradientH;
 
         FrameGraph(Context c) {
             super(c);
@@ -395,6 +606,25 @@ final class PerfDetailView extends FrameLayout {
 
         void setHistory(int[] history) {
             values = history == null ? new int[0] : history;
+            int count = Math.min(values.length, MAX_POINTS);
+            if (count == 0) {
+                setContentDescription(Loc.s(getContext(), "FPS GRAPH"));
+            } else {
+                long sum = 0;
+                int min = Integer.MAX_VALUE;
+                int max = 0;
+                int from = values.length - count;
+                for (int i = from; i < values.length; i++) {
+                    int v = values[i];
+                    sum += v;
+                    min = Math.min(min, v);
+                    max = Math.max(max, v);
+                }
+                setContentDescription(Loc.s(getContext(), "FPS GRAPH") + "  " + Loc.s(getContext(), "AVG ")
+                        + " " + Math.round(sum / (float) count) + "  "
+                        + Loc.s(getContext(), "MIN ").trim() + " " + min + "  "
+                        + Loc.s(getContext(), "MAX ").trim() + " " + max);
+            }
             invalidate();
         }
 
@@ -412,19 +642,21 @@ final class PerfDetailView extends FrameLayout {
                 float y = h * i / 5f;
                 canvas.drawLine(dp(6), y, w - dp(6), y, grid);
             }
-            if (values.length < 2) return;
-
+            int count = Math.min(values.length, MAX_POINTS);
+            if (count < 2) return;
+            int from = values.length - count;
             int max = 60;
-            for (int v : values) max = Math.max(max, v);
+            for (int i = from; i < values.length; i++) max = Math.max(max, values[i]);
             max = Math.max(30, Math.min(240, max));
             int last = values[values.length - 1];
             int color = PerfOverlayView.fpsColor(last);
-            float step = w / (values.length - 1f);
+            float step = w / (count - 1f);
             path.reset();
             fillPath.reset();
-            for (int i = 0; i < values.length; i++) {
+            for (int i = 0; i < count; i++) {
                 float x = i * step;
-                float y = h - Math.min(values[i], max) / (float) max * (h - dp(8)) - dp(4);
+                float y = h - Math.min(values[from + i], max) / (float) max
+                        * (h - dp(8)) - dp(4);
                 if (i == 0) {
                     path.moveTo(x, y);
                     fillPath.moveTo(x, h);
@@ -436,10 +668,16 @@ final class PerfDetailView extends FrameLayout {
             }
             fillPath.lineTo(w, h);
             fillPath.close();
-            fill.setShader(new LinearGradient(0, 0, 0, h,
-                    (color & 0x00FFFFFF) | 0x55000000,
-                    (color & 0x00FFFFFF) | 0x05000000,
-                    Shader.TileMode.CLAMP));
+            if (fillGradient == null || fillGradientColor != color
+                    || fillGradientH != h) {
+                fillGradient = new LinearGradient(0, 0, 0, h,
+                        (color & 0x00FFFFFF) | 0x55000000,
+                        (color & 0x00FFFFFF) | 0x05000000,
+                        Shader.TileMode.CLAMP);
+                fillGradientColor = color;
+                fillGradientH = h;
+            }
+            fill.setShader(fillGradient);
             canvas.drawPath(fillPath, fill);
             fill.setShader(null);
             line.setColor(color);
@@ -452,10 +690,10 @@ final class PerfDetailView extends FrameLayout {
             return v * density;
         }
     }
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) Haptics.tick(this);
         return super.dispatchTouchEvent(event);
     }
-
 }

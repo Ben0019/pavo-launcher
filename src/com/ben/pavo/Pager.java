@@ -595,6 +595,22 @@ final class Pager extends ViewGroup {
         super.onDetachedFromWindow();
     }
 
+    /** Stop any settle animation on a touch-down and land on the nearest page. */
+    private void settleForTouch() {
+        boolean settling = !scroller.isFinished() || dragAnimator != null;
+        if (!scroller.isFinished()) scroller.abortAnimation();
+        if (dragAnimator != null) {
+            ValueAnimator old = dragAnimator;
+            dragAnimator = null;
+            old.cancel();
+        }
+        if (settling && getChildCount() > 0 && pageWidth > 0) {
+            int page = Math.max(0, Math.min(getChildCount() - 1, currentPage()));
+            scrollTo(page * pageWidth, 0);
+            notifyPage();
+        }
+    }
+
     @Override
     public boolean onInterceptTouchEvent(MotionEvent e) {
         if (locked) return false;
@@ -605,10 +621,8 @@ final class Pager extends ViewGroup {
                 lastX = downX;
                 axisLock = 0;
                 verticalSuppress = false;
+                settleForTouch();
                 gestureStartPage = currentPage();
-                // A new touch always stops a settling page animation. Otherwise
-                // a down-swipe could make the previous page fling continue.
-                scroller.abortAnimation();
                 if (vt != null) {
                     vt.recycle();
                     vt = null;
@@ -662,8 +676,8 @@ final class Pager extends ViewGroup {
                 lastX = downX;
                 axisLock = 0;
                 verticalSuppress = false;
+                settleForTouch();
                 gestureStartPage = currentPage();
-                scroller.abortAnimation();
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 float x = e.getX();

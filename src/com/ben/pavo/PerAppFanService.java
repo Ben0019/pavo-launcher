@@ -11,7 +11,6 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.SystemClock;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -21,21 +20,21 @@ public final class PerAppFanService extends Service {
     static final String ACTION_STOP = "com.ben.pavo.fanperapp.STOP";
     static final String ACTION_REFRESH = "com.ben.pavo.fanperapp.REFRESH";
     private static final String CHANNEL = "aurora_per_app_fan";
-    private static final int NOTIFICATION_ID = 0x46414E50; // "FANP"
-    private static final long POLL_MS = 1200L;
+    private static final int NOTIFICATION_ID = ServiceNotifications.PER_FAN;
+    private static final long POLL_MS = 900L;
 
     private static volatile boolean running;
     private static volatile boolean tunerVisible;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private volatile boolean destroyed;
     private boolean tickInFlight;
     private boolean nodesPrepared;
     private boolean lastApplyOk;
+    private boolean lastWasManaged;
     private String lastKey = "";
-    private int lastCurveDuty = -1;
-    private final FanCurveController curveController = new FanCurveController();
-    private final FanTempGuard tempGuard = new FanTempGuard();
+    private final FanLoop loop = new FanLoop();
     private String lastNotificationText = "";
     private FanProfileStore store;
     private Prefs prefs;
@@ -51,6 +50,7 @@ public final class PerAppFanService extends Service {
     static void start(Context context) {
         if (context == null) return;
         if (!new Prefs(context).fanControlEnabled()) return;
+        FanControl.cancelPendingRelease();
         try {
             Intent intent = new Intent(context, PerAppFanService.class);
             ServiceNotifications.start(context, intent);
@@ -78,6 +78,7 @@ public final class PerAppFanService extends Service {
     static void refresh(Context context) {
         if (context == null) return;
         if (!new Prefs(context).fanControlEnabled()) return;
+        FanControl.cancelPendingRelease();
         Intent intent = new Intent(context, PerAppFanService.class);
         intent.setAction(ACTION_REFRESH);
         try {
@@ -90,6 +91,7 @@ public final class PerAppFanService extends Service {
     public void onCreate() {
         super.onCreate();
         running = true;
+        destroyed = false;
         store = new FanProfileStore(this);
         prefs = new Prefs(this);
         createChannel();
@@ -97,12 +99,18 @@ public final class PerAppFanService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        boolean needsFg = ServiceNotifications.needsForeground(intent);
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            if (needsFg) {
+                startForeground(NOTIFICATION_ID, notification("Fan control is off"));
+                ServiceNotifications.hideLater(this, NOTIFICATION_ID);
+            }
             stopAndRestoreGlobal();
             return START_NOT_STICKY;
         }
-        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()) {
-            if (ServiceNotifications.needsForeground(intent)) {
+        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()
+                || !FanControl.hasFan(this)) {
+            if (needsFg) {
                 startForeground(NOTIFICATION_ID, notification("Fan control is off"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
@@ -110,27 +118,19 @@ public final class PerAppFanService extends Service {
             return START_NOT_STICKY;
         }
         if (!store.hasOverrides()) {
-            if (ServiceNotifications.needsForeground(intent)) {
+            if (needsFg) {
                 startForeground(NOTIFICATION_ID, notification("Global fan profile"));
                 ServiceNotifications.hideLater(this, NOTIFICATION_ID);
             }
-            // Root writes block on a binder call: never on the main thread.
             stopAndRestoreGlobal();
             return START_NOT_STICKY;
         }
-        if (ServiceNotifications.needsForeground(intent)) {
+        if (needsFg) {
             startForeground(NOTIFICATION_ID, notification("Watching foreground apps"));
             ServiceNotifications.hideLater(this, NOTIFICATION_ID);
         }
-        FanWatchdog.arm(this);
-        if (intent != null && ACTION_REFRESH.equals(intent.getAction())) {
-            lastKey = "";
-            lastCurveDuty = -1;
-        }
-        // Keep the loop scheduled even while Fan Control is open. processOnce()
-        // still beats the watchdog while tunerVisible and skips applying a new
-        // profile, so leaving the screen open can no longer starve the watchdog
-        // and make it hand the fan back to the firmware after 20 s.
+        // Keep the loop scheduled even while Fan Control is open; the watcher
+        // keeps applying the foreground profile there too.
         schedule(0L);
         return START_STICKY;
     }
@@ -138,12 +138,12 @@ public final class PerAppFanService extends Service {
     @Override
     public void onDestroy() {
         running = false;
-        if (!FanEngine.isRunning() && !FanCurveService.isActive()
-                && !new Prefs(this).autoPerfEnabled()) {
-            FanWatchdog.disarm(this);
-        }
+        destroyed = true;
+        FanControl.resetControlTemp();
+        loop.stop(this);
         main.removeCallbacksAndMessages(null);
         io.shutdownNow();
+        FanControl.scheduleReleaseFromLoop(getApplicationContext(), 0L);
         super.onDestroy();
     }
 
@@ -160,38 +160,53 @@ public final class PerAppFanService extends Service {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            if (tickInFlight || !running) return;
+            if (tickInFlight || !running || destroyed) return;
             tickInFlight = true;
-            io.execute(new Runnable() {
-                @Override
-                public void run() {
-                    boolean stop = processOnce();
-                    main.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            tickInFlight = false;
-                            if (!running) return;
-                            if (stop) stopSelf();
-                            else schedule(POLL_MS);
+            try {
+                io.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean stop;
+                        try {
+                            stop = processOnce();
+                        } catch (Throwable ignored) {
+                            stop = false;
                         }
-                    });
-                }
-            });
+                        final boolean shouldStop = stop;
+                        main.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                tickInFlight = false;
+                                if (!running || destroyed) return;
+                                if (shouldStop) {
+                                    stopAndRestoreGlobal();
+                                } else {
+                                    schedule(POLL_MS);
+                                }
+                            }
+                        });
+                    }
+                });
+            } catch (Throwable ignored) {
+                tickInFlight = false;
+            }
         }
     };
 
     /** @return true when the service should stop. */
     private boolean processOnce() {
-        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()) return true;
-        FanWatchdog.beat(this);
-        if (!store.hasOverrides()) {
-            applyGlobalOnce();
-            return true;
-        }
-        if (tunerVisible) return false;
+        if (destroyed || !running) return true;
+        if (!prefs.fanControlEnabled() || prefs.autoPerfEnabled()
+                || !FanControl.hasFan(this)) return true;
+        if (!store.hasOverrides()) return true;
         if (ExternalTuner.ownsFan(this)) {
-            // Re-apply in full once the game hands the fan back.
+            if (loop.isStarted()) {
+                loop.stop(this);
+                FanWatchdog.disarm(this);
+            }
             lastKey = "";
+            lastApplyOk = false;
+            lastWasManaged = false;
             return false;
         }
 
@@ -201,13 +216,13 @@ public final class PerAppFanService extends Service {
         FanProfile profile = appOverride ? override : FanProfile.fromPrefs(prefs);
         if (profile == null) return false;
 
-        String key = (pkg == null ? "global" : pkg) + "|" + profile.encode();
-        boolean ok = applyFanProfile(profile, key);
+        String key = (appOverride ? "app" : "global") + "|" + profile.encode();
+        boolean ok = applyProfile(profile, key, appOverride);
         if (ok) notifyState(appOverride ? appLabel(pkg) : "Global fan profile");
         return false;
     }
 
-    private boolean applyFanProfile(FanProfile profile, String key) {
+    private boolean applyProfile(FanProfile profile, String key, boolean perApp) {
         if (profile == null) return false;
         if (!nodesPrepared) {
             if (!PerfTuner.prepare()) return false;
@@ -216,70 +231,71 @@ public final class PerAppFanService extends Service {
             return false;
         }
 
-        String activeCurve = FanCurve.managedCurve(prefs, profile.mode);
+        String activeCurve = FanCurve.managedCurve(prefs, profile, perApp);
         boolean high = profile.mode == PerfTuner.FAN_HIGH;
         boolean hold = profile.mode == FanProfile.MODE_HOLD;
-        // Managed curves include HIGH, HOLD, CUSTOM, edited STOCK and the
-        // low-noise presets. Untouched STOCK stays system-owned.
         if (activeCurve != null) {
             if (!key.equals(lastKey)) {
                 lastKey = key;
-                lastCurveDuty = -1;
-                curveController.reset();
+                loop.begin(this);
             }
-            // Raw junction sensors, like the other fan loops, so a per-app
-            // profile follows the same temperature the global curve does.
-            float[] temps = PerfTuner.readTemperaturesRaw();
-            float temp = FanCurve.sourceTemp(temps[0], temps[1], prefs.fanTempSource());
-            temp = tempGuard.resolve(temp);
-            curveController.setResponse(prefs.fanResponse());
-            int duty = high ? 100 : curveController.next(activeCurve, temp,
-                    SystemClock.uptimeMillis(), false, hold);
-            // Same write path as the global loops: the vendor provider holds a
-            // steady duty without the audible mode-switch ramp.
-            if (duty >= 0) {
-                if (!VendorFan.setPercent(duty)) PerfTuner.setFanManual(duty);
-                lastCurveDuty = duty;
-            } else if (PerfTuner.fanManualDrifted(this, curveController.applied())) {
-                if (!VendorFan.setPercent(curveController.applied())) {
-                    PerfTuner.setFanManual(curveController.applied());
-                }
-            }
+            loop.step(this, prefs, activeCurve, high, hold);
+            lastWasManaged = true;
             lastApplyOk = true;
             return true;
         }
 
-        if (!key.equals(lastKey) || !lastApplyOk
-                || PerfTuner.fanMode(this) != profile.mode) {
+        // Static/firmware profile (untouched STOCK, OFF, LOW, MANUAL).
+        if (loop.isStarted() || lastWasManaged) {
+            loop.stop(this);
+            FanWatchdog.disarm(this);
+            lastWasManaged = false;
+        }
+        if (!key.equals(lastKey) || !lastApplyOk) {
             if (profile.mode == PerfTuner.FAN_SMART) {
-                // STOCK: hand the fan back to the system.
                 PerfTuner.releaseFanToFirmware(this);
+                prefs.setFanPavoTouched(false);
+            } else if (profile.mode == PerfTuner.FAN_OFF) {
+                PerfTuner.setFanOff(this);
+                prefs.setFanPavoTouched(true);
+            } else if (profile.mode == PerfTuner.FAN_LOW) {
+                PerfTuner.setFanMode(this, PerfTuner.FAN_LOW);
+                prefs.setFanPavoTouched(true);
             } else if (profile.mode == PerfTuner.FAN_MANUAL) {
-                PerfTuner.setFanManual(profile.manualPct);
+                if (!VendorFan.setPercent(profile.manualPct)) {
+                    PerfTuner.setFanManual(profile.manualPct);
+                }
+                prefs.setFanPavoTouched(true);
             } else {
                 PerfTuner.setFanMode(this, profile.mode);
+                prefs.setFanPavoTouched(true);
             }
             lastKey = key;
-            lastCurveDuty = -1;
             lastApplyOk = true;
         }
         return true;
     }
 
-    private void applyGlobalOnce() {
-        FanProfile global = FanProfile.fromPrefs(prefs);
-        applyFanProfile(global, "global|" + global.encode());
-    }
-
     private void stopAndRestoreGlobal() {
+        running = false;
+        loop.stop(this);
         io.execute(new Runnable() {
             @Override
             public void run() {
-                applyGlobalOnce();
+                if (destroyed) return;
+                if (prefs.fanControlEnabled() && !prefs.autoPerfEnabled()
+                        && !ExternalTuner.ownsFan(PerAppFanService.this)
+                        && !store.hasOverrides()) {
+                    FanControl.reconcile(PerAppFanService.this);
+                }
                 main.post(new Runnable() {
                     @Override
                     public void run() {
-                        stopSelf();
+                        try {
+                            stopForeground(true);
+                        } catch (Throwable ignored) {
+                        }
+                        if (!destroyed) stopSelf();
                     }
                 });
             }
@@ -287,20 +303,9 @@ public final class PerAppFanService extends Service {
     }
 
     private String foregroundPackage() {
-        String cached = ForegroundApp.read(this);
         ForegroundApp.request(this);
-        return normalize(cached);
-    }
-
-    private String normalize(String pkg) {
-        if (pkg == null || pkg.isEmpty()) return null;
-        if (pkg.equals(getPackageName())) return null;
-        if (pkg.equals("com.android.systemui")) return null;
-        if (pkg.equals("com.odin.gameassistant")) return null;
-        if (pkg.equals("com.android.launcher3")) return null;
-        if (pkg.equals("com.odin.odinlauncher")) return null;
-        if (pkg.equals("android")) return null;
-        return pkg;
+        String cached = ForegroundApp.read(this);
+        return FanProfile.normalizeForegroundPackage(this, cached);
     }
 
     private String appLabel(String pkg) {
@@ -317,7 +322,6 @@ public final class PerAppFanService extends Service {
     private void notifyState(String text) {
         if (text.equals(lastNotificationText)) return;
         lastNotificationText = text;
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         ServiceNotifications.update(this, NOTIFICATION_ID, notification(text));
     }
 
@@ -344,8 +348,9 @@ public final class PerAppFanService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel channel = new NotificationChannel(CHANNEL,
-                "Per-app fan", NotificationManager.IMPORTANCE_MIN);
-        channel.setDescription("Applies each app's fan profile when it comes forward");
+                Loc.s(this, "Per-app fan"), NotificationManager.IMPORTANCE_MIN);
+        channel.setDescription(Loc.s(this,
+                "Applies each app's fan profile when it comes forward"));
         channel.setShowBadge(false);
         channel.setSound(null, null);
         nm.createNotificationChannel(channel);

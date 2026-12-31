@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
@@ -14,10 +15,12 @@ import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.InputDevice;
@@ -26,6 +29,9 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.WindowMetrics;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -40,8 +46,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 /**
  * Floating left-edge app drawer. It slides in from the left, can show one or two
@@ -77,19 +88,50 @@ final class AppDrawerOverlayView extends FrameLayout {
     private static final String SCREEN_RECORDER_PKG = "com.ben.pavo.screenrecorder";
     private static final String FTP_PKG = "com.ben.pavo.ftp";
 
+    /** Cached built-in entries keyed by icon size, accent, locale and profile. */
+    private static final Object BUILTIN_CACHE_LOCK = new Object();
+    private static String builtinCacheKey;
+    private static List<Apps.Entry> builtinCache;
+
     private final Context context;
     private final Prefs prefs;
     private final Store store;
-    private final IconPack.Resolver iconPack;
+    private IconPack.Resolver iconPack;
     private final List<Apps.Entry> allApps = new ArrayList<>();
     private final List<Apps.Entry> shownApps = new ArrayList<>();
     private final List<Apps.Entry> favorites = new ArrayList<>();
+    private final Map<String, String> labelCache = new HashMap<>();
+    private final Map<String, String> searchCache = new HashMap<>();
+    private String searchLocaleTag;
     private final Listener listener;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "aurora-drawer-load");
+            t.setDaemon(true);
+            return t;
+        }
+    });
     private boolean packageReceiverRegistered;
+    private int loadGeneration;
+    private boolean loading = true;
+    private boolean destroyed;
+    private final Runnable packageReloadRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed || closing) return;
+            Apps.invalidateCache();
+            IconPack.invalidate();
+            loadAppsAsync();
+        }
+    };
     private final BroadcastReceiver packageReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context c, Intent intent) {
-            refreshApps();
+            if (destroyed || closing) return;
+            ui.removeCallbacks(packageReloadRunnable);
+            ui.postDelayed(packageReloadRunnable, 350L);
         }
     };
 
@@ -98,10 +140,10 @@ final class AppDrawerOverlayView extends FrameLayout {
     private ListView list;
     private EditText search;
     private TextView emptyView;
-    private TextView columnsButton;
-    private TextView favoritesLabel;
+    private ImageView searchButton;
+    private TextView closeButton;
+    private TextView styleHint;
     private LinearLayout favoritesBox;
-    private TextView allAppsLabel;
     private LinearLayout appMenuPanel;
     private FrameLayout appMenuOverlay;
     private LinearLayout stylePanel;
@@ -133,69 +175,106 @@ final class AppDrawerOverlayView extends FrameLayout {
     private int screenW;
     private int screenH;
     private int edgePad;
+    private int insetLeft;
+    private int insetTop;
+    private int insetRight;
+    private int insetBottom;
+    private int availWidth;
     private int iconPx;
-    private float labelSp = 14f;
     private String query = "";
     private boolean closing;
+    private boolean dismissNotified;
     private boolean controllerALongFired;
     private final Runnable controllerALongPress = new Runnable() {
         @Override public void run() {
-            if (closing) return;
+            if (closing || destroyed) return;
             controllerALongFired = true;
             Haptics.longPress(AppDrawerOverlayView.this);
             if (isStyleVisible() || appMenuVisible()) return;
             ensureControllerSelection();
-            List<Apps.Entry> entries = controllerEntries();
-            int pos = indexOfKey(entries, selectedKey);
-            if (pos >= 0) showAppMenu(entries.get(pos));
+            int pos = indexOfControllerKey(selectedKey);
+            if (pos >= 0) showAppMenu(controllerEntryAt(pos));
         }
     };
     private boolean searchOpen;
     private ValueAnimator widthAnim;
     private boolean controllerSelection;
+    private boolean controllerSelectionPending;
     private boolean mapperMode;
+    private boolean rawDispatchManaged = true;
     private String selectedKey;
     private long lastControllerHapticAt;
     private float navStickX, navStickY, navFastY;
     private int navStickAxis, navStickDir = -1, navStickHeld = -1;
     private int navFastDir = -1;
-    private int navHoldDir = -1;
     private long navHoldStartedAt;
+    private int navHoldDir = -1;
     private boolean drawerShortcutDown;
     private boolean drawerShortcutLongFired;
     private long ignoreShortcutUntil;
     private final Runnable drawerShortcutLongPress = new Runnable() {
         @Override
         public void run() {
-            if (!drawerShortcutDown) return;
+            if (!drawerShortcutDown || closing) return;
             drawerShortcutLongFired = true;
             Haptics.longPress(AppDrawerOverlayView.this);
             showStyleOverlay();
+        }
+    };
+    private final Runnable showKeyboardRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (closing || destroyed || search == null || !search.hasFocus()) return;
+            InputMethodManager imm = (InputMethodManager) context.getSystemService(
+                    Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(search, InputMethodManager.SHOW_IMPLICIT);
+        }
+    };
+    private final Runnable searchFocusFallback = new Runnable() {
+        @Override
+        public void run() {
+            if (closing || destroyed || !searchOpen || search == null) return;
+            if (!search.hasFocus() && search.getVisibility() == View.VISIBLE) {
+                search.requestFocus();
+                showKeyboard();
+            }
+        }
+    };
+    private final Runnable dismissFallback = new Runnable() {
+        @Override
+        public void run() {
+            if (closing) notifyDismiss();
+        }
+    };
+    private final Runnable iconSizeReloadRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!destroyed && !closing) loadAppsAsync();
         }
     };
 
     private final Runnable navStickRepeat = new Runnable() {
         @Override
         public void run() {
-            if (!mapperMode || navStickHeld < 0) return;
+            if (!mapperMode || navStickHeld < 0 || closing || rawControllerReady()) return;
             boolean submenu = isSubmenuVisible();
             int steps = submenu ? 1 : navRepeatSteps();
             long delay = submenu ? 70L : navRepeatDelay();
             int dx = navStickHeld == 0 ? -1 : navStickHeld == 1 ? 1 : 0;
             int dy = navStickHeld == 2 ? -1 : navStickHeld == 3 ? 1 : 0;
             onControllerDirection(dx, dy, steps);
-            postDelayed(this, delay);
+            ui.postDelayed(this, delay);
         }
     };
 
     private final Runnable navFastRepeat = new Runnable() {
         @Override
         public void run() {
-            if (!mapperMode || navFastDir < 0) return;
+            if (!mapperMode || navFastDir < 0 || closing || rawControllerReady()) return;
             int dy = navFastDir == 2 ? -1 : 1;
             int steps = Math.abs(navFastY) > 0.60f ? 2 : 1;
-            onControllerDirection(0, dy, steps);
-            postDelayed(this, 28L);
+            onControllerScroll(dy, steps);
+            ui.postDelayed(this, 28L);
         }
     };
     private Apps.Entry draggingEntry;
@@ -209,31 +288,25 @@ final class AppDrawerOverlayView extends FrameLayout {
         this.listener = listener;
         this.prefs = new Prefs(c);
         ThemeColors.initialize(c);
+        Loc.applyLocale(c);
         this.store = new Store(c, prefs);
         store.load();
-        this.iconPack = IconPack.resolver(c, prefs.iconPack(), Ui.dp(c, 96));
-        allApps.addAll(builtinEntries(Ui.dp(c, 56)));
-        allApps.addAll(Apps.query(c));
-        Apps.loadIcons(c, allApps, Ui.dp(c, 56));
-        loadFavorites();
 
-        screenW = getResources().getDisplayMetrics().widthPixels;
-        screenH = getResources().getDisplayMetrics().heightPixels;
+        setLayoutDirection(View.LAYOUT_DIRECTION_LOCALE);
         edgePad = Ui.dp(c, 10);
         columns = Math.max(1, Math.min(2, prefs.drawerOverlayColumns()));
+        iconPx = Ui.dp(c, prefs.drawerOverlayIconDp());
+        updateScreenBounds();
         recomputeWidths();
 
         setFocusableInTouchMode(true);
         setClickable(true);
-        setOnKeyListener(new OnKeyListener() {
+        setOnApplyWindowInsetsListener(new OnApplyWindowInsetsListener() {
             @Override
-            public boolean onKey(View v, int keyCode, KeyEvent event) {
-                if (keyCode == KeyEvent.KEYCODE_BACK
-                        && event.getAction() == KeyEvent.ACTION_UP) {
-                    dismissAnimated();
-                    return true;
-                }
-                return false;
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                readInsets(insets);
+                applyCardBounds();
+                return insets;
             }
         });
 
@@ -262,8 +335,9 @@ final class AppDrawerOverlayView extends FrameLayout {
         LinearLayout header = new LinearLayout(c);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setMinimumHeight(Ui.dp(c, 48));
         header.setLongClickable(true);
-        View.OnLongClickListener styleLongPress = new View.OnLongClickListener() {
+        final View.OnLongClickListener styleLongPress = new View.OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
                 Haptics.longPress(v);
@@ -273,24 +347,13 @@ final class AppDrawerOverlayView extends FrameLayout {
         };
         header.setOnLongClickListener(styleLongPress);
 
-        TextView title = new LTextView(c);
-        title.setText("APPS");
-        title.setTextColor(accent());
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        title.setLetterSpacing(0.16f);
-        title.setTypeface(Fonts.uiMedium());
-        title.setLongClickable(true);
-        title.setOnLongClickListener(styleLongPress);
-        title.setContentDescription("Hold for drawer style controls");
-        header.addView(title, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        ImageView searchButton = new ImageView(c);
+        searchButton = new ImageView(c);
         searchButton.setImageResource(R.drawable.ic_search);
         searchButton.setColorFilter(0xCCFFFFFF);
         searchButton.setPadding(Ui.dp(c, 5), Ui.dp(c, 5),
                 Ui.dp(c, 5), Ui.dp(c, 5));
-        searchButton.setContentDescription(Loc.t(c, "Search apps"));
+        searchButton.setContentDescription(Loc.s(c, "Search apps"));
+        searchButton.setFocusable(true);
         searchButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -299,79 +362,41 @@ final class AppDrawerOverlayView extends FrameLayout {
             }
         });
         searchButton.setOnLongClickListener(styleLongPress);
-        LinearLayout.LayoutParams searchButtonLp = new LinearLayout.LayoutParams(
-                Ui.dp(c, 32), Ui.dp(c, 32));
-        searchButtonLp.rightMargin = Ui.dp(c, 4);
-        header.addView(searchButton, searchButtonLp);
+        header.addView(searchButton, new LinearLayout.LayoutParams(
+                Ui.dp(c, 32), Ui.dp(c, 32)));
 
-        TextView styleGrip = new LTextView(c);
-        styleGrip.setText("\u283F");
-        styleGrip.setTextColor(0x88FFFFFF);
-        styleGrip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        styleGrip.setGravity(Gravity.CENTER);
-        styleGrip.setPadding(Ui.dp(c, 6), 0, Ui.dp(c, 6), 0);
-        styleGrip.setContentDescription("Drawer style: transparency and size");
-        styleGrip.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                Haptics.click(v);
-                showStyleOverlay();
-            }
-        });
-        styleGrip.setOnLongClickListener(styleLongPress);
-        header.addView(styleGrip);
+        View headerSpace = new Space(c);
+        header.addView(headerSpace, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        columnsButton = new LTextView(c);
-        columnsButton.setTextColor(0xE6FFFFFF);
-        columnsButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
-        columnsButton.setGravity(Gravity.CENTER);
-        columnsButton.setPadding(Ui.dp(c, 8), Ui.dp(c, 5),
-                Ui.dp(c, 8), Ui.dp(c, 5));
-        columnsButton.setBackground(Ui.rounded(0x22FFFFFF, Ui.dpf(c, 10),
-                0x33FFFFFF, Ui.dpf(c, 1)));
-        columnsButton.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                Haptics.click(v);
-                toggleColumns();
-            }
-        });
-        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        colLp.rightMargin = Ui.dp(c, 6);
-        header.addView(columnsButton, colLp);
-
-        TextView close = new LTextView(c);
-        close.setText("\u00d7");
-        close.setTextColor(0xCCFFFFFF);
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
-        close.setGravity(Gravity.CENTER);
-        close.setIncludeFontPadding(false);
-        close.setContentDescription("Close app drawer");
-        close.setPadding(Ui.dp(c, 7), 0, Ui.dp(c, 7), 0);
-        close.setOnClickListener(new OnClickListener() {
+        closeButton = new LTextView(c);
+        closeButton.setText("\u00d7");
+        closeButton.setTextColor(0xE6FFFFFF);
+        closeButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        closeButton.setGravity(Gravity.CENTER);
+        closeButton.setIncludeFontPadding(false);
+        closeButton.setContentDescription("Close app drawer");
+        closeButton.setFocusable(true);
+        closeButton.setBackground(Ui.ripple(c, Ui.dpf(c, 12)));
+        closeButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
                 dismissAnimated();
             }
         });
-        header.addView(close);
-        title.setVisibility(View.GONE);
-        styleGrip.setVisibility(View.GONE);
-        columnsButton.setVisibility(View.GONE);
-        close.setVisibility(View.GONE);
-        header.setGravity(Gravity.CENTER);
+        header.addView(closeButton, new LinearLayout.LayoutParams(
+                Ui.dp(c, 32), Ui.dp(c, 32)));
         panel.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         search = new EditText(c);
         search.setSingleLine(true);
         search.setTypeface(Fonts.ui());
-        search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         search.setTextColor(0xFFFFFFFF);
-        search.setHintTextColor(0x80FFFFFF);
-        search.setHint(Loc.t(getContext(), "Search apps"));
+        search.setHintTextColor(0xB3FFFFFF);
+        search.setHint(Loc.s(context, "Search apps"));
+        search.setContentDescription(Loc.s(context, "Search apps"));
         search.setBackground(c.getDrawable(R.drawable.bg_search));
         search.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_search, 0, 0, 0);
         search.setCompoundDrawablePadding(Ui.dp(c, 8));
@@ -380,6 +405,8 @@ final class AppDrawerOverlayView extends FrameLayout {
         search.setImeOptions(EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        search.setFocusable(true);
+        search.setFocusableInTouchMode(true);
         search.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
             public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
@@ -390,10 +417,11 @@ final class AppDrawerOverlayView extends FrameLayout {
         search.setOnTouchListener(new OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
-                if (!search.hasFocus() && event.getActionMasked() == MotionEvent.ACTION_UP) {
+                if (!search.hasFocus() && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     listener.onSearchFocusRequested(true);
-                    return true;
                 }
+                // Let the EditText process the first tap itself (focus, cursor,
+                // selection) instead of swallowing it.
                 return false;
             }
         });
@@ -430,35 +458,15 @@ final class AppDrawerOverlayView extends FrameLayout {
             }
         });
         LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 40));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 48));
         searchLp.topMargin = Ui.dp(c, 6);
         search.setVisibility(View.GONE);
         panel.addView(search, searchLp);
-
-        favoritesLabel = new LTextView(c);
-        favoritesLabel.setText("FAVORITES");
-        favoritesLabel.setTextColor(0x99FFFFFF);
-        favoritesLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
-        favoritesLabel.setLetterSpacing(0.12f);
-        favoritesLabel.setTypeface(Fonts.uiMedium());
-        favoritesLabel.setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 2));
-        favoritesLabel.setVisibility(View.GONE);
-        panel.addView(favoritesLabel);
 
         favoritesBox = new LinearLayout(c);
         favoritesBox.setOrientation(LinearLayout.VERTICAL);
         panel.addView(favoritesBox, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        allAppsLabel = new LTextView(c);
-        allAppsLabel.setText("ALL APPS");
-        allAppsLabel.setTextColor(0x99FFFFFF);
-        allAppsLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9);
-        allAppsLabel.setLetterSpacing(0.12f);
-        allAppsLabel.setTypeface(Fonts.uiMedium());
-        allAppsLabel.setPadding(0, Ui.dp(c, 8), 0, Ui.dp(c, 2));
-        allAppsLabel.setVisibility(View.GONE);
-        panel.addView(allAppsLabel);
 
         list = new ListView(c);
         list.setDivider(null);
@@ -492,36 +500,36 @@ final class AppDrawerOverlayView extends FrameLayout {
 
         emptyView = new LTextView(c);
         emptyView.setText("No apps found");
-        emptyView.setTextColor(0x80FFFFFF);
-        emptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        emptyView.setTextColor(0xB3FFFFFF);
+        emptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         emptyView.setVisibility(View.GONE);
         cardFrame.addView(emptyView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
 
+        setClipChildren(false);
+        setClipToPadding(false);
+        addView(cardFrame, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        applyCardBounds();
+
         buildStyleOverlay();
         buildAppMenuOverlay();
 
-        int cardW = cardWidth();
-        int cardH = screenH - edgePad * 2;
-        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(cardW, cardH);
-        cardLp.leftMargin = edgePad;
-        cardLp.topMargin = edgePad;
-        addView(cardFrame, cardLp);
-
-        updateColumnsButton();
         updateMetrics();
-        cardFrame.setTranslationX(-(cardW + Ui.dp(c, 30)));
+        int start = (isRtl() ? 1 : -1) * (cardWidth() + Ui.dp(c, 30));
+        cardFrame.setTranslationX(start);
         cardFrame.animate()
                 .translationX(0f)
                 .setDuration(160)
                 .setInterpolator(new DecelerateInterpolator(2.0f))
                 .start();
 
-        post(new Runnable() {
+        loadAppsAsync();
+        ui.post(new Runnable() {
             @Override
             public void run() {
-                requestFocus();
+                if (!closing && !destroyed) requestFocus();
             }
         });
     }
@@ -549,166 +557,158 @@ final class AppDrawerOverlayView extends FrameLayout {
     }
 
     // ------------------------------------------------------------------
-    // Size and preferences
+    // Data loading
     // ------------------------------------------------------------------
 
-    private int cardWidth() {
-        int strip = Math.max(Ui.dp(context, 56),
-                Ui.dp(context, prefs.drawerOverlayIconDp()) + Ui.dp(context, 28));
-        if (searchOpen) return Math.max(strip, Ui.dp(context, 230));
-        // The two-column drawer has to widen, otherwise both cells are squeezed
-        // into one strip and the second column is clipped away.
-        recomputeWidths();
-        return columns == 2 ? twoColW : oneColW;
+    private int iconDecodePx() {
+        int desired = Ui.dp(context, prefs.drawerOverlayIconDp());
+        return Math.min(Ui.dp(context, 96),
+                Math.max(Ui.dp(context, 48), desired));
     }
 
-    private void recomputeWidths() {
-        int strip = Math.max(Ui.dp(context, 56),
-                Ui.dp(context, prefs.drawerOverlayIconDp()) + Ui.dp(context, 28));
-        int max = screenW - edgePad * 2;
-        oneColW = Math.min(max, strip);
-        // Two columns must actually be twice as wide, otherwise both cells are
-        // squeezed into a single strip and the second one is clipped.
-        twoColW = Math.min(max, oneColW * 2 + Ui.dp(context, 6));
-    }
-
-    private void updateColumnsButton() {
-        columnsButton.setText(columns == 1 ? "1 COL" : "2 COL");
-        columnsButton.setContentDescription(columns == 1
-                ? "Show two apps per row" : "Show one app per row");
-    }
-
-    private void toggleColumns() {
-        columns = columns == 1 ? 2 : 1;
-        prefs.setDrawerOverlayColumns(columns);
-        updateColumnsButton();
-        applyCardWidth(true);
-        updateMetrics();
-        if (adapter != null) adapter.notifyDataSetChanged();
-        list.postDelayed(new Runnable() {
-            @Override public void run() { list.requestLayout(); }
-        }, 200L);
-    }
-
-    private void applyCardWidth(boolean animate) {
-        FrameLayout.LayoutParams lp = cardFrame.getLayoutParams()
-                instanceof FrameLayout.LayoutParams
-                ? (FrameLayout.LayoutParams) cardFrame.getLayoutParams() : null;
-        if (lp == null) return;
-        int to = cardWidth();
-        if (!animate) {
-            lp.width = to;
-            cardFrame.setLayoutParams(lp);
-            return;
-        }
-        int from = cardFrame.getWidth() > 0 ? cardFrame.getWidth() : lp.width;
-        if (widthAnim != null) widthAnim.cancel();
-        widthAnim = ValueAnimator.ofInt(from, to);
-        widthAnim.setDuration(180);
-        widthAnim.setInterpolator(new DecelerateInterpolator(1.6f));
-        widthAnim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-            @Override
-            public void onAnimationUpdate(ValueAnimator animation) {
-                lp.width = (Integer) animation.getAnimatedValue();
-                cardFrame.setLayoutParams(lp);
+    private static List<Apps.Entry> cachedBuiltinEntries(Context c, int px, int accentColor) {
+        DeviceProfile profile = DeviceProfile.get(c);
+        String localeCode = Loc.languageCode(c);
+        String key = localeCode + "|" + px + "|" + accentColor + "|"
+                + profile.rgb + "|" + profile.fanControl;
+        synchronized (BUILTIN_CACHE_LOCK) {
+            if (key.equals(builtinCacheKey) && builtinCache != null) {
+                return builtinCache;
             }
-        });
-        widthAnim.start();
-    }
-
-    /** Recompute icon and search sizes from the current card width, then reflow rows. */
-    private void updateMetrics() {
-        int w = cardWidth();
-        iconPx = Ui.dp(context, prefs.drawerOverlayIconDp());
-        int sh = Math.max(Ui.dp(context, 36),
-                Math.min(Ui.dp(context, 52), Math.round(w * 0.09f)));
-        ViewGroup.LayoutParams slp = search.getLayoutParams();
-        if (slp instanceof LinearLayout.LayoutParams) {
-            LinearLayout.LayoutParams l = (LinearLayout.LayoutParams) slp;
-            l.height = sh;
-            search.setLayoutParams(l);
         }
-        float density = getResources().getDisplayMetrics().density;
-        search.setTextSize(TypedValue.COMPLEX_UNIT_SP,
-                Math.max(12f, Math.min(15f, sh / density * 0.30f)));
-
-        rebuildFavorites();
-        filter(query);
+        List<Apps.Entry> built = buildBuiltinEntries(c, px, accentColor, profile);
+        synchronized (BUILTIN_CACHE_LOCK) {
+            builtinCacheKey = key;
+            builtinCache = built;
+        }
+        return built;
     }
 
-    private void refreshContent() {
-        rebuildFavorites();
-        filter(query);
-    }
-
-    // ------------------------------------------------------------------
-    // Favourites
-    // ------------------------------------------------------------------
-
-    private List<Apps.Entry> builtinEntries(int px) {
+    private static List<Apps.Entry> buildBuiltinEntries(Context context, int px,
+                                                        int accentColor,
+                                                        DeviceProfile profile) {
         List<Apps.Entry> out = new ArrayList<>();
-        DeviceProfile profile = DeviceProfile.get(context);
-        int accent = ColorTuning.colour(accent());
         Apps.Entry quick = new Apps.Entry(Loc.s(context, "Quick Controls"), QUICK_PKG, "");
-        quick.icon = Apps.quickControlsIcon(px, accent);
+        quick.icon = Apps.quickControlsIcon(px, accentColor);
         out.add(quick);
         Apps.Entry tuner = new Apps.Entry(Loc.s(context, "Performance Tuner"), PERF_TUNER_PKG, "");
-        tuner.icon = Apps.performanceTunerIcon(px, accent);
+        tuner.icon = Apps.performanceTunerIcon(px, accentColor);
         out.add(tuner);
         Apps.Entry logs = new Apps.Entry(Loc.s(context, "Perf Logs"), PERF_LOG_PKG, "");
-        logs.icon = Apps.performanceLogsIcon(px, accent);
+        logs.icon = Apps.performanceLogsIcon(px, accentColor);
         out.add(logs);
         Apps.Entry overlay = new Apps.Entry(Loc.s(context, "Overlay & Drawer"),
                 OVERLAY_PKG, "");
-        overlay.icon = Apps.overlayIcon(px, accent);
+        overlay.icon = Apps.overlayIcon(px, accentColor);
         out.add(overlay);
         Apps.Entry display = new Apps.Entry(Loc.s(context, "Display"), DISPLAY_PKG, "");
-        display.icon = Apps.displayIcon(px, accent);
+        display.icon = Apps.displayIcon(px, accentColor);
         out.add(display);
         Apps.Entry haptics = new Apps.Entry(Loc.s(context, "Haptics"), HAPTICS_PKG, "");
-        haptics.icon = Apps.hapticsIcon(px, accent);
+        haptics.icon = Apps.hapticsIcon(px, accentColor);
         out.add(haptics);
         Apps.Entry sound = new Apps.Entry(Loc.s(context, "Sound Tuner"), SOUND_PKG, "");
-        sound.icon = Apps.soundIcon(px, accent);
+        sound.icon = Apps.soundIcon(px, accentColor);
         out.add(sound);
         if (profile.rgb) {
             Apps.Entry rgb = new Apps.Entry(Loc.s(context, "RGB Lighting"), RGB_PKG, "");
-            rgb.icon = Apps.rgbIcon(px, accent);
+            rgb.icon = Apps.rgbIcon(px, accentColor);
             out.add(rgb);
         }
         if (profile.fanControl) {
             Apps.Entry fan = new Apps.Entry(Loc.s(context, "Fan Control"), FAN_PKG, "");
-            fan.icon = Apps.fanIcon(px, accent);
+            fan.icon = Apps.fanIcon(px, accentColor);
             out.add(fan);
         }
         Apps.Entry touchMap = new Apps.Entry(Loc.s(context, "Touch Mapper"), TOUCH_MAP_PKG, "");
-        touchMap.icon = Apps.touchMapperIcon(px, accent);
+        touchMap.icon = Apps.touchMapperIcon(px, accentColor);
         out.add(touchMap);
         Apps.Entry health = new Apps.Entry(Loc.s(context, "Device Health"), DEVICE_HEALTH_PKG, "");
-        health.icon = Apps.deviceHealthIcon(px, accent);
+        health.icon = Apps.deviceHealthIcon(px, accentColor);
         out.add(health);
         Apps.Entry benchmark = new Apps.Entry(Loc.s(context, "Stress Test"), BENCHMARK_PKG, "");
-        benchmark.icon = Apps.benchmarkIcon(px, accent);
+        benchmark.icon = Apps.benchmarkIcon(px, accentColor);
         out.add(benchmark);
         Apps.Entry files = new Apps.Entry(Loc.s(context, "File Manager"), FILE_MANAGER_PKG, "");
-        files.icon = Apps.fileManagerIcon(px, accent);
+        files.icon = Apps.fileManagerIcon(px, accentColor);
         out.add(files);
         Apps.Entry gallery = new Apps.Entry("Pavo " + Loc.s(context, "Gallery"),
                 GALLERY_PKG, "");
-        gallery.icon = Apps.galleryIcon(px, accent);
+        gallery.icon = Apps.galleryIcon(px, accentColor);
         out.add(gallery);
         Apps.Entry recorder = new Apps.Entry(Loc.s(context, "Screen Recorder"),
                 SCREEN_RECORDER_PKG, "");
-        recorder.icon = Apps.screenRecorderIcon(px, accent);
+        recorder.icon = Apps.screenRecorderIcon(px, accentColor);
         out.add(recorder);
         Apps.Entry updates = new Apps.Entry(Loc.s(context, "Pavo Updates"),
                 UPDATES_PKG, "");
-        updates.icon = Apps.updateIcon(px, accent);
+        updates.icon = Apps.updateIcon(px, accentColor);
         out.add(updates);
         Apps.Entry ftp = new Apps.Entry(Loc.s(context, "FTP"), FTP_PKG, "");
-        ftp.icon = Apps.ftpIcon(px, accent);
+        ftp.icon = Apps.ftpIcon(px, accentColor);
         out.add(ftp);
         return out;
+    }
+
+    private void loadAppsAsync() {
+        if (destroyed || io.isShutdown()) return;
+        final int gen = ++loadGeneration;
+        final Context app = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
+        final int px = iconDecodePx();
+        final int accentColor = accent();
+        final String iconPackPkg = prefs.iconPack();
+        loading = true;
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                List<Apps.Entry> merged = new ArrayList<>();
+                IconPack.Resolver resolver = null;
+                try {
+                    List<Apps.Entry> built = cachedBuiltinEntries(app, px, accentColor);
+                    if (built != null) merged.addAll(built);
+                    List<Apps.Entry> queried = Apps.query(app);
+                    Apps.loadIcons(app, queried, px);
+                    merged.addAll(queried);
+                    if (iconPackPkg != null && !iconPackPkg.isEmpty()) {
+                        resolver = IconPack.resolver(app, iconPackPkg, Ui.dp(app, 96));
+                    }
+                } catch (Throwable ignored) {
+                }
+                final List<Apps.Entry> result = merged;
+                final IconPack.Resolver resolvedPack = resolver;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (destroyed || gen != loadGeneration || closing) return;
+                        iconPack = resolvedPack;
+                        allApps.clear();
+                        allApps.addAll(result);
+                        loading = false;
+                        labelCache.clear();
+                        searchCache.clear();
+                        loadFavorites();
+                        refreshContent();
+                        if (controllerSelectionPending && !controllerSelection) {
+                            ensureControllerSelection();
+                        } else if (controllerSelection) {
+                            int count = controllerCount();
+                            if (count == 0) {
+                                selectedKey = null;
+                            } else if (indexOfControllerKey(selectedKey) < 0) {
+                                selectedKey = keyOf(controllerEntryAt(0));
+                            }
+                            updateVisibleSelection();
+                            ensureSelectedVisible();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private static String keyOf(Apps.Entry e) {
+        return e.pkg + "/" + (e.activity == null ? "" : e.activity);
     }
 
     private static boolean isBuiltinPkg(String pkg) {
@@ -731,149 +731,225 @@ final class AppDrawerOverlayView extends FrameLayout {
         return fg != null && !fg.equals(context.getPackageName());
     }
 
-    /**
-     * Opens a built-in screen as a freeform window so the app underneath keeps
-     * its resumed state. Without this the activity stack pauses that app, which
-     * freezes games sitting behind the side drawer.
-     */
-    private boolean startWindowed(Intent intent) {
+    // ------------------------------------------------------------------
+    // Geometry, insets and configuration
+    // ------------------------------------------------------------------
+
+    private boolean isRtl() {
+        if (getLayoutDirection() == View.LAYOUT_DIRECTION_RTL) return true;
         try {
-            ActivityOptions options = ActivityOptions.makeBasic();
-            options.setLaunchBounds(freeformBounds());
-            // setLaunchWindowingMode is @hide in the SDK but present at runtime.
-            // WindowConfiguration.WINDOWING_MODE_FREEFORM == 5.
-            try {
-                ActivityOptions.class.getMethod("setLaunchWindowingMode", int.class)
-                        .invoke(options, 5);
-            } catch (Throwable ignored) {
-            }
-            context.startActivity(intent, options.toBundle());
-            return true;
+            return getResources().getConfiguration().getLayoutDirection()
+                    == View.LAYOUT_DIRECTION_RTL;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    private Rect freeformBounds() {
-        int w = screenW;
-        int h = screenH;
-        if (w <= 0 || h <= 0) {
-            android.util.DisplayMetrics dm = context.getResources().getDisplayMetrics();
-            w = dm.widthPixels;
-            h = dm.heightPixels;
-        }
-        int width = Math.round(w * 0.86f);
-        int height = Math.round(h * 0.88f);
-        int left = (w - width) / 2;
-        int top = (h - height) / 2;
-        return new Rect(left, top, left + width, top + height);
-    }
-
-    private void launchEntry(final Apps.Entry e) {
-        if (e == null) return;
-        Haptics.launch(this);
-        if (QUICK_PKG.equals(e.pkg)) {
-            // The quick panel is its own overlay, not an activity, so the app
-            // underneath keeps running.
-            if (listener != null) listener.onQuickPanelRequested();
+    private void readInsets(WindowInsets wi) {
+        if (wi == null) return;
+        try {
+            android.graphics.Insets in = wi.getInsets(
+                    WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout()
+                            | WindowInsets.Type.ime());
+            insetLeft = Math.max(0, in.left);
+            insetTop = Math.max(0, in.top);
+            insetRight = Math.max(0, in.right);
+            insetBottom = Math.max(0, in.bottom);
+        } catch (Throwable ignored) {
             return;
         }
-        Intent intent = null;
-        if (PERF_TUNER_PKG.equals(e.pkg)) {
-            intent = new Intent(context, PerformanceTunerActivity.class);
-        } else if (PERF_LOG_PKG.equals(e.pkg)) {
-            intent = new Intent(context, PerfLogActivity.class);
-        } else if (DISPLAY_PKG.equals(e.pkg)) {
-            intent = new Intent(context, DisplayActivity.class);
-        } else if (HAPTICS_PKG.equals(e.pkg)) {
-            intent = new Intent(context, HapticsActivity.class);
-        } else if (SOUND_PKG.equals(e.pkg)) {
-            intent = new Intent(context, SoundTunerActivity.class);
-        } else if (RGB_PKG.equals(e.pkg)) {
-            intent = new Intent(context, RgbActivity.class);
-        } else if (OVERLAY_PKG.equals(e.pkg)) {
-            intent = new Intent(context, OverlayActivity.class);
-        } else if (FAN_PKG.equals(e.pkg)) {
-            intent = new Intent(context, FanActivity.class);
-        } else if (UPDATES_PKG.equals(e.pkg)) {
-            intent = new Intent(context, UpdatesActivity.class);
-        } else if (TOUCH_MAP_PKG.equals(e.pkg)) {
-            intent = new Intent(context, TouchMapperActivity.class);
-        } else if (DEVICE_HEALTH_PKG.equals(e.pkg)) {
-            intent = new Intent(context, DeviceHealthActivity.class);
-        } else if (BENCHMARK_PKG.equals(e.pkg)) {
-            intent = new Intent(context, BenchmarkActivity.class);
-        } else if (FILE_MANAGER_PKG.equals(e.pkg)) {
-            intent = new Intent(context, FileManagerActivity.class);
-        } else if (GALLERY_PKG.equals(e.pkg)) {
-            intent = new Intent(context, GalleryActivity.class);
-        } else if (SCREEN_RECORDER_PKG.equals(e.pkg)) {
-            intent = new Intent(context, ScreenRecorderActivity.class);
-        } else if (FTP_PKG.equals(e.pkg)) {
-            intent = new Intent(context, FtpActivity.class);
+        clampInsets();
+    }
+
+    private void clampInsets() {
+        if (insetLeft + insetRight >= screenW) {
+            insetLeft = 0;
+            insetRight = 0;
         }
-        // Remove the floating drawer before the new activity takes focus. If we
-        // rely on the closing animation while the window is being covered, its
-        // end callback can be missed and leave a translucent overlay on top of
-        // the launched app.
-        dismissForLaunch();
-        if (intent != null) {
-            final Intent builtInIntent = intent;
-            // The side drawer sits above another app. Opening a built-in screen
-            // fullscreen would pause that app (games stop rendering). Launch it
-            // in a freeform window instead so the app underneath keeps running.
-            final boolean windowed = overAnotherApp();
-            builtInIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            if (windowed) {
-                builtInIntent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-            } else {
-                builtInIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            }
-            // The side drawer lives above another app. Let it disappear first,
-            // then sample that app so the built-in card gets the same frosted
-            // backdrop it gets when launched from the home screen.
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    Backdrop backdrop = ScreenCaptureBackdrop.captureSharp(context);
-                    if (backdrop == null) backdrop = WallpaperBackdrop.captureSharp(context);
-                    if (backdrop != null) BuiltInBackdrop.put(backdrop);
-                    try {
-                        if (!windowed || !startWindowed(builtInIntent)) {
-                            builtInIntent.removeFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-                            builtInIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                            context.startActivity(builtInIntent);
-                        }
-                    } catch (Throwable t) {
-                        LToast.makeText(context, String.format(
-                                Loc.s(context, "Can't open %s"), e.label),
-                                Toast.LENGTH_SHORT).show();
+        if (insetTop + insetBottom >= screenH) {
+            insetTop = 0;
+            insetBottom = 0;
+        }
+    }
+
+    private void updateScreenBounds() {
+        int w = 0;
+        int h = 0;
+        try {
+            WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                WindowMetrics metrics = wm.getCurrentWindowMetrics();
+                if (metrics != null) {
+                    Rect bounds = metrics.getBounds();
+                    if (bounds != null) {
+                        w = bounds.width();
+                        h = bounds.height();
                     }
+                    WindowInsets wi = metrics.getWindowInsets();
+                    if (wi != null) readInsets(wi);
                 }
-            }, 90L);
-        } else {
-            Apps.launch(context, e);
+            }
+        } catch (Throwable ignored) {
         }
+        if (w <= 0 || h <= 0) {
+            DisplayMetrics dm = context.getResources().getDisplayMetrics();
+            w = Math.max(1, dm.widthPixels);
+            h = Math.max(1, dm.heightPixels);
+        }
+        screenW = w;
+        screenH = h;
+        clampInsets();
+        availWidth = Math.max(Ui.dp(context, 72),
+                screenW - insetLeft - insetRight - edgePad * 2);
     }
 
-    private void dismissForLaunch() {
-        closing = true;
-        dismissKeyboard();
-        listener.onDismiss();
+    private int availableWidth() {
+        int max = screenW - insetLeft - insetRight - edgePad * 2;
+        return Math.max(Ui.dp(context, 72), max);
     }
 
-    private static String keyOf(Apps.Entry e) {
-        return e.pkg + "/" + (e.activity == null ? "" : e.activity);
+    private void recomputeWidths() {
+        int strip = Math.max(Ui.dp(context, 76),
+                Ui.dp(context, prefs.drawerOverlayIconDp()) + Ui.dp(context, 28));
+        int max = availableWidth();
+        availWidth = max;
+        oneColW = Math.min(max, strip);
+        // Two columns must actually be twice as wide, otherwise both cells are
+        // squeezed into a single strip and the second one is clipped.
+        twoColW = Math.min(max, oneColW * 2);
+    }
+
+    private int cardWidth() {
+        int strip = Math.max(Ui.dp(context, 76),
+                Ui.dp(context, prefs.drawerOverlayIconDp()) + Ui.dp(context, 28));
+        int max = availableWidth();
+        if (searchOpen) {
+            return Math.min(max, Math.max(strip, Ui.dp(context, 230)));
+        }
+        recomputeWidths();
+        return columns == 2 ? twoColW : oneColW;
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (destroyed || closing) return;
+        applyCardBounds();
+    }
+
+    private void applyCardBounds() {
+        if (cardFrame == null) return;
+        recomputeWidths();
+        int maxW = availableWidth();
+        int contentH = screenH - insetTop - insetBottom;
+        if (getHeight() > 0) {
+            contentH = Math.min(contentH, getHeight() - insetTop);
+        }
+        int maxH = Math.max(Ui.dp(context, 72), contentH - edgePad * 2);
+        int to = Math.min(cardWidth(), maxW);
+        FrameLayout.LayoutParams lp = cardFrame.getLayoutParams()
+                instanceof FrameLayout.LayoutParams
+                ? (FrameLayout.LayoutParams) cardFrame.getLayoutParams() : null;
+        if (lp == null) return;
+        boolean rtl = isRtl();
+        lp.gravity = Gravity.TOP | (rtl ? Gravity.RIGHT : Gravity.LEFT);
+        lp.leftMargin = rtl ? 0 : edgePad + insetLeft;
+        lp.rightMargin = rtl ? edgePad + insetRight : 0;
+        lp.topMargin = edgePad + insetTop;
+        lp.height = maxH;
+        if (widthAnim == null || !widthAnim.isRunning()) {
+            lp.width = to;
+        }
+        cardFrame.setLayoutParams(lp);
+        clampStyleOverlayToScreen();
+    }
+
+    private void clampStyleOverlayToScreen() {
+        if (stylePanelLp == null || stylePanel == null) return;
+        int margin = Ui.dp(context, 8);
+        int panelW = Math.min(Ui.dp(context, 280),
+                Math.max(Ui.dp(context, 160),
+                        screenW - insetLeft - insetRight - margin * 2));
+        stylePanelLp.width = panelW;
+        int maxLeft = Math.max(insetLeft + margin,
+                screenW - insetRight - margin - panelW);
+        stylePanelLp.leftMargin = Math.max(insetLeft + margin,
+                Math.min(stylePanelLp.leftMargin, maxLeft));
+        int panelH = stylePanel.getHeight() > 0 ? stylePanel.getHeight()
+                : stylePanel.getMeasuredHeight();
+        int maxTop = Math.max(insetTop + margin,
+                screenH - insetBottom - margin - Math.max(0, panelH));
+        stylePanelLp.topMargin = Math.max(insetTop + margin,
+                Math.min(stylePanelLp.topMargin, maxTop));
+        stylePanel.setLayoutParams(stylePanelLp);
+    }
+
+    private void clampStyleDragPosition(int left, int top) {
+        if (stylePanel == null || stylePanelLp == null) return;
+        int margin = Ui.dp(context, 4);
+        int panelW = stylePanel.getWidth() > 0 ? stylePanel.getWidth() : stylePanelLp.width;
+        int panelH = stylePanel.getHeight() > 0 ? stylePanel.getHeight()
+                : stylePanel.getMeasuredHeight();
+        int minLeft = insetLeft + margin;
+        int maxLeft = Math.max(minLeft,
+                screenW - insetRight - margin - panelW);
+        int minTop = insetTop + margin;
+        int maxTop = Math.max(minTop,
+                screenH - insetBottom - margin - panelH);
+        stylePanelLp.leftMargin = Math.max(minLeft, Math.min(left, maxLeft));
+        stylePanelLp.topMargin = Math.max(minTop, Math.min(top, maxTop));
+        stylePanel.setLayoutParams(stylePanelLp);
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (destroyed || closing) return;
+        Loc.applyLocale(context);
+        updateScreenBounds();
+        recomputeWidths();
+        applyCardBounds();
+        updateLocalizedText();
+        if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
+        if (isStyleVisible()) {
+            updateStyleLabels();
+            clampStyleOverlayToScreen();
+        }
+        updateMetrics();
+        Apps.invalidateCache();
+        loadAppsAsync();
+    }
+
+    private void updateLocalizedText() {
+        if (searchButton != null) {
+            searchButton.setContentDescription(Loc.s(context, "Search apps"));
+        }
+        if (closeButton != null) {
+            closeButton.setContentDescription(Loc.s(context, "Close app drawer"));
+        }
+        if (search != null) {
+            search.setHint(Loc.s(context, "Search apps"));
+            search.setContentDescription(Loc.s(context, "Search apps"));
+        }
+        if (styleHint != null) {
+            styleHint.setText("Long-press the search icon for this menu.");
+        }
+        if (styleTitle != null) {
+            styleTitle.setText(Loc.s(context, "DRAWER STYLE") + "  \u283F");
+        }
+        if (emptyView != null) emptyView.setText("No apps found");
     }
 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        if (!packageReceiverRegistered) {
+        if (!packageReceiverRegistered && !destroyed) {
             IntentFilter filter = new IntentFilter();
             filter.addAction(Intent.ACTION_PACKAGE_ADDED);
             filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
             filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+            filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
             filter.addDataScheme("package");
             try {
                 context.registerReceiver(packageReceiver, filter);
@@ -881,10 +957,16 @@ final class AppDrawerOverlayView extends FrameLayout {
             } catch (Throwable ignored) {
             }
         }
+        if (!closing) {
+            updateScreenBounds();
+            applyCardBounds();
+            requestApplyInsets();
+        }
     }
 
     @Override
     protected void onDetachedFromWindow() {
+        cleanupPending();
         if (packageReceiverRegistered) {
             try {
                 context.unregisterReceiver(packageReceiver);
@@ -892,22 +974,112 @@ final class AppDrawerOverlayView extends FrameLayout {
             }
             packageReceiverRegistered = false;
         }
+        if (closing) notifyDismiss();
         super.onDetachedFromWindow();
     }
 
-    private void refreshApps() {
-        allApps.clear();
-        allApps.addAll(builtinEntries(Ui.dp(context, 56)));
-        allApps.addAll(Apps.query(context));
-        Apps.loadIcons(context, allApps, Ui.dp(context, 56));
-        loadFavorites();
-        refreshContent();
+    private void cleanupPending() {
+        destroyed = true;
+        loadGeneration++;
+        try { io.shutdownNow(); } catch (Throwable ignored) {}
+        ui.removeCallbacksAndMessages(null);
+        cancelAppDrag();
+        if (widthAnim != null) {
+            widthAnim.cancel();
+            widthAnim.removeAllUpdateListeners();
+            widthAnim = null;
+        }
+        if (cardFrame != null) cardFrame.animate().cancel();
     }
+
+    private void cancelInteractionCallbacks() {
+        ui.removeCallbacks(controllerALongPress);
+        ui.removeCallbacks(navStickRepeat);
+        ui.removeCallbacks(navFastRepeat);
+        ui.removeCallbacks(drawerShortcutLongPress);
+        ui.removeCallbacks(showKeyboardRunnable);
+        ui.removeCallbacks(searchFocusFallback);
+        ui.removeCallbacks(iconSizeReloadRunnable);
+        if (widthAnim != null) {
+            widthAnim.cancel();
+            widthAnim = null;
+        }
+    }
+
+    private void notifyDismiss() {
+        if (dismissNotified) return;
+        dismissNotified = true;
+        if (listener != null) listener.onDismiss();
+    }
+
+    // ------------------------------------------------------------------
+    // Preferences / metrics
+    // ------------------------------------------------------------------
+
+    private void applyCardWidth(boolean animate) {
+        FrameLayout.LayoutParams lp = cardFrame.getLayoutParams()
+                instanceof FrameLayout.LayoutParams
+                ? (FrameLayout.LayoutParams) cardFrame.getLayoutParams() : null;
+        if (lp == null) return;
+        int to = Math.min(cardWidth(), availableWidth());
+        if (!animate) {
+            if (widthAnim != null) {
+                widthAnim.cancel();
+                widthAnim = null;
+            }
+            lp.width = to;
+            cardFrame.setLayoutParams(lp);
+            return;
+        }
+        int from = cardFrame.getWidth() > 0 ? cardFrame.getWidth() : lp.width;
+        if (widthAnim != null) widthAnim.cancel();
+        final FrameLayout.LayoutParams params = lp;
+        widthAnim = ValueAnimator.ofInt(from, to);
+        widthAnim.setDuration(180);
+        widthAnim.setInterpolator(new DecelerateInterpolator(1.6f));
+        widthAnim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                params.width = (Integer) animation.getAnimatedValue();
+                cardFrame.setLayoutParams(params);
+            }
+        });
+        widthAnim.start();
+    }
+
+    /** Recompute icon and search sizes from the current card width, then reflow rows. */
+    private void updateMetrics() {
+        if (search == null) return;
+        int w = cardWidth();
+        iconPx = Ui.dp(context, prefs.drawerOverlayIconDp());
+        int sh = Math.max(Ui.dp(context, 48),
+                Math.min(Ui.dp(context, 56), Math.round(w * 0.09f)));
+        ViewGroup.LayoutParams slp = search.getLayoutParams();
+        if (slp instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams l = (LinearLayout.LayoutParams) slp;
+            l.height = sh;
+            search.setLayoutParams(l);
+        }
+        float density = getResources().getDisplayMetrics().density;
+        search.setTextSize(TypedValue.COMPLEX_UNIT_SP,
+                Math.max(12f, Math.min(16f, sh / density * 0.32f)));
+        rebuildFavorites();
+        filter(query);
+    }
+
+    private void refreshContent() {
+        rebuildFavorites();
+        filter(query);
+    }
+
+    // ------------------------------------------------------------------
+    // Favourites
+    // ------------------------------------------------------------------
 
     private void loadFavorites() {
         favorites.clear();
         String raw = prefs.drawerFavorites();
-        if (raw == null || raw.isEmpty()) return;
+        if (raw == null) raw = "";
         for (String line : raw.split("\\n")) {
             if (line.isEmpty() || favorites.size() >= FAVORITE_SLOTS) continue;
             Apps.Entry match = findEntryByKey(line);
@@ -921,9 +1093,23 @@ final class AppDrawerOverlayView extends FrameLayout {
             }
             if (!exists) favorites.add(match);
         }
+        // Persist the cleaned list: this drops stale/uninstalled entries,
+        // duplicates and anything beyond the four-slot limit.
+        String cleaned = serializeFavorites();
+        if (!cleaned.equals(raw)) prefs.setDrawerFavorites(cleaned);
+    }
+
+    private String serializeFavorites() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < favorites.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(keyOf(favorites.get(i)));
+        }
+        return sb.toString();
     }
 
     private Apps.Entry findEntryByKey(String key) {
+        if (key == null) return null;
         for (Apps.Entry e : allApps) {
             if (keyOf(e).equals(key)) return e;
         }
@@ -939,12 +1125,7 @@ final class AppDrawerOverlayView extends FrameLayout {
     }
 
     private void saveFavorites() {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < favorites.size(); i++) {
-            if (i > 0) sb.append('\n');
-            sb.append(keyOf(favorites.get(i)));
-        }
-        prefs.setDrawerFavorites(sb.toString());
+        prefs.setDrawerFavorites(serializeFavorites());
     }
 
     private void toggleFavorite(Apps.Entry e) {
@@ -973,24 +1154,26 @@ final class AppDrawerOverlayView extends FrameLayout {
         if (favorites.isEmpty()) {
             TextView hint = new LTextView(context);
             hint.setText("\u2606");
-            hint.setTextColor(0x55FFFFFF);
-            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            hint.setTextColor(0x88FFFFFF);
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
             hint.setGravity(Gravity.CENTER);
             hint.setContentDescription("Drop an app here to add a favorite");
             hint.setPadding(0, Ui.dp(context, 2), 0, Ui.dp(context, 4));
             favoritesBox.addView(hint, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 28)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(context, 32)));
             return;
         }
-        for (int start = 0; start < favorites.size(); start += Math.max(1, columns)) {
+        int cols = Math.max(1, columns);
+        for (int start = 0; start < favorites.size(); start += cols) {
             LinearLayout row = new LinearLayout(context);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setBaselineAligned(false);
-            for (int c = 0; c < columns; c++) {
+            for (int c = 0; c < cols; c++) {
                 int index = start + c;
                 if (index < favorites.size()) {
-                    View cell = makeAppRow(favorites.get(index));
+                    View cell = createAppCell();
+                    bindAppCell(cell, favorites.get(index));
                     row.addView(cell, new LinearLayout.LayoutParams(
                             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 } else {
@@ -1003,36 +1186,58 @@ final class AppDrawerOverlayView extends FrameLayout {
         }
     }
 
+    private String labelFor(Apps.Entry e) {
+        String key = keyOf(e);
+        String label = labelCache.get(key);
+        if (label == null) {
+            label = store.labelFor(Item.app(e.pkg, e.activity), e.label);
+            labelCache.put(key, label);
+        }
+        return label;
+    }
+
+    private String normalizedSearch(Apps.Entry e) {
+        String key = keyOf(e);
+        String cached = searchCache.get(key);
+        if (cached != null) return cached;
+        Locale locale = Loc.displayLocale(context);
+        String label = labelFor(e);
+        String hay = label.toLowerCase(locale) + "\u0000" + e.pkg.toLowerCase(locale);
+        searchCache.put(key, hay);
+        return hay;
+    }
+
     private void filter(String q) {
-        String needle = q == null ? "" : q.trim().toLowerCase(Locale.getDefault());
+        if (favoritesBox == null) return;
+        Locale locale = Loc.displayLocale(context);
+        String tag = locale.toLanguageTag();
+        if (!tag.equals(searchLocaleTag)) {
+            searchLocaleTag = tag;
+            searchCache.clear();
+        }
+        String needle = q == null ? "" : q.trim().toLowerCase(locale);
         boolean searching = !needle.isEmpty();
         shownApps.clear();
         for (Apps.Entry e : allApps) {
-            String label = store.labelFor(Item.app(e.pkg, e.activity), e.label);
             boolean match = needle.isEmpty()
-                    || label.toLowerCase(Locale.getDefault()).contains(needle)
-                    || e.pkg.toLowerCase(Locale.getDefault()).contains(needle);
+                    || normalizedSearch(e).contains(needle);
             if (!match) continue;
             if (!searching && isFavorite(e)) continue;
             shownApps.add(e);
         }
-        favoritesLabel.setVisibility(View.GONE);
         favoritesBox.setVisibility(searching ? View.GONE : View.VISIBLE);
-        allAppsLabel.setVisibility(View.GONE);
-        boolean noResults = shownApps.isEmpty()
+        boolean noResults = !loading && shownApps.isEmpty()
                 && (searching || favorites.isEmpty());
         emptyView.setVisibility(noResults ? View.VISIBLE : View.GONE);
-        adapter.notifyDataSetChanged();
         if (controllerSelection) {
-            List<Apps.Entry> entries = controllerEntries();
-            if (entries.isEmpty()) {
+            if (controllerCount() == 0) {
                 selectedKey = null;
-            } else if (indexOfKey(entries, selectedKey) < 0) {
-                selectedKey = keyOf(entries.get(0));
-                rebuildFavorites();
-                adapter.notifyDataSetChanged();
+            } else if (indexOfControllerKey(selectedKey) < 0) {
+                selectedKey = keyOf(controllerEntryAt(0));
             }
         }
+        adapter.notifyDataSetChanged();
+        updateVisibleSelection();
     }
 
     // ------------------------------------------------------------------
@@ -1043,12 +1248,12 @@ final class AppDrawerOverlayView extends FrameLayout {
         styleOverlay = new FrameLayout(context);
         styleOverlay.setVisibility(View.GONE);
         View scrim = new View(context);
-        scrim.setBackgroundColor(0x4D000000);
+        scrim.setBackgroundColor(0x66000000);
         scrim.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
-                styleOverlay.setVisibility(View.GONE);
+                hideStyleOverlay();
             }
         });
         styleOverlay.addView(scrim, new FrameLayout.LayoutParams(
@@ -1072,26 +1277,12 @@ final class AppDrawerOverlayView extends FrameLayout {
         stylePanel.setPadding(Ui.dp(context, 16), Ui.dp(context, 14),
                 Ui.dp(context, 16), Ui.dp(context, 14));
         stylePanel.setClickable(true);
-        stylePanel.setOnTouchListener(new OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                if (event.getActionMasked() != MotionEvent.ACTION_UP) return true;
-                float x = event.getRawX();
-                float y = event.getRawY();
-                if (hit(alphaMinus, x, y)) { Haptics.tick(v); adjustAlpha(-5); }
-                else if (hit(alphaPlus, x, y)) { Haptics.tick(v); adjustAlpha(5); }
-                else if (hit(iconMinus, x, y)) { Haptics.tick(v); adjustIconSize(-2); }
-                else if (hit(iconPlus, x, y)) { Haptics.tick(v); adjustIconSize(2); }
-                else if (hit(styleDone, x, y)) { Haptics.click(v); styleOverlay.setVisibility(View.GONE); }
-                return true;
-            }
-        });
 
         TextView title = new LTextView(context);
         styleTitle = title;
         title.setText(Loc.s(context, "DRAWER STYLE") + "  \u283F");
         title.setTextColor(accent());
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         title.setLetterSpacing(0.12f);
         title.setTypeface(Fonts.uiMedium());
         title.setPadding(0, Ui.dp(context, 2), 0, Ui.dp(context, 5));
@@ -1111,15 +1302,7 @@ final class AppDrawerOverlayView extends FrameLayout {
                                 + event.getRawX() - styleDragDownX);
                         int top = Math.round(styleDragStartTop
                                 + event.getRawY() - styleDragDownY);
-                        left = Math.max(Ui.dp(context, 4),
-                                Math.min(left, screenW - stylePanel.getWidth()
-                                        - Ui.dp(context, 4)));
-                        top = Math.max(Ui.dp(context, 4),
-                                Math.min(top, screenH - stylePanel.getHeight()
-                                        - Ui.dp(context, 4)));
-                        stylePanelLp.leftMargin = left;
-                        stylePanelLp.topMargin = top;
-                        stylePanel.setLayoutParams(stylePanelLp);
+                        clampStyleDragPosition(left, top);
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
@@ -1133,9 +1316,10 @@ final class AppDrawerOverlayView extends FrameLayout {
         stylePanel.addView(title);
 
         TextView hint = new LTextView(context);
+        styleHint = hint;
         hint.setText("Long-press the search icon for this menu.");
-        hint.setTextColor(0x77FFFFFF);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        hint.setTextColor(0xB3FFFFFF);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         hint.setPadding(0, Ui.dp(context, 3), 0, Ui.dp(context, 8));
         stylePanel.addView(hint);
 
@@ -1151,14 +1335,17 @@ final class AppDrawerOverlayView extends FrameLayout {
         done.setText("Done");
         done.setTextColor(0xFF061015);
         done.setTypeface(Fonts.uiMedium());
+        done.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         done.setGravity(Gravity.CENTER);
+        done.setMinHeight(Ui.dp(context, 48));
         done.setPadding(0, Ui.dp(context, 9), 0, Ui.dp(context, 9));
         done.setBackground(Ui.rounded(accent(), Ui.dpf(context, 14)));
+        done.setContentDescription("Done");
         done.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
-                styleOverlay.setVisibility(View.GONE);
+                hideStyleOverlay();
             }
         });
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
@@ -1166,12 +1353,14 @@ final class AppDrawerOverlayView extends FrameLayout {
         dlp.topMargin = Ui.dp(context, 12);
         stylePanel.addView(done, dlp);
 
-        int panelW = Math.min(screenW - Ui.dp(context, 24), Ui.dp(context, 280));
+        int panelW = Math.min(Ui.dp(context, 280),
+                Math.max(Ui.dp(context, 160),
+                        screenW - insetLeft - insetRight - Ui.dp(context, 24)));
         stylePanelLp = new FrameLayout.LayoutParams(
                 panelW, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
-        stylePanelLp.leftMargin = Ui.dp(context, 12);
-        stylePanelLp.topMargin = Ui.dp(context, 64);
+        stylePanelLp.leftMargin = insetLeft + Ui.dp(context, 12);
+        stylePanelLp.topMargin = insetTop + Ui.dp(context, 64);
         styleOverlay.addView(stylePanel, stylePanelLp);
         styleNavItems.clear();
         if (alphaMinus != null) styleNavItems.add(alphaMinus);
@@ -1186,14 +1375,6 @@ final class AppDrawerOverlayView extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    private static boolean hit(View v, float rawX, float rawY) {
-        if (v == null || v.getVisibility() != View.VISIBLE) return false;
-        int[] loc = new int[2];
-        v.getLocationOnScreen(loc);
-        return rawX >= loc[0] && rawX <= loc[0] + v.getWidth()
-                && rawY >= loc[1] && rawY <= loc[1] + v.getHeight();
-    }
-
     private LinearLayout styleRow(String label, int kind) {
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1202,7 +1383,7 @@ final class AppDrawerOverlayView extends FrameLayout {
 
         TextView name = new LTextView(context);
         name.setText(label);
-        name.setTextColor(0xE6FFFFFF);
+        name.setTextColor(0xF2FFFFFF);
         name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         row.addView(name, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1210,7 +1391,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         TextView minus = stepButton("\u2212");
         TextView value = new LTextView(context);
         value.setTextColor(accent());
-        value.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        value.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         value.setGravity(Gravity.CENTER);
         value.setMinWidth(Ui.dp(context, 46));
         TextView plus = stepButton("+");
@@ -1250,9 +1431,10 @@ final class AppDrawerOverlayView extends FrameLayout {
         TextView t = new LTextView(context);
         t.setText(textValue);
         t.setTextColor(0xF2FFFFFF);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         t.setGravity(Gravity.CENTER);
-        t.setMinWidth(Ui.dp(context, 30));
+        t.setMinWidth(Ui.dp(context, 48));
+        t.setMinHeight(Ui.dp(context, 48));
         t.setPadding(Ui.dp(context, 6), 0, Ui.dp(context, 6), 0);
         t.setBackground(Ui.rounded(0x22FFFFFF, Ui.dpf(context, 9),
                 0x33FFFFFF, Ui.dpf(context, 1)));
@@ -1260,7 +1442,7 @@ final class AppDrawerOverlayView extends FrameLayout {
     }
 
     void showStyleOverlay() {
-        if (closing) return;
+        if (closing || destroyed) return;
         if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
         styleNavIndex = -1;
         if (styleNavRing != null) {
@@ -1268,10 +1450,30 @@ final class AppDrawerOverlayView extends FrameLayout {
             styleNavRing.invalidateSelf();
         }
         updateStyleLabels();
-        if (stylePanelLp != null && cardFrame != null) {
-            int x = cardFrame.getRight() + Ui.dp(context, 12);
-            x = Math.min(x, screenW - stylePanelLp.width - Ui.dp(context, 12));
-            stylePanelLp.leftMargin = Math.max(Ui.dp(context, 12), x);
+        if (stylePanelLp != null && (cardFrame != null || screenW > 0)) {
+            int margin = Ui.dp(context, 12);
+            int panelW = Math.min(Ui.dp(context, 280),
+                    Math.max(Ui.dp(context, 160),
+                            screenW - insetLeft - insetRight - margin * 2));
+            stylePanelLp.width = panelW;
+            int x = cardFrame.getRight() + margin;
+            int maxLeft = Math.max(insetLeft + margin,
+                    screenW - insetRight - margin - panelW);
+            if (x > maxLeft) {
+                int leftCandidate = cardFrame.getLeft() - panelW - margin;
+                if (leftCandidate >= insetLeft + margin) x = leftCandidate;
+                else x = maxLeft;
+            } else {
+                x = Math.min(x, maxLeft);
+            }
+            x = Math.max(insetLeft + margin, x);
+            stylePanelLp.leftMargin = x;
+            int panelH = stylePanel.getHeight() > 0 ? stylePanel.getHeight()
+                    : stylePanel.getMeasuredHeight();
+            int top = cardFrame.getTop() + Ui.dp(context, 12);
+            int maxTop = Math.max(insetTop + margin,
+                    screenH - insetBottom - margin - Math.max(0, panelH));
+            stylePanelLp.topMargin = Math.max(insetTop + margin, Math.min(top, maxTop));
             stylePanel.setLayoutParams(stylePanelLp);
         }
         styleOverlay.setVisibility(View.VISIBLE);
@@ -1317,7 +1519,8 @@ final class AppDrawerOverlayView extends FrameLayout {
         if (iconValue != null) {
             iconValue.setText(value + Loc.s(context, " dp"));
         }
-        if (searchOpen) applyCardWidth(true);
+        ui.removeCallbacks(iconSizeReloadRunnable);
+        ui.postDelayed(iconSizeReloadRunnable, 300L);
     }
 
     // ------------------------------------------------------------------
@@ -1328,12 +1531,13 @@ final class AppDrawerOverlayView extends FrameLayout {
         appMenuOverlay = new FrameLayout(context);
         appMenuOverlay.setVisibility(View.GONE);
         View scrim = new View(context);
-        scrim.setBackgroundColor(0x4D000000);
+        scrim.setBackgroundColor(0x66000000);
+        scrim.setContentDescription(Loc.s(context, "Cancel"));
         scrim.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 Haptics.click(v);
-                appMenuOverlay.setVisibility(View.GONE);
+                if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
             }
         });
         appMenuOverlay.addView(scrim, new FrameLayout.LayoutParams(
@@ -1352,17 +1556,23 @@ final class AppDrawerOverlayView extends FrameLayout {
                 Ui.dp(context, 10), Ui.dp(context, 10));
         appMenuGlass.setClickable(true);
         appMenuPanel = appMenuGlass;
-        appMenuOverlay.addView(appMenuPanel, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER));
+        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
+                Math.min(Ui.dp(context, 320),
+                        Math.max(Ui.dp(context, 160),
+                                screenW - insetLeft - insetRight - edgePad * 2)),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER);
+        appMenuOverlay.addView(appMenuPanel, panelLp);
         appMenuNavRing = new FocusRingDrawable(context, ColorTuning.colour(accent()));
         appMenuPanel.getOverlay().add(appMenuNavRing);
-        cardFrame.addView(appMenuOverlay, new FrameLayout.LayoutParams(
+        // Parent the menu to the full-screen root, not the clipped drawer card.
+        addView(appMenuOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     private void showAppMenu(final Apps.Entry e) {
-        styleOverlay.setVisibility(View.GONE);
+        if (e == null || appMenuOverlay == null) return;
+        hideStyleOverlay();
         appMenuPanel.removeAllViews();
         appMenuNavItems.clear();
         appMenuNavIndex = -1;
@@ -1371,35 +1581,40 @@ final class AppDrawerOverlayView extends FrameLayout {
             appMenuNavRing.invalidateSelf();
         }
         TextView title = new TextView(context);
-        title.setText(store.labelFor(Item.app(e.pkg, e.activity), e.label));
-        title.setTextColor(0x99FFFFFF);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        title.setText(labelFor(e));
+        title.setTextColor(0xD9FFFFFF);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         title.setTypeface(Fonts.uiMedium());
         title.setLetterSpacing(0.08f);
-        title.setPadding(Ui.dp(context, 8), Ui.dp(context, 3),
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(Ui.dp(context, 8), Ui.dp(context, 4),
                 Ui.dp(context, 8), Ui.dp(context, 7));
-        appMenuPanel.addView(title);
+        appMenuPanel.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         final boolean favorite = isFavorite(e);
         addAppMenuOption(favorite ? "Remove from favorites" : "Add to favorites",
                 new Runnable() {
                     @Override
                     public void run() {
-                        appMenuOverlay.setVisibility(View.GONE);
+                        if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
                         toggleFavorite(e);
                     }
                 }, false);
-        addAppMenuOption("Uninstall", new Runnable() {
-            @Override
-            public void run() {
-                appMenuOverlay.setVisibility(View.GONE);
-                uninstall(e);
-            }
-        }, true);
+        if (!isBuiltinPkg(e.pkg)) {
+            addAppMenuOption("Uninstall", new Runnable() {
+                @Override
+                public void run() {
+                    if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
+                    uninstall(e);
+                }
+            }, true);
+        }
         addAppMenuOption("App info", new Runnable() {
             @Override
             public void run() {
-                appMenuOverlay.setVisibility(View.GONE);
+                if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
                 Apps.appInfo(context, e);
                 dismissAnimated();
             }
@@ -1407,9 +1622,21 @@ final class AppDrawerOverlayView extends FrameLayout {
         addAppMenuOption("Cancel", new Runnable() {
             @Override
             public void run() {
-                appMenuOverlay.setVisibility(View.GONE);
+                if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
             }
         }, false);
+
+        FrameLayout.LayoutParams lp = appMenuPanel.getLayoutParams()
+                instanceof FrameLayout.LayoutParams
+                ? (FrameLayout.LayoutParams) appMenuPanel.getLayoutParams() : null;
+        if (lp != null) {
+            int maxW = Math.max(Ui.dp(context, 160),
+                    screenW - insetLeft - insetRight - edgePad * 2);
+            lp.width = Math.min(Ui.dp(context, 320), maxW);
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            lp.gravity = Gravity.CENTER;
+            appMenuPanel.setLayoutParams(lp);
+        }
         appMenuOverlay.setVisibility(View.VISIBLE);
         appMenuOverlay.bringToFront();
     }
@@ -1418,11 +1645,14 @@ final class AppDrawerOverlayView extends FrameLayout {
         TextView row = new LTextView(context);
         row.setText(label);
         row.setTextColor(danger ? 0xFFFF8A80 : 0xFFEEF1F6);
-        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinHeight(Ui.dp(context, 48));
         row.setPadding(Ui.dp(context, 12), Ui.dp(context, 10),
                 Ui.dp(context, 12), Ui.dp(context, 10));
         row.setBackground(Ui.ripple(context, Ui.dpf(context, 11)));
         row.setClickable(true);
+        row.setFocusable(true);
         row.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -1436,6 +1666,10 @@ final class AppDrawerOverlayView extends FrameLayout {
     }
 
     private void uninstall(final Apps.Entry e) {
+        if (e == null || isBuiltinPkg(e.pkg) || !Apps.isInstalled(context, e.pkg)) {
+            LToast.makeText(context, "Can't uninstall", Toast.LENGTH_SHORT).show();
+            return;
+        }
         try {
             Intent i = new Intent(Intent.ACTION_UNINSTALL_PACKAGE,
                     Uri.fromParts("package", e.pkg, null));
@@ -1449,19 +1683,218 @@ final class AppDrawerOverlayView extends FrameLayout {
     }
 
     // ------------------------------------------------------------------
-    // Sliding / focus
+    // Launching
     // ------------------------------------------------------------------
 
-    /** Animate the sidebar back out to the left, then let the service remove the window. */
+    private Rect freeformBounds() {
+        int left = 0;
+        int top = 0;
+        int w = 0;
+        int h = 0;
+        try {
+            WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                WindowMetrics metrics = wm.getCurrentWindowMetrics();
+                if (metrics != null) {
+                    Rect full = metrics.getBounds();
+                    if (full != null) {
+                        left = full.left;
+                        top = full.top;
+                        w = full.width();
+                        h = full.height();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (w <= 0 || h <= 0) {
+            DisplayMetrics dm = context.getResources().getDisplayMetrics();
+            w = Math.max(1, dm.widthPixels);
+            h = Math.max(1, dm.heightPixels);
+            left = 0;
+            top = 0;
+        }
+        int width = Math.max(1, Math.round(w * 0.86f));
+        int height = Math.max(1, Math.round(h * 0.88f));
+        int x = left + (w - width) / 2;
+        int y = top + (h - height) / 2;
+        return new Rect(x, y, x + width, y + height);
+    }
+
+    /**
+     * Opens a built-in screen in a freeform window so the app underneath keeps
+     * its resumed state. Returns true only when the hidden windowing-mode call
+     * actually succeeded and the activity launch was accepted.
+     */
+    private boolean startWindowed(Intent intent, Rect bounds) {
+        try {
+            ActivityOptions options = ActivityOptions.makeBasic();
+            if (bounds != null) options.setLaunchBounds(bounds);
+            boolean modeSet = false;
+            try {
+                HiddenApi.invoke(ActivityOptions.class, options,
+                        "setLaunchWindowingMode", 5);
+                modeSet = true;
+            } catch (Throwable hiddenFailure) {
+                try {
+                    java.lang.reflect.Method m = ActivityOptions.class
+                            .getMethod("setLaunchWindowingMode", int.class);
+                    m.invoke(options, 5);
+                    modeSet = true;
+                } catch (Throwable reflectionFailure) {
+                    modeSet = false;
+                }
+            }
+            if (!modeSet) return false;
+            context.startActivity(intent, options.toBundle());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void clearBuiltInBackdrop() {
+        Backdrop stale = BuiltInBackdrop.take();
+        if (stale != null && stale.bitmap != null && !stale.bitmap.isRecycled()) {
+            try { stale.bitmap.recycle(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void launchEntry(final Apps.Entry e) {
+        if (e == null || closing) return;
+        Haptics.launch(this);
+        if (QUICK_PKG.equals(e.pkg)) {
+            if (listener != null) listener.onQuickPanelRequested();
+            return;
+        }
+        Intent intent = null;
+        if (PERF_TUNER_PKG.equals(e.pkg)) {
+            intent = new Intent(context, PerformanceTunerActivity.class);
+        } else if (PERF_LOG_PKG.equals(e.pkg)) {
+            intent = new Intent(context, PerfLogActivity.class);
+        } else if (DISPLAY_PKG.equals(e.pkg)) {
+            intent = new Intent(context, DisplayActivity.class);
+        } else if (HAPTICS_PKG.equals(e.pkg)) {
+            intent = new Intent(context, HapticsActivity.class);
+        } else if (SOUND_PKG.equals(e.pkg)) {
+            intent = new Intent(context, SoundTunerActivity.class);
+        } else if (RGB_PKG.equals(e.pkg)) {
+            intent = new Intent(context, RgbActivity.class);
+        } else if (OVERLAY_PKG.equals(e.pkg)) {
+            intent = new Intent(context, OverlayActivity.class);
+        } else if (FAN_PKG.equals(e.pkg)) {
+            intent = new Intent(context, FanActivity.class);
+        } else if (UPDATES_PKG.equals(e.pkg)) {
+            intent = new Intent(context, UpdatesActivity.class);
+        } else if (TOUCH_MAP_PKG.equals(e.pkg)) {
+            intent = new Intent(context, TouchMapperActivity.class);
+        } else if (DEVICE_HEALTH_PKG.equals(e.pkg)) {
+            intent = new Intent(context, DeviceHealthActivity.class);
+        } else if (BENCHMARK_PKG.equals(e.pkg)) {
+            intent = new Intent(context, BenchmarkActivity.class);
+        } else if (FILE_MANAGER_PKG.equals(e.pkg)) {
+            intent = new Intent(context, FileManagerActivity.class);
+        } else if (GALLERY_PKG.equals(e.pkg)) {
+            intent = new Intent(context, GalleryActivity.class);
+        } else if (SCREEN_RECORDER_PKG.equals(e.pkg)) {
+            intent = new Intent(context, ScreenRecorderActivity.class);
+        } else if (FTP_PKG.equals(e.pkg)) {
+            intent = new Intent(context, FtpActivity.class);
+        }
+        // Remove the floating drawer before the new activity takes focus. If we
+        // rely on the closing animation while the window is being covered, its
+        // end callback can be missed and leave a translucent overlay on top of
+        // the launched app.
+        dismissForLaunch();
+        if (intent == null) {
+            Apps.launch(context, e);
+            return;
+        }
+        final Intent builtInIntent = intent;
+        final boolean windowed = overAnotherApp();
+        if (windowed) {
+            builtInIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+        } else {
+            builtInIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        }
+        final Context app = context.getApplicationContext() != null
+                ? context.getApplicationContext() : context;
+        final String label = e.label;
+        // Capture the app behind the drawer asynchronously. The capture has a
+        // short deadline, fails fast when PServer is unavailable, and never
+        // touches the main thread.
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Backdrop captured = null;
+                try {
+                    if (PServer.available()) {
+                        captured = ScreenCaptureBackdrop.captureSharp(app, 450L, null);
+                    }
+                } catch (Throwable ignored) {
+                }
+                final Backdrop sampled = captured;
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        launchBuiltIn(app, builtInIntent, windowed, label, sampled);
+                    }
+                });
+            }
+        }, "aurora-drawer-launch").start();
+    }
+
+    private void launchBuiltIn(Context app, Intent intent, boolean windowed,
+                               String label, Backdrop backdrop) {
+        // Never let a stale capture from an earlier failed launch leak into the
+        // next built-in screen; clear first, then publish this launch's sample.
+        clearBuiltInBackdrop();
+        if (backdrop != null) BuiltInBackdrop.put(backdrop);
+        try {
+            if (windowed) {
+                Rect bounds = freeformBounds();
+                if (startWindowed(intent, bounds)) return;
+                // Freeform was refused: fall back to a normal launch honestly.
+                intent.removeFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+                intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            }
+            app.startActivity(intent);
+        } catch (Throwable t) {
+            clearBuiltInBackdrop();
+            LToast.makeText(app, String.format(
+                    Loc.s(app, "Can't open %s"), label),
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void dismissForLaunch() {
+        if (closing) return;
+        closing = true;
+        cancelInteractionCallbacks();
+        dismissKeyboard();
+        notifyDismiss();
+    }
+
+    // ------------------------------------------------------------------
+    // Dismiss / keyboard
+    // ------------------------------------------------------------------
+
+    /** Animate the sidebar back out, then let the service remove the window. */
     void dismissAnimated() {
         if (closing) return;
         closing = true;
-        removeCallbacks(controllerALongPress);
-        removeCallbacks(navStickRepeat);
-        removeCallbacks(navFastRepeat);
+        cancelInteractionCallbacks();
+        ui.removeCallbacks(dismissFallback);
         Haptics.key(this);
         dismissKeyboard();
-        int target = -(cardFrame.getWidth() + Ui.dp(context, 30));
+        if (cardFrame == null) {
+            notifyDismiss();
+            return;
+        }
+        int target = (isRtl() ? 1 : -1) * (cardFrame.getWidth() + Ui.dp(context, 30));
+        cardFrame.animate().cancel();
         cardFrame.animate()
                 .translationX(target)
                 .setDuration(180)
@@ -1469,78 +1902,113 @@ final class AppDrawerOverlayView extends FrameLayout {
                 .withEndAction(new Runnable() {
                     @Override
                     public void run() {
-                        listener.onDismiss();
+                        notifyDismiss();
                     }
                 })
                 .start();
+        ui.postDelayed(dismissFallback, 450L);
     }
 
     private void openSearchField() {
+        if (closing || search == null) return;
         searchOpen = true;
-        applyCardWidth(true);
         search.setVisibility(View.VISIBLE);
-        search.requestFocus();
+        applyCardWidth(true);
         listener.onSearchFocusRequested(true);
-        showKeyboard();
+        ui.removeCallbacks(searchFocusFallback);
+        ui.postDelayed(searchFocusFallback, 160L);
     }
 
     void focusSearchField() {
-        if (closing) return;
-        searchOpen = true;
-        applyCardWidth(true);
-        search.setVisibility(View.VISIBLE);
-        search.requestFocus();
+        if (closing || destroyed || search == null) return;
+        if (!searchOpen) {
+            searchOpen = true;
+            search.setVisibility(View.VISIBLE);
+            applyCardWidth(true);
+        }
+        if (!search.hasFocus()) search.requestFocus();
         showKeyboard();
     }
 
     void dismissKeyboard() {
+        ui.removeCallbacks(showKeyboardRunnable);
+        ui.removeCallbacks(searchFocusFallback);
         if (search == null) return;
         InputMethodManager imm = (InputMethodManager) context.getSystemService(
                 Context.INPUT_METHOD_SERVICE);
-        if (imm != null) imm.hideSoftInputFromWindow(search.getWindowToken(), 0);
-        search.clearFocus();
+        if (imm != null) {
+            try {
+                imm.hideSoftInputFromWindow(search.getWindowToken(), 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (search.hasFocus()) search.clearFocus();
         if (search.getText().length() == 0) {
             search.setVisibility(View.GONE);
             if (searchOpen) {
                 searchOpen = false;
-                applyCardWidth(true);
+                applyCardWidth(!closing);
             }
         }
-        requestFocus();
+        if (!closing) requestFocus();
     }
 
     private void showKeyboard() {
-        search.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                InputMethodManager imm = (InputMethodManager) context
-                        .getSystemService(Context.INPUT_METHOD_SERVICE);
-                if (imm != null) {
-                    imm.showSoftInput(search, InputMethodManager.SHOW_IMPLICIT);
-                }
-            }
-        }, 100);
+        ui.removeCallbacks(showKeyboardRunnable);
+        ui.postDelayed(showKeyboardRunnable, 120L);
     }
 
     // ------------------------------------------------------------------
     // Controller navigation
     // ------------------------------------------------------------------
 
+    private boolean rawControllerReady() {
+        return rawDispatchManaged && mapperMode && PavoInputService.isReady()
+                && ControllerRemapManager.isRunning(context);
+    }
+
+    boolean isTextInputFocused() {
+        return search != null && search.hasFocus();
+    }
+
+    void setRawDispatchManagedByService(boolean managed) {
+        rawDispatchManaged = managed;
+    }
+
+    private boolean isControllerNavKey(int key) {
+        switch (key) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_BUTTON_B:
+            case KeyEvent.KEYCODE_BACK:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     /**
      * The drawer is the focused window while it is open, so controller keys arrive
-     * here directly. This is what keeps D-pad/A/B working when Touch Mapper has
-     * released the controller and its raw-key bridge is no longer running.
+     * here directly when the raw service path is not active. When the raw PServer
+     * path owns input, consume without acting so a press never moves twice.
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
+        int action = event.getAction();
+        boolean down = action == KeyEvent.ACTION_DOWN;
+        boolean up = action == KeyEvent.ACTION_UP;
         if (search != null && search.hasFocus()) {
             if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_BUTTON_B) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) dismissKeyboard();
+                if (down && event.getRepeatCount() == 0) dismissKeyboard();
                 return true;
             }
-            if (event.getAction() == KeyEvent.ACTION_DOWN
-                    && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN
+            if (down && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN
                     || key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)) {
                 dismissKeyboard();
                 return true;
@@ -1548,9 +2016,9 @@ final class AppDrawerOverlayView extends FrameLayout {
             if (key == KeyEvent.KEYCODE_BUTTON_A
                     || key == KeyEvent.KEYCODE_DPAD_CENTER
                     || key == KeyEvent.KEYCODE_ENTER) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                if (down && event.getRepeatCount() == 0) {
                     dismissKeyboard();
-                    post(new Runnable() {
+                    ui.post(new Runnable() {
                         @Override public void run() { onControllerSelect(); }
                     });
                 }
@@ -1558,10 +2026,29 @@ final class AppDrawerOverlayView extends FrameLayout {
             }
             return super.dispatchKeyEvent(event);
         }
+        if (key == KeyEvent.KEYCODE_HOME) {
+            if (up && !closing) {
+                Haptics.key(this);
+                dismissAnimated();
+            }
+            return true;
+        }
         if (mapperMode && key == KeyEvent.KEYCODE_C) {
+            if (rawControllerReady()) return true;
             handleDrawerShortcutKey(event);
             return true;
         }
+        if (rawControllerReady() && isControllerNavKey(key)) {
+            boolean systemBack = key == KeyEvent.KEYCODE_BACK
+                    && (event.getSource()
+                    & (InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK)) == 0;
+            if (!systemBack) {
+                // The raw socket path dispatches this event; consume it here so
+                // the framework's default focus navigation cannot double-move.
+                return true;
+            }
+        }
+        if (ControllerNav.isSyntheticStickDpad(event)) return true;
         int dx = 0;
         int dy = 0;
         switch (key) {
@@ -1572,7 +2059,8 @@ final class AppDrawerOverlayView extends FrameLayout {
             default: break;
         }
         if (dx != 0 || dy != 0) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (down) {
+                ControllerNav.noteExternalDpad(event);
                 int steps = event.getRepeatCount() == 0 ? 1
                         : Math.min(5, 1 + event.getRepeatCount() / 2);
                 onControllerDirection(dx, dy, steps);
@@ -1582,19 +2070,19 @@ final class AppDrawerOverlayView extends FrameLayout {
         if (key == KeyEvent.KEYCODE_BUTTON_A
                 || key == KeyEvent.KEYCODE_DPAD_CENTER
                 || key == KeyEvent.KEYCODE_ENTER) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (down) {
                 if (event.getRepeatCount() == 0 && !isStyleVisible() && !appMenuVisible()) {
                     controllerALongFired = false;
-                    removeCallbacks(controllerALongPress);
-                    postDelayed(controllerALongPress,
-                            android.view.ViewConfiguration.getLongPressTimeout());
+                    ui.removeCallbacks(controllerALongPress);
+                    ui.postDelayed(controllerALongPress,
+                            ViewConfiguration.getLongPressTimeout());
                 }
-            } else if (event.getAction() == KeyEvent.ACTION_UP) {
-                removeCallbacks(controllerALongPress);
+            } else if (up) {
+                ui.removeCallbacks(controllerALongPress);
                 boolean longFired = controllerALongFired;
                 controllerALongFired = false;
                 if (!longFired) {
-                    post(new Runnable() {
+                    ui.post(new Runnable() {
                         @Override
                         public void run() {
                             onControllerSelect();
@@ -1605,14 +2093,20 @@ final class AppDrawerOverlayView extends FrameLayout {
             return true;
         }
         if (key == KeyEvent.KEYCODE_BUTTON_B) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN
-                    && event.getRepeatCount() == 0) {
-                post(new Runnable() {
+            if (down && event.getRepeatCount() == 0) {
+                ui.post(new Runnable() {
                     @Override
                     public void run() {
                         onControllerBack();
                     }
                 });
+            }
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_BACK) {
+            if (up && event.getRepeatCount() == 0 && !closing) {
+                if (isSubmenuVisible()) onControllerBack();
+                else dismissAnimated();
             }
             return true;
         }
@@ -1622,9 +2116,7 @@ final class AppDrawerOverlayView extends FrameLayout {
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
         if (search != null && search.hasFocus()) return super.dispatchGenericMotionEvent(event);
-        if (rawControllerReady()) return super.dispatchGenericMotionEvent(event);
-        if (!mapperMode || event == null
-                || event.getActionMasked() != MotionEvent.ACTION_MOVE) {
+        if (event == null || event.getActionMasked() != MotionEvent.ACTION_MOVE) {
             return super.dispatchGenericMotionEvent(event);
         }
         int source = event.getSource();
@@ -1632,13 +2124,35 @@ final class AppDrawerOverlayView extends FrameLayout {
                 && (source & InputDevice.SOURCE_GAMEPAD) == 0) {
             return super.dispatchGenericMotionEvent(event);
         }
+        // In non-mapper mode the window is non-focusable and PavoInputService's
+        // raw socket path owns controller input. When mapper mode makes the
+        // window focusable, only handle here if the raw daemon is not active.
+        if (!mapperMode) return super.dispatchGenericMotionEvent(event);
+        if (rawControllerReady()) {
+            resetStickNavigation();
+            return true;
+        }
         float sx = event.getAxisValue(MotionEvent.AXIS_X);
         float sy = event.getAxisValue(MotionEvent.AXIS_Y);
         float right = StickScroll.rightY(event);
         if (Math.abs(right) < 0.12f) right = event.getAxisValue(MotionEvent.AXIS_Z);
-        updateNavStick(sx, sy);
-        updateNavFast(right);
+        if (ControllerNav.externalDpadRecent()) {
+            resetStickNavigation();
+        } else {
+            updateNavStick(sx, sy);
+            updateNavFast(right);
+        }
         return true;
+    }
+
+    private void resetStickNavigation() {
+        navStickAxis = 0;
+        navStickDir = -1;
+        navStickHeld = -1;
+        navFastDir = -1;
+        navFastY = 0f;
+        ui.removeCallbacks(navStickRepeat);
+        ui.removeCallbacks(navFastRepeat);
     }
 
     void setMapperMode(boolean enabled) {
@@ -1646,29 +2160,24 @@ final class AppDrawerOverlayView extends FrameLayout {
     }
 
     void setShortcutGrace(long millis) {
-        ignoreShortcutUntil = android.os.SystemClock.uptimeMillis() + millis;
-    }
-
-    private boolean rawControllerReady() {
-        return mapperMode && PavoInputService.isReady()
-                && ControllerRemapManager.isRunning(context);
+        ignoreShortcutUntil = SystemClock.uptimeMillis() + millis;
     }
 
     private void handleDrawerShortcutKey(KeyEvent event) {
-        if (android.os.SystemClock.uptimeMillis() < ignoreShortcutUntil) return;
+        if (SystemClock.uptimeMillis() < ignoreShortcutUntil) return;
         int action = event.getAction();
         if (action == KeyEvent.ACTION_DOWN) {
             if (event.getRepeatCount() == 0) {
                 drawerShortcutDown = true;
                 drawerShortcutLongFired = false;
-                removeCallbacks(drawerShortcutLongPress);
-                postDelayed(drawerShortcutLongPress,
+                ui.removeCallbacks(drawerShortcutLongPress);
+                ui.postDelayed(drawerShortcutLongPress,
                         ViewConfiguration.getLongPressTimeout());
             }
             return;
         }
         if (action == KeyEvent.ACTION_UP) {
-            removeCallbacks(drawerShortcutLongPress);
+            ui.removeCallbacks(drawerShortcutLongPress);
             boolean shortTap = drawerShortcutDown && !drawerShortcutLongFired;
             drawerShortcutDown = false;
             drawerShortcutLongFired = false;
@@ -1679,7 +2188,6 @@ final class AppDrawerOverlayView extends FrameLayout {
             } else {
                 dismissAnimated();
             }
-            return;
         }
     }
 
@@ -1690,7 +2198,7 @@ final class AppDrawerOverlayView extends FrameLayout {
             navStickAxis = 0;
             navStickDir = -1;
             navStickHeld = -1;
-            removeCallbacks(navStickRepeat);
+            ui.removeCallbacks(navStickRepeat);
             return;
         }
         if (navStickAxis == 0) {
@@ -1705,12 +2213,14 @@ final class AppDrawerOverlayView extends FrameLayout {
         if (selected < 0.58f) {
             navStickHeld = -1;
             navStickDir = -1;
-            removeCallbacks(navStickRepeat);
+            ui.removeCallbacks(navStickRepeat);
             return;
         }
         int dir = navStickAxis == 1 ? (sx < 0 ? 0 : 1) : (sy < 0 ? 2 : 3);
         if (dir != navStickDir) {
             navStickDir = dir;
+            navStickX = sx;
+            navStickY = sy;
             noteNavHold(dir);
             int dx = dir == 0 ? -1 : dir == 1 ? 1 : 0;
             int dy = dir == 2 ? -1 : dir == 3 ? 1 : 0;
@@ -1718,36 +2228,37 @@ final class AppDrawerOverlayView extends FrameLayout {
         }
         if (dir != navStickHeld) {
             navStickHeld = dir;
-            removeCallbacks(navStickRepeat);
-            postDelayed(navStickRepeat, 160L);
+            ui.removeCallbacks(navStickRepeat);
+            ui.postDelayed(navStickRepeat, 160L);
         }
     }
 
     private void updateNavFast(float right) {
-        if (Math.abs(right) < 0.25f) {
+        if (Math.abs(right) < 0.30f) {
             navFastDir = -1;
-            removeCallbacks(navFastRepeat);
+            navFastY = 0f;
+            ui.removeCallbacks(navFastRepeat);
             return;
         }
+        navFastY = right;
         int dir = right < 0f ? 2 : 3;
         if (dir != navFastDir) {
             navFastDir = dir;
-            noteNavHold(dir);
-            onControllerDirection(0, dir == 2 ? -1 : 1);
-            removeCallbacks(navFastRepeat);
-            postDelayed(navFastRepeat, 70L);
+            onControllerScroll(dir == 2 ? -1 : 1, 1);
+            ui.removeCallbacks(navFastRepeat);
+            ui.postDelayed(navFastRepeat, 70L);
         }
     }
 
     private void noteNavHold(int dir) {
         if (navHoldDir != dir) {
             navHoldDir = dir;
-            navHoldStartedAt = android.os.SystemClock.uptimeMillis();
+            navHoldStartedAt = SystemClock.uptimeMillis();
         }
     }
 
     private int navRepeatSteps() {
-        long held = android.os.SystemClock.uptimeMillis() - navHoldStartedAt;
+        long held = SystemClock.uptimeMillis() - navHoldStartedAt;
         if (held < 250L) return 1;
         if (held < 700L) return 2;
         if (held < 1300L) return 3;
@@ -1755,29 +2266,53 @@ final class AppDrawerOverlayView extends FrameLayout {
     }
 
     private long navRepeatDelay() {
-        long held = android.os.SystemClock.uptimeMillis() - navHoldStartedAt;
+        long held = SystemClock.uptimeMillis() - navHoldStartedAt;
         if (held < 250L) return 100L;
         if (held < 700L) return 60L;
         if (held < 1300L) return 35L;
         return 22L;
     }
 
-
     /** Keep a long held direction from flooding the haptic motor. */
     private void controllerTick() {
-        long now = android.os.SystemClock.uptimeMillis();
+        long now = SystemClock.uptimeMillis();
         if (now - lastControllerHapticAt < 100L) return;
         lastControllerHapticAt = now;
         Haptics.tick(this);
     }
 
+    private int favoriteVisibleCount() {
+        return favoritesBox != null && favoritesBox.getVisibility() == View.VISIBLE
+                ? favorites.size() : 0;
+    }
+
+    private int controllerCount() {
+        return favoriteVisibleCount() + shownApps.size();
+    }
+
+    private Apps.Entry controllerEntryAt(int index) {
+        int fav = favoriteVisibleCount();
+        return index < fav ? favorites.get(index) : shownApps.get(index - fav);
+    }
+
     private List<Apps.Entry> controllerEntries() {
         List<Apps.Entry> entries = new ArrayList<>();
-        if (favoritesBox != null && favoritesBox.getVisibility() == View.VISIBLE) {
-            entries.addAll(favorites);
-        }
+        int fav = favoriteVisibleCount();
+        for (int i = 0; i < fav; i++) entries.add(favorites.get(i));
         entries.addAll(shownApps);
         return entries;
+    }
+
+    private int indexOfControllerKey(String key) {
+        if (key == null) return -1;
+        int fav = favoriteVisibleCount();
+        for (int i = 0; i < fav; i++) {
+            if (key.equals(keyOf(favorites.get(i)))) return i;
+        }
+        for (int i = 0; i < shownApps.size(); i++) {
+            if (key.equals(keyOf(shownApps.get(i)))) return fav + i;
+        }
+        return -1;
     }
 
     private static int indexOfKey(List<Apps.Entry> entries, String key) {
@@ -1795,19 +2330,25 @@ final class AppDrawerOverlayView extends FrameLayout {
     /** Start each new sidebar presentation with the first item selected. */
     void resetControllerFocus() {
         controllerSelection = false;
+        controllerSelectionPending = false;
         selectedKey = null;
+        updateVisibleSelection();
     }
 
     /** Prepare the list for D-pad navigation, selecting the first visible app. */
     void ensureControllerSelection() {
-        if (closing) return;
-        List<Apps.Entry> entries = controllerEntries();
-        if (entries.isEmpty()) return;
-        if (!controllerSelection || indexOfKey(entries, selectedKey) < 0) {
-            selectedKey = keyOf(entries.get(0));
+        if (closing || destroyed) return;
+        if (controllerCount() == 0) {
+            controllerSelectionPending = true;
+            return;
+        }
+        controllerSelectionPending = false;
+        if (!controllerSelection || indexOfControllerKey(selectedKey) < 0) {
+            selectedKey = keyOf(controllerEntryAt(0));
         }
         controllerSelection = true;
-        refreshControllerSelection();
+        updateVisibleSelection();
+        ensureSelectedVisible();
         Haptics.tick(this);
     }
 
@@ -1820,12 +2361,27 @@ final class AppDrawerOverlayView extends FrameLayout {
         return onControllerDirection(dx, dy, 1);
     }
 
+    private int rowCellCount(int row, int favCount, int allCount, int cols, int favRows) {
+        if (row < favRows) return Math.min(cols, favCount - row * cols);
+        int allRow = row - favRows;
+        return Math.min(cols, allCount - allRow * cols);
+    }
+
+    private int controllerIndexForCell(int row, int col, int favCount, int cols,
+                                       int favRows) {
+        if (row < favRows) return row * cols + col;
+        int allRow = row - favRows;
+        return favCount + allRow * cols + col;
+    }
+
     /**
      * Move through the drawer, optionally skipping several cells for a held
-     * controller direction. Submenus always move one item at a time.
+     * controller direction. The favourites grid and the all-apps list are
+     * navigated as two aligned sections so rows and shorter last rows clamp
+     * correctly instead of bleeding across row boundaries.
      */
     boolean onControllerDirection(int dx, int dy, int steps) {
-        if (closing) return false;
+        if (closing || destroyed) return false;
         steps = Math.max(1, steps);
         if (isStyleVisible()) {
             if (dx != 0 || dy != 0) navigateStyle(dx != 0 ? dx : dy);
@@ -1835,71 +2391,94 @@ final class AppDrawerOverlayView extends FrameLayout {
             if (dx != 0 || dy != 0) navigateAppMenu(dx != 0 ? dx : dy);
             return true;
         }
-        List<Apps.Entry> entries = controllerEntries();
-        if (entries.isEmpty()) return false;
-        if (!controllerSelection) {
+        int count = controllerCount();
+        if (count == 0) return false;
+        if (!controllerSelection || indexOfControllerKey(selectedKey) < 0) {
             // The first directional press only establishes the selection, so the
             // top app is not skipped.
-            selectedKey = keyOf(entries.get(0));
+            selectedKey = keyOf(controllerEntryAt(0));
             controllerSelection = true;
-            refreshControllerSelection();
+            updateVisibleSelection();
+            ensureSelectedVisible();
             return true;
         }
-        int pos = indexOfKey(entries, selectedKey);
-        if (pos < 0) pos = 0;
-        int step = (dx != 0 ? dx : dy * Math.max(1, columns)) * steps;
-        pos = Math.max(0, Math.min(entries.size() - 1, pos + step));
-        selectedKey = keyOf(entries.get(pos));
-        controllerSelection = true;
-        refreshControllerSelection();
-        controllerTick();
-        int shownIndex = -1;
-        for (int i = 0; i < shownApps.size(); i++) {
-            if (keyOf(shownApps.get(i)).equals(selectedKey)) {
-                shownIndex = i;
-                break;
+        int favCount = favoriteVisibleCount();
+        int allCount = shownApps.size();
+        int cols = Math.max(1, columns);
+        int favRows = (favCount + cols - 1) / cols;
+        int allRows = (allCount + cols - 1) / cols;
+        int totalRows = favRows + allRows;
+        if (totalRows == 0) return true;
+
+        int idx = indexOfControllerKey(selectedKey);
+        if (idx < 0) idx = 0;
+        int row;
+        int col;
+        if (idx < favCount) {
+            row = idx / cols;
+            col = idx % cols;
+        } else {
+            int a = idx - favCount;
+            row = favRows + a / cols;
+            col = a % cols;
+        }
+        if (dx != 0) {
+            for (int s = 0; s < steps; s++) {
+                int cells = rowCellCount(row, favCount, allCount, cols, favRows);
+                if (cells <= 0) break;
+                int next = Math.max(0, Math.min(cells - 1, col + dx));
+                if (next == col) break;
+                col = next;
+            }
+        } else if (dy != 0) {
+            int targetRow = Math.max(0, Math.min(totalRows - 1, row + dy * steps));
+            int cells = rowCellCount(targetRow, favCount, allCount, cols, favRows);
+            if (cells > 0) {
+                row = targetRow;
+                col = Math.max(0, Math.min(col, cells - 1));
             }
         }
-        if (shownIndex >= 0) {
-            final int row = shownIndex / Math.max(1, columns);
-            list.post(new Runnable() {
-                @Override
-                public void run() {
-                    int first = list.getFirstVisiblePosition();
-                    View child = list.getChildAt(row - first);
-                    if (child == null) {
-                        list.setSelectionFromTop(row, list.getPaddingTop());
-                        return;
-                    }
-                    int safeTop = list.getPaddingTop();
-                    int safeBottom = list.getHeight();
-                    // The last row must end above the card's rounded bottom edge,
-                    // not flush with it: scroll all the way to the end instead of
-                    // positioning the row, which ListView clamps short.
-                    if (row >= list.getCount() - 1) {
-                        list.setSelection(list.getCount() - 1);
-                        return;
-                    }
-                    // Keep the whole row inside the list. Scrolling only when the
-                    // row left the viewport left half a row clipped under the
-                    // drawer's search/favourite header, so the ring looked cut.
-                    if (child.getTop() < safeTop) {
-                        list.setSelectionFromTop(row, safeTop);
-                    } else if (child.getBottom() > safeBottom) {
-                        list.setSelectionFromTop(row,
-                                safeBottom - child.getHeight());
-                    }
-                }
-            });
-        } else {
-            list.setSelection(0);
+        int newIndex = controllerIndexForCell(row, col, favCount, cols, favRows);
+        if (newIndex < 0 || newIndex >= count) return true;
+        String newKey = keyOf(controllerEntryAt(newIndex));
+        if (newKey != null && !newKey.equals(selectedKey)) {
+            selectedKey = newKey;
+            updateVisibleSelection();
+            ensureSelectedVisible();
+            controllerTick();
         }
+        return true;
+    }
+
+    /** Right-stick scrolling moves the list without changing the selection. */
+    boolean onControllerScroll(int dy, int steps) {
+        if (closing || destroyed || dy == 0 || list == null) return false;
+        if (list.getCount() <= 0) return true;
+        int s = Math.max(1, steps);
+        int distance = Math.round(Ui.dp(context, 52) * s);
+        int delta = dy > 0 ? distance : -distance;
+        try {
+            list.scrollListBy(delta);
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    /** Long-press A on the selected app opens its context menu. */
+    boolean onControllerLongSelect() {
+        if (closing || destroyed) return false;
+        if (isStyleVisible() || appMenuVisible()) return false;
+        ensureControllerSelection();
+        int pos = indexOfControllerKey(selectedKey);
+        if (pos < 0) return false;
+        Haptics.longPress(this);
+        showAppMenu(controllerEntryAt(pos));
         return true;
     }
 
     /** Activate the selected app (A button). */
     boolean onControllerSelect() {
-        if (closing) return false;
+        if (closing || destroyed) return false;
         if (isStyleVisible()) {
             activateStyleNav();
             return true;
@@ -1908,12 +2487,12 @@ final class AppDrawerOverlayView extends FrameLayout {
             activateAppMenuNav();
             return true;
         }
-        ensureControllerSelection();
-        List<Apps.Entry> entries = controllerEntries();
-        int pos = indexOfKey(entries, selectedKey);
+        if (!controllerSelection || indexOfControllerKey(selectedKey) < 0) {
+            ensureControllerSelection();
+        }
+        int pos = indexOfControllerKey(selectedKey);
         if (pos < 0) return false;
-        Apps.Entry e = entries.get(pos);
-        launchEntry(e);
+        launchEntry(controllerEntryAt(pos));
         return true;
     }
 
@@ -1926,7 +2505,7 @@ final class AppDrawerOverlayView extends FrameLayout {
         }
         if (appMenuVisible()) {
             Haptics.key(this);
-            appMenuOverlay.setVisibility(View.GONE);
+            if (appMenuOverlay != null) appMenuOverlay.setVisibility(View.GONE);
             return true;
         }
         dismissAnimated();
@@ -1955,16 +2534,17 @@ final class AppDrawerOverlayView extends FrameLayout {
             return;
         }
         final View target = styleNavItems.get(styleNavIndex);
-        post(new Runnable() {
+        positionFocusRing(styleNavRing, stylePanel, target);
+        ui.post(new Runnable() {
             @Override
             public void run() {
-                positionFocusRing(styleNavRing, stylePanel, target);
+                if (isStyleVisible()) positionFocusRing(styleNavRing, stylePanel, target);
             }
         });
-        postDelayed(new Runnable() {
+        ui.postDelayed(new Runnable() {
             @Override
             public void run() {
-                positionFocusRing(styleNavRing, stylePanel, target);
+                if (isStyleVisible()) positionFocusRing(styleNavRing, stylePanel, target);
             }
         }, 80);
     }
@@ -1992,16 +2572,17 @@ final class AppDrawerOverlayView extends FrameLayout {
             return;
         }
         final View target = appMenuNavItems.get(appMenuNavIndex);
-        post(new Runnable() {
+        positionFocusRing(appMenuNavRing, appMenuPanel, target);
+        ui.post(new Runnable() {
             @Override
             public void run() {
-                positionFocusRing(appMenuNavRing, appMenuPanel, target);
+                if (appMenuVisible()) positionFocusRing(appMenuNavRing, appMenuPanel, target);
             }
         });
-        postDelayed(new Runnable() {
+        ui.postDelayed(new Runnable() {
             @Override
             public void run() {
-                positionFocusRing(appMenuNavRing, appMenuPanel, target);
+                if (appMenuVisible()) positionFocusRing(appMenuNavRing, appMenuPanel, target);
             }
         }, 80);
     }
@@ -2028,14 +2609,101 @@ final class AppDrawerOverlayView extends FrameLayout {
         ring.invalidateSelf();
     }
 
+    /** Scroll the all-apps list just enough to show the selected row, once. */
+    private void ensureSelectedVisible() {
+        if (list == null || selectedKey == null) return;
+        int fav = favoriteVisibleCount();
+        int idx = indexOfControllerKey(selectedKey);
+        if (idx < 0 || idx < fav) return;
+        int cols = Math.max(1, columns);
+        int allRow = (idx - fav) / cols;
+        int count = list.getCount();
+        if (count <= 0 || allRow < 0 || allRow >= count) return;
+        if (list.getHeight() <= 0) {
+            ui.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!closing && !destroyed) ensureSelectedVisible();
+                }
+            });
+            return;
+        }
+        int first = list.getFirstVisiblePosition();
+        View child = list.getChildAt(allRow - first);
+        int safeTop = list.getPaddingTop();
+        int safeBottom = list.getHeight() - list.getPaddingBottom();
+        if (child != null && child.getTop() >= safeTop && child.getBottom() <= safeBottom) {
+            return;
+        }
+        if (allRow >= count - 1) {
+            if (list.getLastVisiblePosition() == count - 1
+                    && (child == null || child.getBottom() <= list.getHeight())) {
+                return;
+            }
+            list.setSelection(count - 1);
+            return;
+        }
+        if (child == null) {
+            list.setSelectionFromTop(allRow, safeTop);
+        } else if (child.getTop() < safeTop) {
+            list.setSelectionFromTop(allRow, safeTop);
+        } else if (child.getBottom() > safeBottom) {
+            list.setSelectionFromTop(allRow, safeBottom - child.getHeight());
+        }
+    }
+
+    private void updateVisibleSelection() {
+        updateChildSelection(favoritesBox);
+        if (list != null) {
+            for (int i = 0; i < list.getChildCount(); i++) {
+                updateChildSelection(list.getChildAt(i));
+            }
+        }
+    }
+
+    private void updateChildSelection(View v) {
+        if (v == null) return;
+        Object tag = v.getTag();
+        if (tag instanceof AppCell) {
+            AppCell h = (AppCell) tag;
+            if (h.entry == null) return;
+            boolean selected = controllerSelection && selectedKey != null
+                    && selectedKey.equals(keyOf(h.entry));
+            if (selected != h.selected) {
+                h.selected = selected;
+                applyCellSelected(h, selected, labelFor(h.entry));
+            }
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                updateChildSelection(group.getChildAt(i));
+            }
+        }
+    }
+
     private void refreshControllerSelection() {
-        rebuildFavorites();
-        adapter.notifyDataSetChanged();
+        updateVisibleSelection();
     }
 
     // ------------------------------------------------------------------
     // Rows
     // ------------------------------------------------------------------
+
+    private static final class AppCell {
+        LinearLayout cell;
+        BuiltinIconView icon;
+        TextView label;
+        Apps.Entry entry;
+        boolean selected;
+    }
+
+    private static final class RowHolder {
+        int columns;
+        LinearLayout row;
+        View[] cells;
+    }
 
     private Bitmap iconFor(Apps.Entry e) {
         return IconShape.apply(rawIconFor(e), prefs.iconShape());
@@ -2050,7 +2718,143 @@ final class AppDrawerOverlayView extends FrameLayout {
         }
         if (themed != null) return themed;
         if (e.icon != null) return e.icon;
-        return Apps.letterTile(e.label, Math.max(Ui.dp(context, 24), iconPx));
+        return Apps.letterTile(labelFor(e), Math.max(Ui.dp(context, 24), iconPx));
+    }
+
+    private View createAppCell() {
+        final LinearLayout cell = new LinearLayout(context);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER);
+        cell.setPadding(Ui.dp(context, 5), Ui.dp(context, 5),
+                Ui.dp(context, 5), Ui.dp(context, 5));
+        cell.setMinimumHeight(Ui.dp(context, 48));
+        cell.setClickable(true);
+        cell.setFocusable(true);
+
+        final AppCell holder = new AppCell();
+        holder.cell = cell;
+
+        BuiltinIconView icon = new BuiltinIconView(context);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        cell.addView(icon, new LinearLayout.LayoutParams(iconPx, iconPx));
+        holder.icon = icon;
+
+        TextView label = new TextView(context);
+        label.setTextColor(0xFFFFFFFF);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        label.setGravity(Gravity.CENTER);
+        label.setShadowLayer(Ui.dpf(context, 2.5f), 0, Ui.dpf(context, 1), 0xCC000000);
+        label.setSingleLine(true);
+        label.setMaxLines(1);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        llp.topMargin = Ui.dp(context, 3);
+        cell.addView(label, llp);
+        holder.label = label;
+
+        cell.setTag(holder);
+        cell.setOnClickListener(new OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (holder.entry != null) launchEntry(holder.entry);
+            }
+        });
+        cell.setOnLongClickListener(new OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                if (holder.entry == null) return false;
+                Haptics.longPress(v);
+                beginAppDrag(holder.entry, v);
+                return true;
+            }
+        });
+        cell.setOnTouchListener(new OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (draggingEntry == null || draggingCell != v) return false;
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_MOVE:
+                        moveAppDrag(event.getRawX(), event.getRawY());
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        finishAppDrag(event.getRawX(), event.getRawY());
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        cancelAppDrag();
+                        return true;
+                    default:
+                        return true;
+                }
+            }
+        });
+        return cell;
+    }
+
+    private void bindAppCell(View cellView, Apps.Entry e) {
+        Object tag = cellView == null ? null : cellView.getTag();
+        if (!(tag instanceof AppCell)) return;
+        AppCell h = (AppCell) tag;
+        h.entry = e;
+        if (e == null) {
+            h.cell.setVisibility(View.INVISIBLE);
+            h.icon.setVisibility(View.INVISIBLE);
+            h.label.setVisibility(View.INVISIBLE);
+            h.cell.setClickable(false);
+            h.cell.setFocusable(false);
+            h.cell.setContentDescription(null);
+            h.selected = false;
+            h.cell.setBackground(null);
+            return;
+        }
+        h.cell.setVisibility(View.VISIBLE);
+        h.cell.setClickable(true);
+        h.cell.setFocusable(true);
+        boolean showLabels = prefs.drawerLabels();
+        h.icon.setVisibility(View.VISIBLE);
+        ViewGroup.LayoutParams ilp = h.icon.getLayoutParams();
+        if (ilp != null && (ilp.width != iconPx || ilp.height != iconPx)) {
+            ilp.width = iconPx;
+            ilp.height = iconPx;
+            h.icon.setLayoutParams(ilp);
+        }
+        h.icon.setImageBitmap(iconFor(e));
+        h.icon.setBuiltInPackage(isBuiltinPkg(e.pkg) ? e.pkg : null);
+        String labelText = labelFor(e);
+        if (showLabels) {
+            h.label.setVisibility(View.VISIBLE);
+            if (!labelText.contentEquals(h.label.getText())) h.label.setText(labelText);
+            ViewGroup.LayoutParams llp = h.label.getLayoutParams();
+            if (llp instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams l = (LinearLayout.LayoutParams) llp;
+                if (l.topMargin != Ui.dp(context, 3)) {
+                    l.topMargin = Ui.dp(context, 3);
+                    h.label.setLayoutParams(l);
+                }
+            }
+        } else {
+            h.label.setVisibility(View.GONE);
+        }
+        int minHeight = Math.max(Ui.dp(context, 48),
+                iconPx + Ui.dp(context, showLabels ? 30 : 12));
+        if (h.cell.getMinimumHeight() != minHeight) h.cell.setMinimumHeight(minHeight);
+        boolean selected = controllerSelection && selectedKey != null
+                && selectedKey.equals(keyOf(e));
+        h.selected = selected;
+        applyCellSelected(h, selected, labelText);
+    }
+
+    private void applyCellSelected(AppCell h, boolean selected, String labelText) {
+        h.cell.setSelected(selected);
+        h.cell.setBackground(selected
+                ? Ui.focusRing(context, Ui.dpf(context, 12))
+                : Ui.ripple(context, Ui.dpf(context, 12)));
+        h.cell.setContentDescription(labelText);
+        try {
+            h.cell.setStateDescription(Loc.s(context,
+                    selected ? "Selected" : "Not selected"));
+        } catch (Throwable ignored) {
+        }
     }
 
     private void beginAppDrag(Apps.Entry e, View cell) {
@@ -2161,87 +2965,6 @@ final class AppDrawerOverlayView extends FrameLayout {
         return super.dispatchTouchEvent(ev);
     }
 
-    private View makeAppRow(final Apps.Entry e) {
-        LinearLayout cell = new LinearLayout(context);
-        cell.setOrientation(LinearLayout.VERTICAL);
-        cell.setGravity(Gravity.CENTER);
-        cell.setPadding(Ui.dp(context, 5), Ui.dp(context, 5),
-                Ui.dp(context, 5), Ui.dp(context, 5));
-        boolean showLabels = prefs.drawerLabels();
-        cell.setMinimumHeight(iconPx + Ui.dp(context, showLabels ? 30 : 12));
-        cell.setContentDescription(store.labelFor(Item.app(e.pkg, e.activity), e.label));
-        boolean selected = controllerSelection && selectedKey != null
-                && selectedKey.equals(keyOf(e));
-        cell.setBackground(selected
-                ? Ui.focusRing(context, Ui.dpf(context, 12))
-                : Ui.ripple(context, Ui.dpf(context, 12)));
-        if (selected) {
-            cell.setScaleX(0.92f);
-            cell.setScaleY(0.92f);
-            cell.animate().scaleX(1f).scaleY(1f)
-                    .setDuration(140)
-                    .setInterpolator(new DecelerateInterpolator(1.8f))
-                    .start();
-        }
-        cell.setClickable(true);
-        cell.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                launchEntry(e);
-            }
-        });
-        cell.setOnLongClickListener(new OnLongClickListener() {
-            @Override
-            public boolean onLongClick(View v) {
-                Haptics.longPress(cell);
-                beginAppDrag(e, cell);
-                return true;
-            }
-        });
-        cell.setOnTouchListener(new OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                if (draggingEntry == null || draggingCell != v) return false;
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_MOVE:
-                        moveAppDrag(event.getRawX(), event.getRawY());
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                        finishAppDrag(event.getRawX(), event.getRawY());
-                        return true;
-                    case MotionEvent.ACTION_CANCEL:
-                        cancelAppDrag();
-                        return true;
-                    default:
-                        return true;
-                }
-            }
-        });
-
-        BuiltinIconView icon = new BuiltinIconView(context);
-        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        icon.setImageBitmap(iconFor(e));
-        icon.setBuiltInPackage(e.pkg);
-        cell.addView(icon, new LinearLayout.LayoutParams(iconPx, iconPx));
-        if (showLabels) {
-            String labelText = store.labelFor(Item.app(e.pkg, e.activity), e.label);
-            android.widget.TextView label = new android.widget.TextView(context);
-            label.setText(labelText);
-            label.setTextColor(0xFFFFFFFF);
-            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 9f);
-            label.setGravity(Gravity.CENTER);
-            label.setShadowLayer(Ui.dpf(context, 2.5f), 0, Ui.dpf(context, 1), 0xB3000000);
-            label.setSingleLine(true);
-            label.setMaxLines(1);
-            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            llp.topMargin = Ui.dp(context, 3);
-            cell.addView(label, llp);
-        }
-        return cell;
-    }
-
     private final class DrawerAdapter extends BaseAdapter {
         @Override
         public int getCount() {
@@ -2261,21 +2984,35 @@ final class AppDrawerOverlayView extends FrameLayout {
 
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
-            LinearLayout row = new LinearLayout(context);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBaselineAligned(false);
+            LinearLayout row;
+            RowHolder holder;
+            if (convertView instanceof LinearLayout
+                    && convertView.getTag() instanceof RowHolder
+                    && ((RowHolder) convertView.getTag()).columns == columns) {
+                row = (LinearLayout) convertView;
+                holder = (RowHolder) row.getTag();
+            } else {
+                row = new LinearLayout(context);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setBaselineAligned(false);
+                holder = new RowHolder();
+                holder.columns = columns;
+                holder.row = row;
+                holder.cells = new View[columns];
+                for (int c = 0; c < columns; c++) {
+                    View cell = createAppCell();
+                    holder.cells[c] = cell;
+                    row.addView(cell, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                }
+                row.setTag(holder);
+            }
             int first = position * columns;
             for (int c = 0; c < columns; c++) {
                 int index = first + c;
-                if (index < shownApps.size()) {
-                    View cell = makeAppRow(shownApps.get(index));
-                    row.addView(cell, new LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                } else {
-                    row.addView(new Space(context), new LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                }
+                bindAppCell(holder.cells[c],
+                        index < shownApps.size() ? shownApps.get(index) : null);
             }
             return row;
         }

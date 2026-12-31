@@ -59,6 +59,14 @@ final class FanCurve {
     private static final String[] AUTO = new String[3];
     private static float autoTrip = -1f;
 
+    private static volatile String cachedCurveKey;
+    private static volatile int[][] cachedCurvePoints;
+    private static String cachedHoldKey;
+    private static String cachedHoldCurve;
+    private static final Object STOCK_LOCK = new Object();
+    private static final Object HOLD_LOCK = new Object();
+    private static final Object CURVE_CACHE_LOCK = new Object();
+
     /** Fixed low-noise curve for a performance-preset fan mode, or null. */
     static String factoryPreset(int mode) {
         if (mode == FanProfile.MODE_SMALL) return SMALL;
@@ -75,7 +83,9 @@ final class FanCurve {
     static String presetCurve(Prefs prefs, int mode) {
         if (factoryPreset(mode) == null) return null;
         String saved = prefs == null ? null : prefs.fanPresetCurve(mode);
-        if (saved != null && !saved.isEmpty()) return saved;
+        if (saved != null && !saved.isEmpty()) {
+            return sanitizeCurve(saved, factoryPreset(mode));
+        }
         return calibratedPreset(mode);
     }
 
@@ -83,7 +93,7 @@ final class FanCurve {
     static String customCurve(Prefs prefs) {
         String saved = prefs == null ? null : prefs.fanCurve();
         if (saved == null || saved.trim().isEmpty()) return DEFAULT;
-        return ensureTerminal(saved);
+        return sanitizeCurve(saved, DEFAULT);
     }
 
     /** Curves driven by Pavo's duty controller; null means firmware-owned STOCK. */
@@ -92,11 +102,39 @@ final class FanCurve {
         if (mode == FanProfile.MODE_HOLD) {
             int target = prefs == null ? 65 : prefs.fanHoldTargetC();
             int duty = prefs == null ? 100 : prefs.fanHoldDuty();
-            return holdServiceCurve(prefs, target, duty);
+            return holdFlatCurve(target, duty);
         }
         if (mode == FanProfile.MODE_CUSTOM) return customCurve(prefs);
         if (mode == PerfTuner.FAN_SMART) {
             return prefs != null && prefs.hasFanStockCurve() ? stockCurve(prefs) : null;
+        }
+        return presetCurve(prefs, mode);
+    }
+
+    /**
+     * Curve resolver honouring per-app profile fields (curve, STOCK edit and
+     * HOLD target/duty) instead of reading global preferences.
+     */
+    static String managedCurve(Prefs prefs, FanProfile profile, boolean perApp) {
+        if (profile == null) return null;
+        int mode = profile.mode;
+        if (mode == PerfTuner.FAN_HIGH) return flat(100);
+        if (mode == FanProfile.MODE_HOLD) {
+            return holdFlatCurve(profile.holdTargetC, profile.holdDutyPct);
+        }
+        if (mode == FanProfile.MODE_CUSTOM) {
+            if (perApp) return sanitizeCurve(profile.curve, DEFAULT);
+            return customCurve(prefs);
+        }
+        if (mode == PerfTuner.FAN_SMART) {
+            if (perApp) {
+                return profile.stockCurve == null || profile.stockCurve.isEmpty()
+                        ? null : sanitizeCurve(profile.stockCurve, STOCK_DEFAULT);
+            }
+            return prefs != null && prefs.hasFanStockCurve() ? stockCurve(prefs) : null;
+        }
+        if (perApp) {
+            return sanitizeCurve(profile.curve, presetCurve(prefs, mode));
         }
         return presetCurve(prefs, mode);
     }
@@ -107,7 +145,9 @@ final class FanCurve {
      */
     static String stockCurve(Prefs prefs) {
         String override = prefs == null ? null : prefs.fanStockCurve();
-        if (override != null && !override.isEmpty()) return ensureTerminal(override);
+        if (override != null && !override.isEmpty()) {
+            return sanitizeCurve(override, STOCK_DEFAULT);
+        }
         return systemStockCurveCache;
     }
 
@@ -117,23 +157,29 @@ final class FanCurve {
 
     /**
      * Reads Odin Settings > Fan speed control curve through PServer. Returns
-     * true when the curve changed. Runs on a worker thread; throttled so the
-     * fan screen can call it from its poll loop.
+     * true when the curve changed. Runs on a worker thread; the 30 s throttle
+     * applies even while PServer is unavailable or the XML is malformed.
      */
     static boolean refreshSystemStockCurve(Context context) {
         long now = SystemClock.uptimeMillis();
-        if (systemStockLoaded && now - systemStockCheckedAt < 30_000L) return false;
-        systemStockCheckedAt = now;
+        synchronized (STOCK_LOCK) {
+            if (systemStockCheckedAt != 0L && now - systemStockCheckedAt < 30_000L) {
+                return false;
+            }
+            systemStockCheckedAt = now;
+        }
         if (!PServer.available()) return false;
         String xml = PServer.exec(
                 "cat /data/user/0/com.odin.settings/shared_prefs/config.xml"
-                        + " 2>/dev/null", 1500L);
+                        + " 2>/dev/null", 2500L);
         String parsed = vendorStockCurveFromXml(xml);
-        systemStockLoaded = true;
         if (parsed == null) return false;
-        boolean changed = !parsed.equals(systemStockCurveCache);
-        if (changed) systemStockCurveCache = parsed;
-        return changed;
+        synchronized (STOCK_LOCK) {
+            systemStockLoaded = true;
+            boolean changed = !parsed.equals(systemStockCurveCache);
+            if (changed) systemStockCurveCache = parsed;
+            return changed;
+        }
     }
 
     /** Parses the Gson curve JSON stored in Odin Settings' config.xml. */
@@ -155,8 +201,12 @@ final class FanCurve {
             if (!ma.find() || !mb.find()) continue;
             try {
                 float t = Float.parseFloat(ma.group(1));
-                int d = clamp(Math.round(Float.parseFloat(mb.group(1))), 0, 100);
-                points.add(new int[]{Math.round(t), d});
+                float d0 = Float.parseFloat(mb.group(1));
+                if (!Float.isFinite(t) || !Float.isFinite(d0)) continue;
+                int tRounded = Math.round(t);
+                if (tRounded < -50 || tRounded > 300) continue;
+                int d = clamp(Math.round(d0), 0, 100);
+                points.add(new int[]{tRounded, d});
             } catch (Throwable ignored) {
             }
         }
@@ -166,11 +216,23 @@ final class FanCurve {
     /** Samples Odin's multi-point stock curve into the 30-100 C editor grid. */
     static String sampleVendorPoints(List<int[]> raw) {
         if (raw == null || raw.size() < 2) return null;
+        List<int[]> valid = new ArrayList<>();
         int maxTemp = Integer.MIN_VALUE;
-        for (int[] p : raw) maxTemp = Math.max(maxTemp, p[0]);
-        boolean fahrenheit = maxTemp > 140;
-        TreeMap<Integer, Integer> byTemp = new TreeMap<>();
+        int minTemp = Integer.MAX_VALUE;
         for (int[] p : raw) {
+            if (p == null || p.length < 2) continue;
+            if (p[0] < -50 || p[0] > 300) continue;
+            valid.add(new int[]{p[0], clamp(p[1], 0, 100)});
+            maxTemp = Math.max(maxTemp, p[0]);
+            minTemp = Math.min(minTemp, p[0]);
+        }
+        if (valid.size() < 2) return null;
+        // Odin's Celsius curves start near 0 and top out near 105 C. Also treat
+        // a curve starting at/above freezing (32) as Fahrenheit so short curves
+        // whose maximum stays under 140 F are not misread as Celsius.
+        boolean fahrenheit = maxTemp > 110 || (minTemp >= 32 && maxTemp > 90);
+        TreeMap<Integer, Integer> byTemp = new TreeMap<>();
+        for (int[] p : valid) {
             int t = p[0];
             if (fahrenheit) t = Math.round((t - 32) * 5f / 9f);
             int d = clamp(p[1], 0, 100);
@@ -230,7 +292,7 @@ final class FanCurve {
     }
 
     private static String adapt(String curve, float deltaC) {
-        if (Math.abs(deltaC) < 1f) return curve;
+        if (Math.abs(deltaC) < 1f) return sanitizeCurve(curve, factoryPreset(0));
         TreeMap<Integer, Integer> shifted = new TreeMap<>();
         for (int[] point : points(curve)) {
             int t = clamp(Math.round(point[0] + deltaC), 30, 100);
@@ -345,130 +407,82 @@ final class FanCurve {
 
     /** Pick the temperature that drives the curve: CPU, GPU, or the hotter one. */
     static float sourceTemp(float cpu, float gpu, int source) {
-        if (source == 0) return cpu > 0f ? cpu : gpu;
-        if (source == 1) return gpu > 0f ? gpu : cpu;
-        return Math.max(cpu, gpu);
-    }
-
-    /** One-sided target curve: the chosen duty at the target, guard above. */
-    static String holdCurve(float targetC) {
-        return holdCurve(targetC, 100);
-    }
-
-    static String holdCurve(float targetC, int dutyPct) {
-        int t = clamp(Math.round(targetC), 45, 85);
-        int d = clamp(dutyPct, 10, 100);
-        TreeMap<Integer, Integer> map = new TreeMap<>();
-        // Nine points from target-15 to the hold point, so the approach to the
-        // hold point can be edited in fine steps rather than four coarse ones.
-        int[] offsets = {15, 12, 9, 7, 5, 3, 2, 1, 0};
-        for (int offset : offsets) {
-            map.put(t - offset, holdDutyAt(offset, d));
-        }
-        StringBuilder b = new StringBuilder();
-        for (Map.Entry<Integer, Integer> e : map.entrySet()) {
-            if (b.length() > 0) b.append(',');
-            b.append(e.getKey()).append(':').append(e.getValue());
-        }
-        return b.toString();
-    }
-
-    /** Piecewise shape from no fan at target-15 to the chosen duty at target. */
-    private static int holdDutyAt(int offset, int duty) {
-        if (offset >= 15) return 0;
-        if (offset >= 10) {
-            return Math.round(duty * 0.10f * (15 - offset) / 5f);
-        }
-        if (offset >= 5) {
-            return Math.round(duty * (0.10f + 0.25f * (10 - offset) / 5f));
-        }
-        if (offset >= 2) {
-            return Math.round(duty * (0.35f + 0.40f * (5 - offset) / 3f));
-        }
-        if (offset == 1) return Math.round(duty * 0.875f);
-        return duty;
-    }
-
-    /** Saved custom HOLD curve, or the generated curve ending at the target. */
-    static String holdCurve(Prefs prefs, float targetC, int dutyPct) {
-        String saved = prefs == null ? null : prefs.fanHoldCurve();
-        if (saved != null && !saved.isEmpty()) return saved;
-        return holdCurve(targetC, dutyPct);
+        boolean cpuOk = Float.isFinite(cpu) && cpu > 0f;
+        boolean gpuOk = Float.isFinite(gpu) && gpu > 0f;
+        float c = cpuOk ? cpu : 0f;
+        float g = gpuOk ? gpu : 0f;
+        if (source == 0) return cpuOk ? c : g;
+        if (source == 1) return gpuOk ? g : c;
+        return Math.max(c, g);
     }
 
     /**
-     * Flat HOLD curve: the fan simply runs at the chosen hold speed, and only
-     * climbs above the target (5 points per °C) as a guard. The old approach
-     * ramp meant low temperatures kept the fan well under the set speed.
+     * Unified HOLD curve: a flat run at the chosen duty up to the target, then
+     * a 5 %/C safety guard above it. Used by both the graph and every loop.
      */
-    /** Graph-only HOLD shape: a flat line ending at the hold point, no guard. */
-    static String holdDisplayCurve(float targetC, int dutyPct) {
-        int t = clamp(Math.round(targetC), 30, 95);
-        int d = clamp(dutyPct, 0, 100);
-        int start = Math.max(30, t - 15);
-        if (start >= t) return t + ":" + d;
-        return start + ":" + d + "," + t + ":" + d;
-    }
-
     static String holdFlatCurve(float targetC, int dutyPct) {
         int t = clamp(Math.round(targetC), 30, 95);
         int d = clamp(dutyPct, 0, 100);
-        java.util.TreeMap<Integer, Integer> map = new java.util.TreeMap<>();
-        map.put(Math.max(30, t - 15), d);
-        for (int dt = 0; dt <= 25; dt++) {
-            int temp = t + dt;
-            if (temp > 100) break;
-            int duty = dt == 0 ? d : Math.min(100, d + dt * 5);
-            map.put(temp, duty);
+        String key = t + ":" + d;
+        synchronized (HOLD_LOCK) {
+            if (key.equals(cachedHoldKey) && cachedHoldCurve != null) {
+                return cachedHoldCurve;
+            }
+            TreeMap<Integer, Integer> map = new TreeMap<>();
+            map.put(Math.max(30, t - 15), d);
+            for (int dt = 0; dt <= 25; dt++) {
+                int temp = t + dt;
+                if (temp > 100) break;
+                int duty = dt == 0 ? d : Math.min(100, d + dt * 5);
+                map.put(temp, duty);
+            }
+            StringBuilder b = new StringBuilder();
+            for (Map.Entry<Integer, Integer> e : map.entrySet()) {
+                if (b.length() > 0) b.append(',');
+                b.append(e.getKey()).append(':').append(e.getValue());
+            }
+            cachedHoldKey = key;
+            cachedHoldCurve = ensureTerminal(b.toString());
+            return cachedHoldCurve;
         }
-        StringBuilder b = new StringBuilder();
-        for (java.util.Map.Entry<Integer, Integer> e : map.entrySet()) {
-            if (b.length() > 0) b.append(',');
-            b.append(e.getKey()).append(':').append(e.getValue());
-        }
-        return ensureTerminal(b.toString());
     }
 
-    /**
-     * Hidden service curve for HOLD: flat at the set speed, with the guard
-     * above the target.
-     */
+    /** Graph and service share the same HOLD shape. */
+    static String holdDisplayCurve(float targetC, int dutyPct) {
+        return holdFlatCurve(targetC, dutyPct);
+    }
+
     static String holdServiceCurve(Prefs prefs, float targetC, int dutyPct) {
         return holdFlatCurve(targetC, dutyPct);
     }
 
-    /** @deprecated kept for older callers that still build the ramp. */
-    static String holdRampCurve(Prefs prefs, float targetC, int dutyPct) {
-        String base = holdCurve(prefs, targetC, dutyPct);
-        int t = clamp(Math.round(targetC), 45, 85);
-        int d = clamp(dutyPct, 10, 100);
-        TreeMap<Integer, Integer> map = new TreeMap<>();
-        for (int[] p : points(base)) {
-            map.put(p[0], p[1]);
-        }
-        for (int dt = 1; dt <= 25; dt++) {
-            int temp = t + dt;
-            if (temp > 100) break;
-            int guard = Math.min(100, d + Math.round(dt * 5f));
-            Integer old = map.get(temp);
-            if (old == null || guard > old) map.put(temp, guard);
-        }
-        StringBuilder b = new StringBuilder();
-        for (Map.Entry<Integer, Integer> e : map.entrySet()) {
-            if (b.length() > 0) b.append(',');
-            b.append(e.getKey()).append(':').append(e.getValue());
-        }
-        return ensureTerminal(b.toString());
+    /** Legacy HOLD entry points now resolve to the same unified curve. */
+    static String holdCurve(float targetC) {
+        return holdFlatCurve(targetC, 100);
     }
 
-    /** Stretch the curve horizontally so its hold point lands on newTarget. */
+    static String holdCurve(float targetC, int dutyPct) {
+        return holdFlatCurve(targetC, dutyPct);
+    }
+
+    static String holdCurve(Prefs prefs, float targetC, int dutyPct) {
+        return holdFlatCurve(targetC, dutyPct);
+    }
+
+    static String holdRampCurve(Prefs prefs, float targetC, int dutyPct) {
+        return holdFlatCurve(targetC, dutyPct);
+    }
+
+    /** Stretch the curve horizontally so its last/hold point lands on newTarget. */
     static String stretchCurve(String curve, int newTarget) {
         List<int[]> pts = points(curve);
-        if (pts.isEmpty()) return curve;
+        if (pts.isEmpty()) return sanitizeCurve(curve, DEFAULT);
         int anchor = 30;
         int oldTarget = pts.get(pts.size() - 1)[0];
-        int target = clamp(newTarget, 45, 85);
-        if (oldTarget <= anchor) return curve;
+        int target = clamp(newTarget, 30, 95);
+        if (oldTarget <= anchor || target == oldTarget) {
+            return ensureTerminal(curve);
+        }
         float factor = (target - anchor) / (float) (oldTarget - anchor);
         TreeMap<Integer, Integer> map = new TreeMap<>();
         for (int[] p : pts) {
@@ -476,14 +490,12 @@ final class FanCurve {
             Integer old = map.get(t);
             if (old == null || p[1] > old) map.put(t, p[1]);
         }
-        // Make sure the hold point itself lands exactly on the new target.
         map.put(target, pts.get(pts.size() - 1)[1]);
-        StringBuilder b = new StringBuilder();
+        List<int[]> out = new ArrayList<>();
         for (Map.Entry<Integer, Integer> e : map.entrySet()) {
-            if (b.length() > 0) b.append(',');
-            b.append(e.getKey()).append(':').append(e.getValue());
+            out.add(new int[]{e.getKey(), e.getValue()});
         }
-        return b.toString();
+        return serialize(out);
     }
 
     /** Move every point by deltaC, keeping the edited shape around the hold. */
@@ -494,20 +506,18 @@ final class FanCurve {
             Integer old = map.get(t);
             if (old == null || p[1] > old) map.put(t, p[1]);
         }
-        StringBuilder b = new StringBuilder();
+        List<int[]> out = new ArrayList<>();
         for (Map.Entry<Integer, Integer> e : map.entrySet()) {
-            if (b.length() > 0) b.append(',');
-            b.append(e.getKey()).append(':').append(e.getValue());
+            out.add(new int[]{e.getKey(), e.getValue()});
         }
-        return b.toString();
+        return ensureTerminal(serialize(out));
     }
 
-    /** Change only the final (hold) point's duty. */
+    /** Change only the final point's duty. */
     static String setLastDuty(String curve, int duty) {
         List<int[]> pts = points(curve);
-        if (pts.isEmpty()) return curve;
-        int[] last = pts.get(pts.size() - 1);
-        last[1] = clamp(duty, 0, 100);
+        if (pts.isEmpty()) return sanitizeCurve(curve, DEFAULT);
+        pts.get(pts.size() - 1)[1] = clamp(duty, 0, 100);
         return serialize(pts);
     }
 
@@ -521,7 +531,8 @@ final class FanCurve {
     }
 
     /** 15 control points at 5 °C intervals at one duty level. */
-    static String flat(int duty) {        int d = clamp(duty, 0, 100);
+    static String flat(int duty) {
+        int d = clamp(duty, 0, 100);
         StringBuilder b = new StringBuilder();
         for (int t = 30; t <= 100; t += 5) {
             if (b.length() > 0) b.append(',');
@@ -530,29 +541,108 @@ final class FanCurve {
         return b.toString();
     }
 
-    static List<int[]> points(String curve) {
+    private static List<int[]> parseTokens(String curve) {
         List<int[]> out = new ArrayList<>();
-        if (curve == null) curve = DEFAULT;
+        if (curve == null || curve.trim().isEmpty()) return out;
         String[] parts = curve.split(",");
         for (String part : parts) {
             String[] pair = part.trim().split(":");
             if (pair.length != 2) continue;
             try {
-                int t = clamp(Math.round(Float.parseFloat(pair[0])), 30, 100);
-                int d = clamp(Math.round(Float.parseFloat(pair[1])), 0, 100);
-                out.add(new int[]{t, d});
+                float tf = Float.parseFloat(pair[0].trim());
+                float df = Float.parseFloat(pair[1].trim());
+                if (!Float.isFinite(tf) || !Float.isFinite(df)) continue;
+                if (tf < 30f || tf > 100f || df < 0f || df > 100f) continue;
+                out.add(new int[]{Math.round(tf), Math.round(df)});
             } catch (Throwable ignored) {
             }
         }
-        if (out.isEmpty()) {
-            parts = DEFAULT.split(",");
-            for (String part : parts) {
-                String[] pair = part.split(":");
-                out.add(new int[]{Integer.parseInt(pair[0]), Integer.parseInt(pair[1])});
+        return out;
+    }
+
+    /** Sorted, unique, clamped points with a 100 °C end stop. */
+    private static List<int[]> normalizePoints(List<int[]> raw) {
+        List<int[]> sorted = new ArrayList<>();
+        if (raw != null) {
+            for (int[] p : raw) {
+                if (p == null || p.length < 2) continue;
+                int t = clamp(p[0], 30, 100);
+                int d = clamp(p[1], 0, 100);
+                sorted.add(new int[]{t, d});
             }
         }
-        out.sort(Comparator.comparingInt(a -> a[0]));
-        return out;
+        sorted.sort(Comparator.comparingInt(a -> a[0]));
+        List<int[]> unique = new ArrayList<>();
+        for (int[] p : sorted) {
+            if (!unique.isEmpty() && unique.get(unique.size() - 1)[0] == p[0]) {
+                int[] last = unique.get(unique.size() - 1);
+                if (p[1] > last[1]) last[1] = p[1];
+            } else {
+                unique.add(p);
+            }
+        }
+        if (unique.isEmpty()) {
+            unique.addAll(parseTokens(DEFAULT));
+        } else if (unique.size() == 1) {
+            int[] only = unique.get(0);
+            if (only[0] > 30) {
+                unique.add(0, new int[]{30, only[1]});
+            } else if (only[0] < 100) {
+                unique.add(new int[]{100, only[1]});
+            }
+        }
+        if (unique.isEmpty()) {
+            unique.add(new int[]{30, 0});
+            unique.add(new int[]{100, 100});
+        }
+        if (unique.get(unique.size() - 1)[0] < 100) {
+            unique.add(new int[]{100, unique.get(unique.size() - 1)[1]});
+        }
+        return unique;
+    }
+
+    private static String format(List<int[]> points) {
+        StringBuilder b = new StringBuilder();
+        for (int[] p : points) {
+            if (b.length() > 0) b.append(',');
+            b.append(p[0]).append(':').append(p[1]);
+        }
+        return b.toString();
+    }
+
+    private static boolean hasTwoTemperatures(List<int[]> parsed) {
+        if (parsed.size() < 2) return false;
+        boolean[] seen = new boolean[101];
+        int distinct = 0;
+        for (int[] p : parsed) {
+            if (p[0] >= 30 && p[0] <= 100 && !seen[p[0]]) {
+                seen[p[0]] = true;
+                distinct++;
+            }
+        }
+        return distinct >= 2;
+    }
+
+    /** Parsed, validated control points (cache-friendly for the controller). */
+    static List<int[]> points(String curve) {
+        List<int[]> parsed = parseTokens(curve);
+        if (!hasTwoTemperatures(parsed)) {
+            parsed = parseTokens(DEFAULT);
+        }
+        return normalizePoints(parsed);
+    }
+
+    static boolean isValidCurve(String curve) {
+        return hasTwoTemperatures(parseTokens(curve));
+    }
+
+    /** Validate/repair any curve string and preserve its shape (no densifying). */
+    static String sanitizeCurve(String curve, String fallback) {
+        List<int[]> parsed = parseTokens(curve);
+        if (hasTwoTemperatures(parsed)) return serialize(parsed);
+        List<int[]> fb = parseTokens(fallback);
+        if (hasTwoTemperatures(fb)) return serialize(fb);
+        return format(normalizePoints(parseTokens(DEFAULT)));
     }
 
     /** Re-sample a curve at 5 °C intervals, preserving its approximate shape. */
@@ -568,39 +658,51 @@ final class FanCurve {
 
     /** Ensure the graph always has a handle on the 100 °C end stop. */
     static String ensureTerminal(String curve) {
-        List<int[]> pts = points(curve);
-        if (pts.isEmpty()) return DEFAULT;
-        int last = pts.get(pts.size() - 1)[0];
-        if (last < 100) {
-            pts.add(new int[]{100, pts.get(pts.size() - 1)[1]});
-        }
-        return serialize(pts);
+        return serialize(points(curve));
     }
 
     static String serialize(List<int[]> points) {
-        StringBuilder b = new StringBuilder();
-        for (int[] p : points) {
-            if (b.length() > 0) b.append(',');
-            b.append(clamp(p[0], 30, 100)).append(':')
-                    .append(clamp(p[1], 0, 100));
+        return format(normalizePoints(points));
+    }
+
+    private static int[][] cachedTable(String curve) {
+        String key = curve == null ? DEFAULT : curve;
+        int[][] table = cachedCurvePoints;
+        if (key.equals(cachedCurveKey) && table != null) return table;
+        synchronized (CURVE_CACHE_LOCK) {
+            if (key.equals(cachedCurveKey) && cachedCurvePoints != null) {
+                return cachedCurvePoints;
+            }
+            List<int[]> pts = points(key);
+            int[][] built = new int[pts.size()][2];
+            for (int i = 0; i < pts.size(); i++) {
+                built[i][0] = pts.get(i)[0];
+                built[i][1] = pts.get(i)[1];
+            }
+            cachedCurveKey = key;
+            cachedCurvePoints = built;
+            return built;
         }
-        return b.toString();
     }
 
     static int dutyAt(String curve, float temperature) {
-        List<int[]> points = points(curve);
-        if (points.isEmpty()) return 50;
-        if (temperature <= points.get(0)[0]) return points.get(0)[1];
-        for (int i = 1; i < points.size(); i++) {
-            int t0 = points.get(i - 1)[0], d0 = points.get(i - 1)[1];
-            int t1 = points.get(i)[0], d1 = points.get(i)[1];
+        int[][] points = cachedTable(curve);
+        if (points.length == 0) return 50;
+        if (Float.isNaN(temperature) || temperature == Float.POSITIVE_INFINITY) {
+            return points[points.length - 1][1];
+        }
+        if (!Float.isFinite(temperature)) return points[0][1];
+        if (temperature <= points[0][0]) return points[0][1];
+        for (int i = 1; i < points.length; i++) {
+            int t0 = points[i - 1][0], d0 = points[i - 1][1];
+            int t1 = points[i][0], d1 = points[i][1];
             if (temperature <= t1) {
                 if (t1 <= t0) return d1;
                 float f = (temperature - t0) / (float) (t1 - t0);
                 return Math.round(d0 + (d1 - d0) * f);
             }
         }
-        return points.get(points.size() - 1)[1];
+        return points[points.length - 1][1];
     }
 
     static String formatTempDuty(int t, int d) {

@@ -77,6 +77,9 @@ final class TouchMapOverlayEditor extends FrameLayout {
     private float leftJoyAlpha = 1f;
     private float rightJoyAlpha = 1f;
     private TextView layoutResizeHint;
+    private Backdrop capturedBackdrop;
+    private int panelWidth;
+    private int comboPanelWidth;
 
     TouchMapOverlayEditor(Context c, String target, String appLabel,
                           TouchMapStore store, Listener listener) {
@@ -157,8 +160,22 @@ final class TouchMapOverlayEditor extends FrameLayout {
             public void onClick(View v) {
             }
         });
+        int initialW = getResources().getDisplayMetrics().widthPixels;
+        panelWidth = Math.min(dp(330), Math.max(dp(200), initialW - dp(24)));
+        comboPanelWidth = panelWidth;
+        ScrollView panelScroll = new ScrollView(c);
+        panelScroll.setFillViewport(false);
+        panelScroll.setVerticalScrollBarEnabled(false);
+        panelScroll.setVerticalFadingEdgeEnabled(true);
+        panelScroll.setFadingEdgeLength(dp(18));
+        LinearLayout panelBody = new LinearLayout(c);
+        panelBody.setOrientation(LinearLayout.VERTICAL);
+        panelScroll.addView(panelBody, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(panelScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
-                dp(330), ViewGroup.LayoutParams.MATCH_PARENT,
+                panelWidth, ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.END | Gravity.TOP);
         panelLp.topMargin = dp(12);
         panelLp.rightMargin = dp(12);
@@ -168,18 +185,18 @@ final class TouchMapOverlayEditor extends FrameLayout {
         header.setLetterSpacing(0.12f);
         header.setPadding(dp(2), dp(2), dp(2), dp(8));
         header.setOnTouchListener(new PanelDrag(panel));
-        panel.addView(header, new LinearLayout.LayoutParams(
+        panelBody.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView game = text(appLabel, 15f, TEXT, true);
         game.setSingleLine(true);
         game.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        panel.addView(game);
+        panelBody.addView(game);
         TextView hint = text("Use EDIT LAYOUT to move, resize, hide or fade buttons.",
                 10f, MUTED, false);
         hint.setLineSpacing(dp(2), 1f);
         hint.setPadding(0, dp(3), 0, dp(6));
-        panel.addView(hint);
+        panelBody.addView(hint);
 
         TextView editLayout = chip("EDIT LAYOUT", ACCENT, 0x228BE9FF, 0x558BE9FF);
         editLayout.setGravity(Gravity.CENTER);
@@ -213,12 +230,12 @@ final class TouchMapOverlayEditor extends FrameLayout {
         LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         topLp.bottomMargin = dp(5);
-        panel.addView(topRow, topLp);
+        panelBody.addView(topRow, topLp);
 
         LinearLayout actions = new LinearLayout(c);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER_VERTICAL);
-        panel.addView(actions);
+        panelBody.addView(actions);
         TextView save = chip("SAVE", GREEN, 0x2669D98B, 0x5569D98B);
         save.setOnClickListener(new OnClickListener() {
             @Override
@@ -249,7 +266,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
         LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         modeLp.topMargin = dp(9);
-        panel.addView(modeRow, modeLp);
+        panelBody.addView(modeRow, modeLp);
         TextView modeLabel = text("RIGHT STICK", 9f, MUTED, true);
         modeLabel.setLetterSpacing(0.12f);
         modeRow.addView(modeLabel, new LinearLayout.LayoutParams(
@@ -266,13 +283,13 @@ final class TouchMapOverlayEditor extends FrameLayout {
         rightHint = text("", 8.5f, 0xCCFFFFFF, false);
         rightHint.setLineSpacing(dp(1), 1f);
         rightHint.setPadding(0, dp(3), 0, dp(5));
-        panel.addView(rightHint);
+        panelBody.addView(rightHint);
 
         LinearLayout buttonsRow = new LinearLayout(c);
         buttonsRow.setOrientation(LinearLayout.HORIZONTAL);
         buttonsRow.setGravity(Gravity.CENTER_VERTICAL);
         buttonsRow.setPadding(0, dp(5), 0, 0);
-        panel.addView(buttonsRow);
+        panelBody.addView(buttonsRow);
         TextView buttonsLabel = text("BUTTONS", 10f, MUTED, true);
         buttonsLabel.setLetterSpacing(0.12f);
         buttonsRow.addView(buttonsLabel, new LinearLayout.LayoutParams(0,
@@ -296,38 +313,31 @@ final class TouchMapOverlayEditor extends FrameLayout {
         currentList = new LinearLayout(c);
         currentList.setOrientation(LinearLayout.VERTICAL);
         currentList.setPadding(0, dp(3), 0, dp(3));
-        panel.addView(currentList, new LinearLayout.LayoutParams(
+        panelBody.addView(currentList, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView addLabel = text("ADD BUTTON", 10f, MUTED, true);
         addLabel.setLetterSpacing(0.12f);
         addLabel.setPadding(0, dp(4), 0, dp(4));
-        panel.addView(addLabel);
+        panelBody.addView(addLabel);
         paletteRow = new LinearLayout(c);
         paletteRow.setOrientation(LinearLayout.VERTICAL);
         paletteRow.setPadding(0, 0, 0, dp(3));
-        ScrollView paletteScroll = new ScrollView(c);
-        paletteScroll.setFillViewport(false);
-        paletteScroll.setVerticalScrollBarEnabled(false);
-        paletteScroll.setVerticalFadingEdgeEnabled(true);
-        paletteScroll.setFadingEdgeLength(dp(22));
-        paletteScroll.addView(paletteRow, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams paletteLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         paletteLp.topMargin = dp(2);
-        panel.addView(paletteScroll, paletteLp);
+        panelBody.addView(paletteRow, paletteLp);
 
         status = text("●  AUTO-SAVE", 8.5f, 0x99FFFFFF, false);
         status.setGravity(Gravity.END);
         status.setLetterSpacing(0.10f);
         status.setPadding(0, dp(9), 0, 0);
-        panel.addView(status);
+        panelBody.addView(status);
 
         comboPanel = buildComboPanel();
         comboPanel.setVisibility(GONE);
         comboPanelLp = new FrameLayout.LayoutParams(
-                dp(330), ViewGroup.LayoutParams.MATCH_PARENT,
+                comboPanelWidth, ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.END | Gravity.TOP);
         comboPanelLp.topMargin = dp(12);
         comboPanelLp.rightMargin = dp(12);
@@ -370,7 +380,8 @@ final class TouchMapOverlayEditor extends FrameLayout {
 
         layoutTools = buildLayoutTools();
         FrameLayout.LayoutParams toolsLp = new FrameLayout.LayoutParams(
-                dp(300), ViewGroup.LayoutParams.WRAP_CONTENT,
+                Math.min(dp(300), Math.max(dp(200), initialW - dp(24))),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
         toolsLp.topMargin = dp(58);
         toolsLp.leftMargin = dp(12);
@@ -383,12 +394,107 @@ final class TouchMapOverlayEditor extends FrameLayout {
         captureCardBackdrop();
     }
 
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w > 0) {
+            int nextPanel = Math.min(dp(330), Math.max(dp(200), w - dp(24)));
+            int nextTools = Math.min(dp(300), Math.max(dp(200), w - dp(24)));
+            boolean changed = false;
+            if (nextPanel != panelWidth) {
+                panelWidth = nextPanel;
+                comboPanelWidth = nextPanel;
+                changed = true;
+            }
+            if (panel != null && panel.getLayoutParams() != null
+                    && panel.getLayoutParams().width != panelWidth) {
+                panel.getLayoutParams().width = panelWidth;
+                panel.requestLayout();
+                changed = true;
+            }
+            if (comboPanel != null && comboPanelLp != null
+                    && comboPanelLp.width != comboPanelWidth) {
+                comboPanelLp.width = comboPanelWidth;
+                if (comboPanel.getParent() != null) {
+                    comboPanel.setLayoutParams(comboPanelLp);
+                }
+                changed = true;
+            }
+            if (layoutTools != null && layoutTools.getLayoutParams() != null
+                    && layoutTools.getLayoutParams().width != nextTools) {
+                layoutTools.getLayoutParams().width = nextTools;
+                layoutTools.requestLayout();
+            }
+            if (changed && oldw > 0) {
+                post(new Runnable() {
+                    @Override
+                    public void run() {
+                        applyCardPositions();
+                    }
+                });
+            }
+        }
+    }
+
     private void applyCardPositions() {
-        panel.setTranslationX(store.cardX(target));
-        panel.setTranslationY(store.cardY(target));
+        if (panel != null) {
+            float[] pos = clampPanelTranslation(panel,
+                    store.cardX(target), store.cardY(target));
+            panel.setTranslationX(pos[0]);
+            panel.setTranslationY(pos[1]);
+            if (Math.abs(pos[0] - store.cardX(target)) > 0.5f
+                    || Math.abs(pos[1] - store.cardY(target)) > 0.5f) {
+                store.saveCardPosition(target, pos[0], pos[1]);
+            }
+        }
         if (comboPanel != null) {
-            comboPanel.setTranslationX(store.comboX(target));
-            comboPanel.setTranslationY(store.comboY(target));
+            float[] pos = clampPanelTranslation(comboPanel,
+                    store.comboX(target), store.comboY(target));
+            comboPanel.setTranslationX(pos[0]);
+            comboPanel.setTranslationY(pos[1]);
+            if (Math.abs(pos[0] - store.comboX(target)) > 0.5f
+                    || Math.abs(pos[1] - store.comboY(target)) > 0.5f) {
+                store.saveComboPosition(target, pos[0], pos[1]);
+            }
+        }
+    }
+
+    /** Clamp a dragged panel so its full width and header stay on-screen. */
+    private float[] clampPanelTranslation(View target, float tx, float ty) {
+        int screenW = getWidth() > 0 ? getWidth()
+                : getResources().getDisplayMetrics().widthPixels;
+        int screenH = getHeight() > 0 ? getHeight()
+                : getResources().getDisplayMetrics().heightPixels;
+        int width = target == comboPanel ? comboPanelWidth : panelWidth;
+        ViewGroup.LayoutParams lp = target.getLayoutParams();
+        if (lp != null && lp.width > 0) width = lp.width;
+        if (width <= 0) width = target.getWidth();
+        if (width <= 0) width = Math.max(dp(200), screenW - dp(24));
+        int baseLeft = screenW - dp(12) - width;
+        int baseTop = dp(12);
+        float left = baseLeft + tx;
+        float maxLeft = Math.max(0, screenW - width);
+        left = Math.max(0, Math.min(maxLeft, left));
+        float top = baseTop + ty;
+        float headerHeight = Math.max(dp(44), dp(56));
+        top = Math.max(0, Math.min(Math.max(0, screenH - headerHeight), top));
+        return new float[]{left - baseLeft, top - baseTop};
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        releaseBackdrop();
+    }
+
+    void releaseBackdrop() {
+        Backdrop old = capturedBackdrop;
+        capturedBackdrop = null;
+        if (old != null && old.bitmap != null && !old.bitmap.isRecycled()) {
+            try {
+                old.bitmap.recycle();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -401,39 +507,61 @@ final class TouchMapOverlayEditor extends FrameLayout {
         Thread capture = new Thread(new Runnable() {
             @Override
             public void run() {
+                Backdrop result = null;
                 try {
-                    Thread.sleep(140L);
-                } catch (InterruptedException ignored) {
-                }
-                Backdrop captured = ScreenCaptureBackdrop.capture(context);
-                final Backdrop backdrop;
-                if (captured != null) {
-                    android.graphics.Bitmap stronger = Blur.blur(captured.bitmap, 18);
-                    if (stronger != captured.bitmap) captured.bitmap.recycle();
-                    backdrop = new Backdrop(stronger,
-                            captured.screenWidth, captured.screenHeight);
-                } else {
-                    backdrop = null;
-                }
-                post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (backdrop != null) {
-                            if (panel instanceof GlassPanel) {
-                                ((GlassPanel) panel).setBackdrop(backdrop);
-                            }
-                            if (comboPanel instanceof GlassPanel) {
-                                ((GlassPanel) comboPanel).setBackdrop(backdrop);
-                            }
-                            if (layoutTools instanceof GlassPanel) {
-                                ((GlassPanel) layoutTools).setBackdrop(backdrop);
-                            }
-                        }
-                        editor.setVisibility(VISIBLE);
-                        panel.setVisibility(VISIBLE);
-                        if (handle != null) handle.setVisibility(VISIBLE);
+                    try {
+                        Thread.sleep(140L);
+                    } catch (InterruptedException ignored) {
                     }
-                });
+                    Backdrop captured = ScreenCaptureBackdrop.capture(context);
+                    if (captured != null && captured.bitmap != null) {
+                        android.graphics.Bitmap stronger =
+                                Blur.blur(captured.bitmap, 18);
+                        if (stronger != captured.bitmap) captured.bitmap.recycle();
+                        result = stronger == null ? null : new Backdrop(stronger,
+                                captured.screenWidth, captured.screenHeight);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    final Backdrop backdrop = result;
+                    post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (backdrop != null && isAttachedToWindow()) {
+                                Backdrop old = capturedBackdrop;
+                                capturedBackdrop = backdrop;
+                                if (panel instanceof GlassPanel) {
+                                    ((GlassPanel) panel).setBackdrop(backdrop);
+                                }
+                                if (comboPanel instanceof GlassPanel) {
+                                    ((GlassPanel) comboPanel).setBackdrop(backdrop);
+                                }
+                                if (layoutTools instanceof GlassPanel) {
+                                    ((GlassPanel) layoutTools).setBackdrop(backdrop);
+                                }
+                                if (old != null && old.bitmap != null
+                                        && old.bitmap != backdrop.bitmap
+                                        && !old.bitmap.isRecycled()) {
+                                    try {
+                                        old.bitmap.recycle();
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            } else if (backdrop != null && backdrop.bitmap != null
+                                    && !backdrop.bitmap.isRecycled()) {
+                                try {
+                                    backdrop.bitmap.recycle();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            editor.setVisibility(VISIBLE);
+                            if (panel != null) {
+                                panel.setVisibility(comboPageVisible ? INVISIBLE : VISIBLE);
+                            }
+                            if (handle != null) handle.setVisibility(VISIBLE);
+                        }
+                    });
+                }
             }
         }, "touchmap-glass-capture");
         capture.setDaemon(true);
@@ -453,7 +581,10 @@ final class TouchMapOverlayEditor extends FrameLayout {
         GlassPanel tools = new GlassPanel(context, null, ACCENT, 0xA00B0E14, 16, true);
         tools.setOrientation(LinearLayout.VERTICAL);
         tools.setPadding(dp(12), dp(10), dp(12), dp(10));
-        tools.setClickable(true);
+        // Non-clickable background so taps outside the chips reach the editor
+        // underneath instead of being swallowed by the floating tool card.
+        tools.setClickable(false);
+        tools.setFocusable(false);
         tools.setVisibility(GONE);
         tools.setFrosted(true);
         tools.setBackdropScreenAnchored(true);
@@ -524,6 +655,14 @@ final class TouchMapOverlayEditor extends FrameLayout {
         return tools;
     }
 
+    private void clearSelection() {
+        selectedKind = 0;
+        selectedCode = -1;
+        selectedJoy = -1;
+        selectedComboKey = "";
+        updateLayoutTools();
+    }
+
     private TouchTarget selectedTarget() {
         if (selectedKind != 1 || selectedCode < 0) return null;
         for (TouchTarget t : editor.targets()) {
@@ -569,6 +708,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
     }
 
     private void setSelectedHidden(boolean hidden) {
+        if (!layoutEditing) return;
         if (selectedKind == 1) {
             TouchTarget t = selectedTarget();
             if (t == null) return;
@@ -591,6 +731,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
     }
 
     private void setSelectedAlpha(float alpha) {
+        if (!layoutEditing) return;
         if (selectedKind == 1) {
             TouchTarget t = selectedTarget();
             if (t == null) return;
@@ -613,6 +754,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
     }
 
     private void toggleSelectedHidden() {
+        if (!layoutEditing) return;
         setSelectedHidden(!selectedHidden());
         editor.invalidate();
         save(false);
@@ -641,6 +783,12 @@ final class TouchMapOverlayEditor extends FrameLayout {
             if (c != null) title = comboLabel(c).toUpperCase();
         }
         if (title == null) {
+            if (selectedKind != 0) {
+                selectedKind = 0;
+                selectedCode = -1;
+                selectedJoy = -1;
+                selectedComboKey = "";
+            }
             layoutToolTitle.setText("TAP A BUTTON TO ADJUST");
             layoutOpacity.setVisibility(GONE);
             layoutToolControls.setVisibility(GONE);
@@ -658,6 +806,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
     }
 
     private void adjustSelectedAlpha(float delta) {
+        if (!layoutEditing) return;
         float alpha = TouchTarget.clampAlpha(selectedAlpha() + delta);
         setSelectedAlpha(alpha);
         editor.invalidate();
@@ -677,11 +826,20 @@ final class TouchMapOverlayEditor extends FrameLayout {
             public void onClick(View v) {
             }
         });
+        ScrollView comboOuterScroll = new ScrollView(context);
+        comboOuterScroll.setFillViewport(false);
+        comboOuterScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout comboBody = new LinearLayout(context);
+        comboBody.setOrientation(LinearLayout.VERTICAL);
+        comboOuterScroll.addView(comboBody, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(comboOuterScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout top = new LinearLayout(context);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        card.addView(top);
+        comboBody.addView(top);
         TextView header = text("COMBOS", 11f, GREEN, true);
         header.setLetterSpacing(0.12f);
         header.setPadding(dp(2), dp(4), dp(2), dp(4));
@@ -703,11 +861,11 @@ final class TouchMapOverlayEditor extends FrameLayout {
                 10f, MUTED, false);
         hint.setLineSpacing(dp(2), 1f);
         hint.setPadding(0, dp(4), 0, dp(7));
-        card.addView(hint);
+        comboBody.addView(hint);
 
         LinearLayout actions = new LinearLayout(context);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        card.addView(actions);
+        comboBody.addView(actions);
         TextView edit = chip("EDIT TARGETS", ACCENT, 0x228BE9FF, 0x558BE9FF);
         edit.setOnClickListener(new OnClickListener() {
             @Override
@@ -735,26 +893,26 @@ final class TouchMapOverlayEditor extends FrameLayout {
         TextView listLabel = text("EXISTING COMBOS", 10f, MUTED, true);
         listLabel.setLetterSpacing(0.10f);
         listLabel.setPadding(0, dp(10), 0, dp(3));
-        card.addView(listLabel);
+        comboBody.addView(listLabel);
         comboList = new LinearLayout(context);
         comboList.setOrientation(LinearLayout.VERTICAL);
-        card.addView(comboList, new LinearLayout.LayoutParams(
+        comboBody.addView(comboList, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView newLabel = text("NEW COMBO", 10f, MUTED, true);
         newLabel.setLetterSpacing(0.10f);
         newLabel.setPadding(0, dp(12), 0, dp(4));
-        card.addView(newLabel);
+        comboBody.addView(newLabel);
 
         comboPending = new LinearLayout(context);
         comboPending.setOrientation(LinearLayout.HORIZONTAL);
         comboPending.setGravity(Gravity.CENTER_VERTICAL);
-        card.addView(comboPending, new LinearLayout.LayoutParams(
+        comboBody.addView(comboPending, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView pendingHint = text("First button is the gate; the second button names the combo.", 9.5f, MUTED, false);
         pendingHint.setPadding(0, dp(4), 0, 0);
-        card.addView(pendingHint);
+        comboBody.addView(pendingHint);
 
         TextView add = chip("ADD COMBO", GREEN, 0x2669D98B, 0x5569D98B);
         add.setGravity(Gravity.CENTER);
@@ -769,31 +927,24 @@ final class TouchMapOverlayEditor extends FrameLayout {
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         addLp.topMargin = dp(6);
-        card.addView(add, addLp);
+        comboBody.addView(add, addLp);
 
         TextView allLabel = text("ALL BUTTONS", 10f, MUTED, true);
         allLabel.setLetterSpacing(0.10f);
         allLabel.setPadding(0, dp(10), 0, dp(3));
-        card.addView(allLabel);
+        comboBody.addView(allLabel);
         comboPalette = new LinearLayout(context);
         comboPalette.setOrientation(LinearLayout.VERTICAL);
-        ScrollView comboScroll = new ScrollView(context);
-        comboScroll.setFillViewport(false);
-        comboScroll.setVerticalScrollBarEnabled(false);
-        comboScroll.setVerticalFadingEdgeEnabled(true);
-        comboScroll.setFadingEdgeLength(dp(22));
-        comboScroll.addView(comboPalette, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams comboScrollLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        comboScrollLp.topMargin = dp(2);
-        card.addView(comboScroll, comboScrollLp);
+        LinearLayout.LayoutParams comboPaletteLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        comboPaletteLp.topMargin = dp(2);
+        comboBody.addView(comboPalette, comboPaletteLp);
 
         comboStatus = text("●  AUTO-SAVE", 8.5f, 0x99FFFFFF, false);
         comboStatus.setGravity(Gravity.END);
         comboStatus.setLetterSpacing(0.10f);
         comboStatus.setPadding(0, dp(9), 0, 0);
-        card.addView(comboStatus);
+        comboBody.addView(comboStatus);
 
         refreshComboPending();
         refreshComboPalette();
@@ -865,6 +1016,9 @@ final class TouchMapOverlayEditor extends FrameLayout {
                 comboPalette.addView(row, rowLp);
             }
             boolean selected = pendingCombo.contains(code);
+            boolean blocked = pendingCombo.size() == 1
+                    && !pendingCombo.contains(code)
+                    && !TouchCombo.isValidPair(pendingCombo.get(0), code);
             int accent = TouchTarget.colorFor(code);
             TextView button = chip(TouchTarget.labelFor(code),
                     selected ? 0xFF061015 : accent,
@@ -872,6 +1026,10 @@ final class TouchMapOverlayEditor extends FrameLayout {
                     selected ? GREEN : withAlpha(accent, 0x99));
             button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
             button.setPadding(dp(5), dp(8), dp(5), dp(8));
+            if (blocked) {
+                button.setAlpha(0.35f);
+                button.setEnabled(false);
+            }
             button.setOnClickListener(new OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -894,6 +1052,12 @@ final class TouchMapOverlayEditor extends FrameLayout {
                     Toast.LENGTH_SHORT).show();
             return;
         } else {
+            if (pendingCombo.size() == 1
+                    && !TouchCombo.isValidPair(pendingCombo.get(0), code)) {
+                LToast.makeText(context, "Those two buttons cannot form a combo",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
             pendingCombo.add(code);
         }
         refreshComboPending();
@@ -947,8 +1111,18 @@ final class TouchMapOverlayEditor extends FrameLayout {
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        if (combos.size() >= TouchCombo.MAX_COUNT) {
+            LToast.makeText(context, "Combo limit reached",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         int modifier = pendingCombo.get(0);
         int button = pendingCombo.get(1);
+        if (!TouchCombo.isValidPair(modifier, button)) {
+            LToast.makeText(context, "Those two buttons cannot form a combo",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
         for (TouchCombo c : combos) {
             if (c.modifier == modifier) {
                 LToast.makeText(context, "That first button already gates a combo",
@@ -972,15 +1146,18 @@ final class TouchMapOverlayEditor extends FrameLayout {
         for (int i = combos.size() - 1; i >= 0; i--) {
             if (combos.get(i).key().equals(key)) combos.remove(i);
         }
+        if (selectedKind == 4 && selectedComboKey.equals(key)) clearSelection();
         editor.setCombos(combos);
         save(false);
         refreshComboList();
+        refreshComboPalette();
     }
 
     private void enterLayoutEdit() {
         save(false);
         layoutEditing = true;
         layoutEditReturnCombo = comboPageVisible;
+        clearSelection();
         editor.setComboEditable(true);
         editor.setLayoutEditing(true);
         panel.setVisibility(View.GONE);
@@ -997,6 +1174,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
 
     private void exitLayoutEdit() {
         layoutEditing = false;
+        clearSelection();
         editor.setComboEditable(false);
         editor.setLayoutEditing(false);
         if (layoutTools != null) layoutTools.setVisibility(GONE);
@@ -1183,6 +1361,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
 
     private void addLeftJoy() {
         useStick = true;
+        clearSelection();
         editor.setLayout(editor.targets(), editor.stick(), true, right);
         save(false);
         refreshLists();
@@ -1195,6 +1374,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
             return;
         }
         useStick = false;
+        clearSelection();
         editor.setLayout(editor.targets(), editor.stick(), false, right);
         save(false);
         refreshLists();
@@ -1205,6 +1385,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
         TouchStick zone = store.rightZone(target, RightStick.JOYSTICK);
         right = new RightStick(RightStick.JOYSTICK, zone);
         store.setRightMode(target, RightStick.JOYSTICK);
+        clearSelection();
         editor.setLayout(editor.targets(), editor.stick(), useStick, right);
         save(false);
         refreshMode();
@@ -1222,6 +1403,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
         }
         right = new RightStick(RightStick.OFF, store.rightZone(target, RightStick.OFF));
         store.setRightMode(target, RightStick.OFF);
+        clearSelection();
         editor.setLayout(editor.targets(), editor.stick(), useStick, right);
         save(false);
         refreshMode();
@@ -1235,6 +1417,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
         float x = 0.62f + (n % 3) * 0.055f;
         float y = 0.52f + ((n / 3) % 3) * 0.06f;
         list.add(new TouchTarget(code, TouchTarget.labelFor(code), x, y));
+        clearSelection();
         editor.setLayout(list, editor.stick(), useStick, right);
         save(false);
         refreshLists();
@@ -1250,6 +1433,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        clearSelection();
         editor.setLayout(list, editor.stick(), useStick, right);
         save(false);
         refreshLists();
@@ -1270,6 +1454,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
         TouchStick zone = store.rightZone(target, next);
         store.setRightMode(target, next);
         right = new RightStick(next, zone);
+        clearSelection();
         editor.setLayout(editor.targets(), editor.stick(), useStick, right);
         save(false);
         refreshMode();
@@ -1334,6 +1519,7 @@ final class TouchMapOverlayEditor extends FrameLayout {
 
     private final class PanelDrag implements OnTouchListener {
         private final View target;
+        private int activePointer = MotionEvent.INVALID_POINTER_ID;
         private float downX;
         private float downY;
         private float startTx;
@@ -1347,35 +1533,64 @@ final class TouchMapOverlayEditor extends FrameLayout {
         public boolean onTouch(View v, MotionEvent e) {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    downX = e.getRawX();
-                    downY = e.getRawY();
+                    activePointer = e.getPointerId(0);
+                    downX = e.getRawX(0);
+                    downY = e.getRawY(0);
                     startTx = target.getTranslationX();
                     startTy = target.getTranslationY();
+                    disallowScrollIntercept(v, true);
+                    Haptics.tick(target);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
-                    float tx = startTx + e.getRawX() - downX;
-                    float ty = startTy + e.getRawY() - downY;
-                    int w = getResources().getDisplayMetrics().widthPixels;
-                    int h = getResources().getDisplayMetrics().heightPixels;
-                    float maxLeft = -(w - panel.getWidth() - dp(24));
-                    tx = Math.max(maxLeft, Math.min(0f, tx));
-                    ty = Math.max(-dp(240), Math.min(dp(240), ty));
-                    target.setTranslationX(tx);
-                    target.setTranslationY(ty);
+                    if (activePointer == MotionEvent.INVALID_POINTER_ID) return true;
+                    int index = e.findPointerIndex(activePointer);
+                    if (index < 0) return true;
+                    float tx = startTx + e.getRawX(index) - downX;
+                    float ty = startTy + e.getRawY(index) - downY;
+                    float[] pos = clampPanelTranslation(target, tx, ty);
+                    target.setTranslationX(pos[0]);
+                    target.setTranslationY(pos[1]);
                     return true;
                 }
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    if (target == panel) {
-                        store.saveCardPosition(TouchMapOverlayEditor.this.target,
-                                target.getTranslationX(), target.getTranslationY());
-                    } else if (target == comboPanel) {
-                        store.saveComboPosition(TouchMapOverlayEditor.this.target,
-                                target.getTranslationX(), target.getTranslationY());
+                case MotionEvent.ACTION_POINTER_UP:
+                    if (e.getPointerId(e.getActionIndex()) == activePointer) {
+                        activePointer = MotionEvent.INVALID_POINTER_ID;
+                        disallowScrollIntercept(v, false);
+                        savePanelPosition();
                     }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (e.getPointerId(e.getActionIndex()) != activePointer) return true;
+                    activePointer = MotionEvent.INVALID_POINTER_ID;
+                    disallowScrollIntercept(v, false);
+                    savePanelPosition();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    activePointer = MotionEvent.INVALID_POINTER_ID;
+                    disallowScrollIntercept(v, false);
+                    target.setTranslationX(startTx);
+                    target.setTranslationY(startTy);
                     return true;
             }
             return false;
+        }
+
+        private void disallowScrollIntercept(View child, boolean disallow) {
+            android.view.ViewParent p = child.getParent();
+            while (p != null) {
+                if (p instanceof ScrollView) p.requestDisallowInterceptTouchEvent(disallow);
+                p = p.getParent();
+            }
+        }
+
+        private void savePanelPosition() {
+            if (target == panel) {
+                store.saveCardPosition(TouchMapOverlayEditor.this.target,
+                        target.getTranslationX(), target.getTranslationY());
+            } else if (target == comboPanel) {
+                store.saveComboPosition(TouchMapOverlayEditor.this.target,
+                        target.getTranslationX(), target.getTranslationY());
+            }
         }
     }
 
@@ -1384,8 +1599,10 @@ final class TouchMapOverlayEditor extends FrameLayout {
         t.setLetterSpacing(0.05f);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(9), dp(6), dp(9), dp(6));
+        t.setMinHeight(dp(38));
         t.setBackground(Ui.rounded(fill, dp(9), border, dp(1)));
         t.setClickable(true);
+        t.setFocusable(true);
         return t;
     }
 
