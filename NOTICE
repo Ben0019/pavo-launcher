@@ -24,3 +24,9 @@ Bundled font families (assets/fonts) come from Google Fonts and are licensed
 under the SIL Open Font License 1.1. License texts are in assets/fonts/licenses:
 Poppins, Instrument Serif, Bebas Neue, Chakra Petch, Silkscreen, VT323, Barlow,
 Barlow Condensed, Kanit and DM Mono.
+
+The screen recorder's compact mode uses FFmpeg 7.1.1 and x264,
+licensed under the GNU General Public License version 2 or later.
+Source: https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz and
+https://code.videolan.org/videolan/x264. The arm64 build flags are in
+tools/build-ffmpeg.sh; the license texts are in assets/licenses/.

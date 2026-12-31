@@ -41,6 +41,7 @@ public final class FanActivity extends PavoGlassActivity {
     static final int MODE_MEDIUM = FanProfile.MODE_MEDIUM;
     static final int MODE_LARGE = FanProfile.MODE_LARGE;
     static final int MODE_HOLD = FanProfile.MODE_HOLD;
+    static final int MODE_CUSTOM = FanProfile.MODE_CUSTOM;
 
     private int accent = 0xFFA9BEFF;
     private static final int TEXT = 0xF2FFFFFF;
@@ -53,10 +54,10 @@ public final class FanActivity extends PavoGlassActivity {
 
     private static final int[] MODE_VALUES = {
             PerfTuner.FAN_OFF, PerfTuner.FAN_SMART, PerfTuner.FAN_HIGH,
-            MODE_SMALL, MODE_MEDIUM, MODE_LARGE, MODE_HOLD
+            MODE_SMALL, MODE_MEDIUM, MODE_LARGE, MODE_HOLD, MODE_CUSTOM
     };
     private static final String[] MODE_LABELS = {
-            "OFF", "STOCK", "HIGH", "SMALL", "MEDIUM", "LARGE", "HOLD"
+            "OFF", "STOCK", "HIGH", "SMALL", "MEDIUM", "LARGE", "HOLD", "CUSTOM"
     };
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -79,6 +80,7 @@ public final class FanActivity extends PavoGlassActivity {
     private TextView presetTitle;
     private LinearLayout presetRow1;
     private LinearLayout presetRow2;
+    private LinearLayout presetRow3;
     private LinearLayout autoFanRow;
     private TextView autoExitChip;
     private final List<TextView> autoBiasChips = new ArrayList<>();
@@ -391,27 +393,42 @@ public final class FanActivity extends PavoGlassActivity {
         }
         int chipIndex = chipIndexForFocus(focus);
         if (chipIndex >= 0) {
-            if (code == KeyEvent.KEYCODE_DPAD_UP && chipIndex < 3) {
+            int chipRow = chipIndex / 3;
+            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN
-                        && event.getRepeatCount() == 0) focusGraph();
-                return true;
-            }
-            if (code == KeyEvent.KEYCODE_DPAD_DOWN && chipIndex >= 3) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN
-                        && event.getRepeatCount() == 0) focusManual();
+                        && event.getRepeatCount() == 0) {
+                    if (code == KeyEvent.KEYCODE_DPAD_UP) {
+                        if (chipRow == 0) focusGraph();
+                        else focusChipAt(chipIndex - 3);
+                    } else {
+                        if (chipRow >= 2) focusManual();
+                        else focusChipAt(chipIndex + 3);
+                    }
+                }
                 return true;
             }
         }
-        boolean autoChipFocused = focus == autoExitChip;
-        if (!autoChipFocused) {
+        boolean manualAutoFocused = focus == autoChip;
+        if (manualAutoFocused) {
+            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN
+                        && event.getRepeatCount() == 0) {
+                    if (code == KeyEvent.KEYCODE_DPAD_UP) focusChipAt(5);
+                    else focusManual();
+                }
+                return true;
+            }
+        }
+        boolean autoBiasFocused = focus == autoExitChip;
+        if (!autoBiasFocused) {
             for (TextView chip : autoBiasChips) {
                 if (chip == focus) {
-                    autoChipFocused = true;
+                    autoBiasFocused = true;
                     break;
                 }
             }
         }
-        if (autoChipFocused) {
+        if (autoBiasFocused) {
             if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN
                         && event.getRepeatCount() == 0) {
@@ -564,14 +581,29 @@ public final class FanActivity extends PavoGlassActivity {
                 }
                 if (FanCurve.isPresetMode(mode)) {
                     // Editing a preset updates that preset's own default; it
-                    // does not fork into the editable CURVE profile.
+                    // does not fork into the editable CUSTOM profile.
                     prefs.setFanPresetCurve(mode, value);
                     curveController.reset();
                     updateLiveHint();
                     return;
                 }
-                // CURVE preset was removed; only HOLD and the three low-noise
-                // presets accept edits. Ignore graph edits in Stock/High.
+                if (mode == MODE_CUSTOM) {
+                    prefs.setFanCurve(value);
+                    curve = value;
+                    curveController.reset();
+                    updateLiveHint();
+                    if (prefs.fanControlEnabled()) FanControl.update(FanActivity.this);
+                    return;
+                }
+                if (mode == PerfTuner.FAN_SMART) {
+                    // Editing STOCK turns it into a Pavo-managed curve while the
+                    // saved value lasts; long-press STOCK returns to firmware.
+                    prefs.setFanStockCurve(value);
+                    curveController.reset();
+                    updateLiveHint();
+                    if (prefs.fanControlEnabled()) FanControl.update(FanActivity.this);
+                    return;
+                }
                 updateLiveHint();
             }
         });
@@ -826,19 +858,26 @@ public final class FanActivity extends PavoGlassActivity {
         row1.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout row3 = new LinearLayout(this);
+        row3.setOrientation(LinearLayout.HORIZONTAL);
         presetRow1 = row1;
         presetRow2 = row2;
+        presetRow3 = row3;
         presets.addView(row1, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        row2Lp.topMargin = dp(8);
+        row2Lp.topMargin = dp(6);
         presets.addView(row2, row2Lp);
+        LinearLayout.LayoutParams row3Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        row3Lp.topMargin = dp(6);
+        presets.addView(row3, row3Lp);
         for (int i = 0; i < MODE_VALUES.length; i++) {
-            LinearLayout row = i < 4 ? row1 : row2;
+            LinearLayout row = i < 3 ? row1 : i < 6 ? row2 : row3;
             addModeChip(row, Loc.s(this, MODE_LABELS[i]), MODE_VALUES[i], i == 2);
         }
-        addAutoPresetChip(row2);
+        addAutoPresetChip(row3);
         autoFanRow = new LinearLayout(this);
         autoFanRow.setOrientation(LinearLayout.HORIZONTAL);
         autoFanRow.setVisibility(View.GONE);
@@ -1034,17 +1073,16 @@ public final class FanActivity extends PavoGlassActivity {
         syncBackgroundServices();
     }
 
-    /** The three low-noise presets, HOLD and High use Pavo's controller. */
+    /** Presets, HOLD, CUSTOM, High and an edited STOCK use Pavo's controller. */
     private boolean managedFanMode() {
-        return FanCurve.isPresetMode(mode) || mode == MODE_HOLD
-                || mode == PerfTuner.FAN_HIGH;
+        return FanProfile.isLoopMode(prefs, mode);
     }
 
     private void applyProfileFanMode() {
         if (prefs.autoPerfEnabled()) return;
         stopLocalCurve();
-        if (mode == PerfTuner.FAN_SMART) {
-            // STOCK = system controls the fan (odin3-fand on this device).
+        if (mode == PerfTuner.FAN_SMART && !prefs.hasFanStockCurve()) {
+            // Untouched STOCK = system controls the fan (odin3-fand here).
             if (profileStore.hasOverrides()) {
                 FanControl.stop(this);
                 PerAppFanService.refresh(this);
@@ -1120,6 +1158,7 @@ public final class FanActivity extends PavoGlassActivity {
         }
         if (presetRow1 != null) presetRow1.setVisibility(autoMode ? View.GONE : View.VISIBLE);
         if (presetRow2 != null) presetRow2.setVisibility(autoMode ? View.GONE : View.VISIBLE);
+        if (presetRow3 != null) presetRow3.setVisibility(autoMode ? View.GONE : View.VISIBLE);
         if (autoFanRow != null) autoFanRow.setVisibility(autoMode ? View.VISIBLE : View.GONE);
         boolean allow = !autoMode;
         for (TextView chip : chips) {
@@ -1183,7 +1222,7 @@ public final class FanActivity extends PavoGlassActivity {
             curveView.setEnabled(allow);
             curveView.setFocusable(allow);
             curveView.setAlpha(allow ? 1f : 0.38f);
-            curveView.setEditable(allow);
+            curveView.setEditable(curveEditable());
             curveView.setHoldDraggable(allow && mode == MODE_HOLD);
         }
         updateLiveHint();
@@ -1587,8 +1626,8 @@ public final class FanActivity extends PavoGlassActivity {
                 10.5f, TEXT, true);
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(true);
-        chip.setMinHeight(dp(48));
-        chip.setPadding(dp(4), dp(9), dp(4), dp(9));
+        chip.setMinHeight(dp(36));
+        chip.setPadding(dp(4), dp(7), dp(4), dp(7));
         chip.setFocusable(true);
         chip.setClickable(true);
         chip.setDefaultFocusHighlightEnabled(false);
@@ -1655,8 +1694,8 @@ public final class FanActivity extends PavoGlassActivity {
                 10.5f, TEXT, true);
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(true);
-        chip.setMinHeight(dp(48));
-        chip.setPadding(dp(4), dp(9), dp(4), dp(9));
+        chip.setMinHeight(dp(40));
+        chip.setPadding(dp(4), dp(7), dp(4), dp(7));
         chip.setFocusable(true);
         chip.setClickable(true);
         chip.setDefaultFocusHighlightEnabled(false);
@@ -1765,8 +1804,8 @@ public final class FanActivity extends PavoGlassActivity {
         final TextView chip = text(label, 10.5f, TEXT, true);
         chip.setGravity(Gravity.CENTER);
         chip.setSingleLine(true);
-        chip.setMinHeight(dp(48));
-        chip.setPadding(dp(4), dp(9), dp(4), dp(9));
+        chip.setMinHeight(dp(36));
+        chip.setPadding(dp(4), dp(7), dp(4), dp(7));
         chip.setFocusable(true);
         chip.setFocusable(true);
         chip.setClickable(true);
@@ -1803,14 +1842,32 @@ public final class FanActivity extends PavoGlassActivity {
                 selectMode(value);
             }
         });
-        if (FanCurve.isPresetMode(value) || value == MODE_HOLD) {
+        if (FanCurve.isPresetMode(value) || value == MODE_HOLD
+                || value == MODE_CUSTOM || value == PerfTuner.FAN_SMART) {
             chip.setLongClickable(true);
             chip.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override
                 public boolean onLongClick(View v) {
                     Haptics.longPress(v);
                     if (prefs.autoPerfEnabled()) return true;
-                    if (value == MODE_HOLD) {
+                    if (value == PerfTuner.FAN_SMART) {
+                        prefs.resetFanStockCurve();
+                        if (mode == PerfTuner.FAN_SMART) {
+                            curveController.reset();
+                            refreshCurveDisplay();
+                            updateLiveHint();
+                            applyProfileFanMode();
+                        }
+                    } else if (value == MODE_CUSTOM) {
+                        prefs.setFanCurve(FanCurve.DEFAULT);
+                        curve = FanCurve.DEFAULT;
+                        if (mode == MODE_CUSTOM) {
+                            curveController.reset();
+                            refreshCurveDisplay();
+                            updateLiveHint();
+                            FanControl.update(FanActivity.this);
+                        }
+                    } else if (value == MODE_HOLD) {
                         prefs.setFanHoldTargetC(65);
                         prefs.setFanHoldDuty(100);
                         prefs.resetFanHoldCurve();
@@ -1903,7 +1960,7 @@ public final class FanActivity extends PavoGlassActivity {
         styleChips();
         styleSourceChips();
         if (curveView != null) {
-            curveView.setEditable(!prefs.autoPerfEnabled());
+            curveView.setEditable(curveEditable());
             refreshCurveDisplay();
         }
         if (holdRow != null) {
@@ -1929,7 +1986,7 @@ public final class FanActivity extends PavoGlassActivity {
         styleChips();
         styleSourceChips();
         if (curveView != null) {
-            curveView.setEditable(!prefs.autoPerfEnabled());
+            curveView.setEditable(curveEditable());
             refreshCurveDisplay();
         }
         if (holdRow != null) {
@@ -1958,7 +2015,7 @@ public final class FanActivity extends PavoGlassActivity {
             case PerfTuner.FAN_LOW:
                 return FanCurve.flat(10);
             case PerfTuner.FAN_SMART:
-                return FanCurve.SMART;
+                return FanCurve.stockCurve(prefs);
             case PerfTuner.FAN_HIGH:
                 return FanCurve.flat(100);
             case PerfTuner.FAN_MANUAL:
@@ -1969,16 +2026,25 @@ public final class FanActivity extends PavoGlassActivity {
                 return FanCurve.presetCurve(prefs, mode);
             case MODE_HOLD:
                 return FanCurve.holdDisplayCurve(holdTarget, holdDuty);
+            case MODE_CUSTOM:
+                return FanCurve.customCurve(prefs);
             case MODE_CURVE:
             default:
                 return curve;
         }
     }
 
+    private boolean curveEditable() {
+        return !prefs.autoPerfEnabled()
+                && (mode == PerfTuner.FAN_SMART || mode == MODE_CUSTOM
+                || mode == MODE_HOLD || FanCurve.isPresetMode(mode));
+    }
+
     private void refreshCurveDisplay() {
         if (curveView != null) {
             boolean auto = prefs.autoPerfEnabled();
             curveView.setCurve(displayedCurve(), mode != MODE_HOLD);
+            curveView.setEditable(curveEditable());
             curveView.setHoldDraggable(!auto && mode == MODE_HOLD);
             curveView.setTarget(mode == MODE_HOLD ? holdTarget : 0f,
                     mode == MODE_HOLD ? holdDuty : -1);
@@ -2000,7 +2066,7 @@ public final class FanActivity extends PavoGlassActivity {
             case PerfTuner.FAN_LOW:
                 return 10;
             case PerfTuner.FAN_SMART:
-                return FanCurve.dutyAt(FanCurve.SMART, temp);
+                return FanCurve.dutyAt(FanCurve.stockCurve(prefs), temp);
             case PerfTuner.FAN_HIGH:
                 return 100;
             case PerfTuner.FAN_MANUAL:
@@ -2011,6 +2077,8 @@ public final class FanActivity extends PavoGlassActivity {
                 return FanCurve.dutyAt(FanCurve.presetCurve(prefs, mode), temp);
             case MODE_HOLD:
                 return FanCurve.dutyAt(FanCurve.holdFlatCurve(holdTarget, holdDuty), temp);
+            case MODE_CUSTOM:
+                return FanCurve.dutyAt(FanCurve.customCurve(prefs), temp);
             case MODE_CURVE:
             default:
                 return FanCurve.dutyAt(curve, temp);
@@ -2077,7 +2145,7 @@ public final class FanActivity extends PavoGlassActivity {
         if (value == PerfTuner.FAN_OFF) return 0xFF8C98A4;
         if (value == PerfTuner.FAN_SMART) return 0xFF5FB8FF;
         if (value == PerfTuner.FAN_HIGH) return 0xFFFF9F43;
-        if (value == MODE_CURVE) return 0xFFB98CFF;
+        if (value == MODE_CUSTOM || value == MODE_CURVE) return 0xFFB98CFF;
         return HeatColor.ramp(HeatColor.severity(presetDuty(value), currentTemp));
     }
 
@@ -2102,7 +2170,8 @@ public final class FanActivity extends PavoGlassActivity {
 
     private int normalizeMode(int value) {
         if (value == MODE_SMALL || value == MODE_MEDIUM
-                || value == MODE_LARGE || value == MODE_HOLD || value == PerfTuner.FAN_MANUAL
+                || value == MODE_LARGE || value == MODE_HOLD || value == MODE_CUSTOM
+                || value == PerfTuner.FAN_MANUAL
                 || value == PerfTuner.FAN_OFF || value == PerfTuner.FAN_LOW
                 || value == PerfTuner.FAN_SMART || value == PerfTuner.FAN_HIGH) {
             return value;
@@ -2165,6 +2234,13 @@ public final class FanActivity extends PavoGlassActivity {
         }
     }
 
+    private void focusChipAt(int index) {
+        if (index >= 0 && index < chips.size()) {
+            chips.get(index).requestFocus();
+            Haptics.tick(chips.get(index));
+        }
+    }
+
     private void jumpCard(int direction) {
         View preset = presetFocusView();
         View[] anchors = {curveView, manualBar, preset};
@@ -2199,6 +2275,14 @@ public final class FanActivity extends PavoGlassActivity {
         if (mode == MODE_CURVE) {
             curveHint.setText(String.format(Loc.s(this, curveNav), Loc.s(this, "CURVE")));
             curveHint.setTextColor(0xB3FFFFFF);
+        } else if (mode == MODE_CUSTOM) {
+            curveHint.setText(String.format(Loc.s(this, curveNav),
+                    Loc.s(this, modeLabel(mode))));
+            curveHint.setTextColor(0xB3FFFFFF);
+        } else if (mode == PerfTuner.FAN_SMART && prefs.hasFanStockCurve()) {
+            curveHint.setText(String.format(Loc.s(this, curveNav),
+                    Loc.s(this, "STOCK") + " · " + Loc.s(this, "MODIFIED")));
+            curveHint.setTextColor(0xB3FFFFFF);
         } else if (FanCurve.isPresetMode(mode)) {
             curveHint.setText(String.format(Loc.s(this, curveNav),
                     Loc.s(this, modeLabel(mode))));
@@ -2232,11 +2316,17 @@ public final class FanActivity extends PavoGlassActivity {
             worker.execute(new Runnable() {
                 @Override
                 public void run() {
+                    final boolean stockChanged =
+                            FanCurve.refreshSystemStockCurve(FanActivity.this);
                     PerfTuner.Root.ensure();
                     final PerfTuner.State state = PerfTuner.readState(FanActivity.this);
                     main.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (stockChanged && mode == PerfTuner.FAN_SMART
+                                    && !prefs.hasFanStockCurve()) {
+                                refreshCurveDisplay();
+                            }
                             applyState(state);
                             if (polling) main.postDelayed(poll, 850L);
                         }

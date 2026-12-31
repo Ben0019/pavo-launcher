@@ -165,7 +165,7 @@ final class AutoPerfMode {
                 PerAppFanService.start(app);
             } else {
                 int mode = prefs.fanAppMode();
-                if (FanProfile.isLoopMode(mode)) {
+                if (FanProfile.isLoopMode(prefs, mode)) {
                     FanControl.start(app);
                 } else if (!ExternalTuner.ownsFan(app)) {
                     FanWatchdog.disarm(app);

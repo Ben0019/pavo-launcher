@@ -16,7 +16,6 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 
-import java.lang.reflect.Method;
 import java.util.Locale;
 
 /** Floating recording controls shown above every app while a capture is active. */
@@ -64,9 +63,6 @@ final class ScreenRecorderOverlay {
     private float layoutTop;
     private float layoutBottom;
     private int activeButton = -1;
-
-    private static Method skipScreenshotMethod;
-    private static boolean skipScreenshotLookedUp;
 
     ScreenRecorderOverlay(Context context) {
         this.context = context.getApplicationContext();
@@ -161,19 +157,14 @@ final class ScreenRecorderOverlay {
     }
 
     private void applySkipScreenshot() {
-        if (root == null) return;
+        if (root == null || !hideFromCapture) return;
         try {
             SurfaceControl sc = root.getSurfaceControl();
             if (sc == null || !sc.isValid()) return;
-            if (!skipScreenshotLookedUp) {
-                skipScreenshotLookedUp = true;
-                skipScreenshotMethod = SurfaceControl.Transaction.class.getMethod(
-                        "setSkipScreenshot", SurfaceControl.class, boolean.class);
-            }
-            if (skipScreenshotMethod == null) return;
             SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
             try {
-                skipScreenshotMethod.invoke(transaction, sc, true);
+                HiddenApi.invoke(SurfaceControl.Transaction.class, transaction,
+                        "setSkipScreenshot", sc, true);
                 transaction.apply();
             } finally {
                 transaction.close();

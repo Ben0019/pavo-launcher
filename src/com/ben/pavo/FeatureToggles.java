@@ -92,9 +92,11 @@ final class FeatureToggles {
             case FAN: {
                 prefs.setFanControlEnabled(on);
                 if (on) {
-                    // Stock (FAN_SMART) is system-controlled; do not start a loop.
+                    // Untouched STOCK stays system-controlled; a saved STOCK edit
+                    // opts into Pavo's curve loop.
                     prefs.setFanAppMode(PerfTuner.FAN_SMART);
-                    FanControl.handBack(app);
+                    if (prefs.hasFanStockCurve()) FanControl.start(app);
+                    else FanControl.handBack(app);
                 } else {
                     FanControl.release(app);
                 }

@@ -18,7 +18,7 @@ final class FanControl {
         Prefs prefs = new Prefs(c);
         return !prefs.autoPerfEnabled()
                 && prefs.fanControlEnabled()
-                && FanProfile.isLoopMode(prefs.fanAppMode());
+                && FanProfile.isLoopMode(prefs, prefs.fanAppMode());
     }
 
     private static boolean hasOverrides(Context c) {
@@ -135,7 +135,7 @@ final class FanControl {
             return;
         }
         int mode = prefs.fanAppMode();
-        if (FanProfile.isLoopMode(mode)) {
+        if (FanProfile.isLoopMode(prefs, mode)) {
             if (!FanCurveService.isActive()) FanCurveService.start(app);
         }
     }

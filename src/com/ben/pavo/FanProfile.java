@@ -9,6 +9,7 @@ final class FanProfile {
     static final int MODE_MEDIUM = 9;
     static final int MODE_LARGE = 10;
     static final int MODE_HOLD = 11;
+    static final int MODE_CUSTOM = 12;
     private static final String VERSION = "1";
 
     int mode = PerfTuner.FAN_SMART;
@@ -57,7 +58,8 @@ final class FanProfile {
         // The old editable CURVE preset is retired; legacy saved value 7
         // migrates to STOCK (FAN_SMART), which is system-controlled.
         if (value == MODE_SMALL || value == MODE_MEDIUM
-                || value == MODE_LARGE || value == MODE_HOLD || value == PerfTuner.FAN_MANUAL
+                || value == MODE_LARGE || value == MODE_HOLD || value == MODE_CUSTOM
+                || value == PerfTuner.FAN_MANUAL
                 || value == PerfTuner.FAN_OFF || value == PerfTuner.FAN_LOW
                 || value == PerfTuner.FAN_SMART || value == PerfTuner.FAN_HIGH) {
             return value;
@@ -68,7 +70,18 @@ final class FanProfile {
     /** True for modes that run Pavo's continuous fan loop (not Stock/system). */
     static boolean isLoopMode(int mode) {
         return FanCurve.isPresetMode(mode) || mode == MODE_HOLD
-                || mode == PerfTuner.FAN_HIGH;
+                || mode == MODE_CUSTOM || mode == PerfTuner.FAN_HIGH;
+    }
+
+    /**
+     * STOCK only runs Pavo's loop once the user edits it from Fan Control,
+     * saving a STOCK curve override; untouched STOCK stays firmware-owned.
+     */
+    static boolean isLoopMode(Prefs prefs, int mode) {
+        if (mode == PerfTuner.FAN_SMART && prefs != null && prefs.hasFanStockCurve()) {
+            return true;
+        }
+        return isLoopMode(mode);
     }
 
     static int clampPct(int pct) {
@@ -98,6 +111,7 @@ final class FanProfile {
             case MODE_MEDIUM: return Loc.s(c, "MEDIUM");
             case MODE_LARGE: return Loc.s(c, "LARGE");
             case MODE_HOLD: return Loc.s(c, "HOLD");
+            case MODE_CUSTOM: return Loc.s(c, "CUSTOM");
             default: return null;
         }
     }

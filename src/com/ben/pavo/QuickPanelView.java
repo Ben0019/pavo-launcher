@@ -46,6 +46,7 @@ final class QuickPanelView extends FrameLayout {
     private static final int FAN_MEDIUM = FanProfile.MODE_MEDIUM;
     private static final int FAN_LARGE = FanProfile.MODE_LARGE;
     private static final int FAN_HOLD = FanProfile.MODE_HOLD;
+    private static final int FAN_CUSTOM = FanProfile.MODE_CUSTOM;
 
     private static final int[] FAN_MODES = {
             FAN_OFF, FAN_SMART, FAN_HIGH
@@ -428,7 +429,7 @@ final class QuickPanelView extends FrameLayout {
         content.addView(fanHeader);
         int[] fanAll = new int[]{
                 FAN_SMALL, FAN_MEDIUM, FAN_LARGE, FAN_HOLD,
-                FAN_OFF, FAN_SMART, FAN_HIGH
+                FAN_OFF, FAN_SMART, FAN_HIGH, FAN_CUSTOM
         };
         int fanSelected = prefs.fanAppMode();
         for (int r = 0; r < 2; r++) {
@@ -1132,12 +1133,11 @@ final class QuickPanelView extends FrameLayout {
                     AutoPerfMode.stopForManualFan(context);
                     new FanProfile(mode, prefs.fanManualPercent(), prefs.fanCurve())
                             .saveToPrefs(prefs);
-                    if (mode == FAN_SMART) {
-                        // STOCK = system controls the fan.
+                    if (mode == FAN_SMART && !prefs.hasFanStockCurve()) {
+                        // Untouched STOCK = system controls the fan.
                         FanControl.handBack(context);
                     } else {
-                        boolean managed = FanCurve.isPresetMode(mode)
-                                || mode == FAN_HOLD || mode == FAN_HIGH;
+                        boolean managed = FanProfile.isLoopMode(prefs, mode);
                         if (managed) {
                             // Picking a Pavo fan mode is an explicit opt-in.
                             prefs.setFanControlEnabled(true);
@@ -1293,6 +1293,8 @@ final class QuickPanelView extends FrameLayout {
                 return "LARGE";
             case FAN_HOLD:
                 return "HOLD";
+            case FAN_CUSTOM:
+                return "CUSTOM";
             default:
                 return "STOCK";
         }
@@ -1484,6 +1486,7 @@ final class QuickPanelView extends FrameLayout {
         if (mode == FAN_OFF) return 0xFF8C98A4;
         if (mode == FAN_SMART) return 0xFF5FB8FF;
         if (mode == FAN_HIGH) return 0xFFFF9F43;
+        if (mode == FAN_CUSTOM) return 0xFFB98CFF;
         return 0xFFB98CFF;
     }
 

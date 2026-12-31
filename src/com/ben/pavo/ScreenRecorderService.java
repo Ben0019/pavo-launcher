@@ -430,6 +430,28 @@ public final class ScreenRecorderService extends Service {
                 }
                 if (result != null) {
                     result = renameRecording(result, config);
+                    final File raw = result;
+                    if (config == null || (!config.isWebm() && !config.isAvi())) {
+                        main.post(new Runnable() {
+                            @Override public void run() {
+                                notificationText = "Compacting video\u2026";
+                                updateNotification();
+                            }
+                        });
+                        result = ScreenRecorderCompactor.compact(
+                                ScreenRecorderService.this, raw,
+                                new ScreenRecorderCompactor.Listener() {
+                                    @Override public void onProgress(final int percent) {
+                                        main.post(new Runnable() {
+                                            @Override public void run() {
+                                                notificationText = "Compacting "
+                                                        + Math.max(0, Math.min(100, percent)) + "%";
+                                                updateNotification();
+                                            }
+                                        });
+                                    }
+                                });
+                    }
                     lastSavedPath = result.getAbsolutePath();
                     MediaScannerConnection.scanFile(ScreenRecorderService.this,
                             new String[]{result.getAbsolutePath()},

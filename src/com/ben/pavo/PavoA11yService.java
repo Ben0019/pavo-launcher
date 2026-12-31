@@ -1024,7 +1024,7 @@ public final class PavoA11yService extends AccessibilityService {
         int fanMode = fanPrefs.fanAppMode();
         if (fanPrefs.autoPerfEnabled()) {
             AutoPerfService.start(this);
-        } else if (FanProfile.isLoopMode(fanMode)) {
+        } else if (FanProfile.isLoopMode(fanPrefs, fanMode)) {
             FanControl.start(this);
         }
         ServiceNotifications.cancelPersistent(this);

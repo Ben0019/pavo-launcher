@@ -1710,7 +1710,7 @@ public final class MainActivity extends Activity {
             if (prefs.fanControlEnabled()) {
                 if (new FanProfileStore(this).hasOverrides()) {
                     PerAppFanService.start(this);
-                } else if (FanProfile.isLoopMode(prefs.fanAppMode())) {
+                } else if (FanProfile.isLoopMode(prefs, prefs.fanAppMode())) {
                     // Only Pavo-controlled modes (presets, HOLD, HIGH) run a loop;
                     // STOCK hands the fan to the system.
                     FanControl.start(this);

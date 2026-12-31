@@ -216,15 +216,12 @@ public final class PerAppFanService extends Service {
             return false;
         }
 
-        String preset = FanCurve.presetCurve(prefs, profile.mode);
+        String activeCurve = FanCurve.managedCurve(prefs, profile.mode);
         boolean high = profile.mode == PerfTuner.FAN_HIGH;
         boolean hold = profile.mode == FanProfile.MODE_HOLD;
-        // HIGH, HOLD and the low-noise presets go through the duty controller.
-        // STOCK (FAN_SMART) is system-owned, and CURVE is retired/migrated.
-        if (hold || high || preset != null) {
-            String activeCurve = high ? FanCurve.flat(100)
-                    : hold ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())
-                    : preset;
+        // Managed curves include HIGH, HOLD, CUSTOM, edited STOCK and the
+        // low-noise presets. Untouched STOCK stays system-owned.
+        if (activeCurve != null) {
             if (!key.equals(lastKey)) {
                 lastKey = key;
                 lastCurveDuty = -1;

@@ -66,9 +66,12 @@ echo "==> dex"
 echo "==> package"
 cp build/apk/base.apk build/apk/unsigned.apk
 python3 - <<'PYZIP'
-import zipfile
+import os, zipfile
 with zipfile.ZipFile("build/apk/unsigned.apk", "a", zipfile.ZIP_DEFLATED) as z:
     z.write("build/dex/classes.dex", "classes.dex")
+    ffmpeg = "libs/arm64-v8a/libpavo_ffmpeg.so"
+    if os.path.isfile(ffmpeg):
+        z.write(ffmpeg, "lib/arm64-v8a/libpavo_ffmpeg.so")
 PYZIP
 
 "$BT/zipalign" -f 4 build/apk/unsigned.apk build/apk/aligned.apk

@@ -15,6 +15,8 @@ public final class UnitTests {
         autoPerfTunerUiAndSleep();
         autoPerfTunerGame120HzAndThermal();
         autoPerfFanBiasCurves();
+        fanStockVendorCurveParsing();
+        fanCustomProfileMode();
         System.out.println(checks + " checks, " + failures + " failed");
         if (failures > 0) System.exit(1);
     }
@@ -139,6 +141,41 @@ public final class UnitTests {
         check(silent < auto && auto < cool,
                 "Auto fan biases are ordered Silent < Auto < Cool at 80 C ("
                         + silent + "/" + auto + "/" + cool + ")");
+    }
+
+    private static void fanStockVendorCurveParsing() {
+        String xml = "<map><string name=\"fan_temp_control_curve_point_key\">"
+                + "[{&quot;a&quot;:0,&quot;b&quot;:20},{&quot;a&quot;:25,&quot;b&quot;:20},"
+                + "{&quot;a&quot;:45,&quot;b&quot;:20},{&quot;a&quot;:65,&quot;b&quot;:45},"
+                + "{&quot;a&quot;:85,&quot;b&quot;:70},{&quot;a&quot;:105,&quot;b&quot;:100}]"
+                + "</string></map>";
+        String parsed = FanCurve.vendorStockCurveFromXml(xml);
+        check(FanCurve.STOCK_DEFAULT.equals(parsed),
+                "Odin default fan curve is read from vendor settings (" + parsed + ")");
+        check(FanCurve.dutyAt(FanCurve.STOCK_DEFAULT, 65f) == 45,
+                "Stock curve keeps the 65 C / 45% point");
+        check(FanCurve.dutyAt(FanCurve.STOCK_DEFAULT, 100f) == 93,
+                "Stock curve reaches 93% at the 100 C editor limit");
+        String custom = "<string name=\"fan_temp_control_curve_point_key\">"
+                + "[{&quot;a&quot;:0,&quot;b&quot;:10},{&quot;a&quot;:60,&quot;b&quot;:30},"
+                + "{&quot;a&quot;:90,&quot;b&quot;:100}]</string>";
+        String curve = FanCurve.vendorStockCurveFromXml(custom);
+        check(curve != null && FanCurve.dutyAt(curve, 60f) == 30
+                        && FanCurve.dutyAt(curve, 90f) == 100,
+                "A user-edited Odin stock curve is parsed and sampled");
+        check(FanCurve.dutyAt(curve, 75f) == 65,
+                "Odin stock curve keeps its linear segments");
+    }
+
+    private static void fanCustomProfileMode() {
+        check(FanProfile.MODE_CUSTOM != PerfTuner.FAN_SMART,
+                "CUSTOM has its own fan profile mode");
+        check(FanProfile.normalizeMode(FanProfile.MODE_CUSTOM) == FanProfile.MODE_CUSTOM,
+                "CUSTOM survives profile normalization");
+        check(FanProfile.isLoopMode(FanProfile.MODE_CUSTOM),
+                "CUSTOM drives Pavo's fan loop");
+        check(!FanProfile.isLoopMode(PerfTuner.FAN_SMART),
+                "Untouched STOCK stays firmware-owned without a stock override");
     }
 
     private static AutoPerfTuner.Tables autoTables() {

@@ -637,7 +637,7 @@ final class Prefs {
     }
     int fanAppMode() {
         return FanProfile.normalizeMode(clamp(getInt("fan_app_mode", PerfTuner.FAN_SMART), 0,
-                FanProfile.MODE_HOLD));
+                FanProfile.MODE_CUSTOM));
     }
     boolean hasFanAppMode() {
         return sp.contains("fan_app_mode");
@@ -673,7 +673,23 @@ final class Prefs {
         return null;
     }
     void setFanAppMode(int v) {
-        sp.edit().putInt("fan_app_mode", clamp(v, 0, FanProfile.MODE_HOLD)).apply();
+        sp.edit().putInt("fan_app_mode", clamp(v, 0, FanProfile.MODE_CUSTOM)).apply();
+    }
+
+    /** Saved Pavo STOCK edit; null/absent means the firmware stock curve. */
+    String fanStockCurve() {
+        return getString("fan_stock_curve", null);
+    }
+    void setFanStockCurve(String curve) {
+        if (curve != null && !curve.isEmpty()) {
+            sp.edit().putString("fan_stock_curve", FanCurve.ensureTerminal(curve)).apply();
+        }
+    }
+    void resetFanStockCurve() {
+        sp.edit().remove("fan_stock_curve").apply();
+    }
+    boolean hasFanStockCurve() {
+        return sp.contains("fan_stock_curve");
     }
     int fanHoldTargetC() {
         return clamp(getInt("fan_hold_target_c", 65), 30, 95);

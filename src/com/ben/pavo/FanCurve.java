@@ -1,5 +1,8 @@
 package com.ben.pavo;
 
+import android.content.Context;
+import android.os.SystemClock;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.util.ArrayList;
@@ -8,15 +11,31 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Temperature-to-duty curve shared by the fan app and its background service. */
 final class FanCurve {
     static final String DEFAULT = "30:0,35:0,40:0,45:0,50:12,55:20,60:30,"
             + "65:42,70:55,75:68,80:82,85:93,90:100,95:100,100:100";
 
-    /** Representative automatic curve shown while the SMART system preset is active. */
-    static final String SMART = "30:10,35:10,40:12,45:15,50:20,55:26,60:34,"
-            + "65:45,70:58,75:72,80:86,85:95,90:100,95:100,100:100";
+    /**
+     * Default Odin stock fan curve from the vendor settings app (0:20, 25:20,
+     * 45:20, 65:45, 85:70, 105:100), sampled onto the 30-100 C editor range.
+     * Replaced at runtime by the curve stored in the user's Odin settings when
+     * it can be read through PServer.
+     */
+    static final String STOCK_DEFAULT = "30:20,35:20,40:20,45:20,50:26,55:33,"
+            + "60:39,65:45,70:51,75:58,80:64,85:70,90:78,95:85,100:93";
+
+    /** Kept for older call sites; the representative SMART curve is the stock curve. */
+    static final String SMART = STOCK_DEFAULT;
+
+    private static final String VENDOR_STOCK_DEFAULT =
+            "0:20,25:20,45:20,65:45,85:70,105:100";
+    private static volatile String systemStockCurveCache = STOCK_DEFAULT;
+    private static volatile long systemStockCheckedAt;
+    private static volatile boolean systemStockLoaded;
 
     /**
      * Low-noise curves for the three Performance Tuner underclocks. The
@@ -58,6 +77,140 @@ final class FanCurve {
         String saved = prefs == null ? null : prefs.fanPresetCurve(mode);
         if (saved != null && !saved.isEmpty()) return saved;
         return calibratedPreset(mode);
+    }
+
+    /** The user's editable CUSTOM preset curve. */
+    static String customCurve(Prefs prefs) {
+        String saved = prefs == null ? null : prefs.fanCurve();
+        if (saved == null || saved.trim().isEmpty()) return DEFAULT;
+        return ensureTerminal(saved);
+    }
+
+    /** Curves driven by Pavo's duty controller; null means firmware-owned STOCK. */
+    static String managedCurve(Prefs prefs, int mode) {
+        if (mode == PerfTuner.FAN_HIGH) return flat(100);
+        if (mode == FanProfile.MODE_HOLD) {
+            int target = prefs == null ? 65 : prefs.fanHoldTargetC();
+            int duty = prefs == null ? 100 : prefs.fanHoldDuty();
+            return holdServiceCurve(prefs, target, duty);
+        }
+        if (mode == FanProfile.MODE_CUSTOM) return customCurve(prefs);
+        if (mode == PerfTuner.FAN_SMART) {
+            return prefs != null && prefs.hasFanStockCurve() ? stockCurve(prefs) : null;
+        }
+        return presetCurve(prefs, mode);
+    }
+
+    /**
+     * STOCK preset curve: a saved Pavo STOCK edit wins, otherwise the curve
+     * read from the Odin settings app or its factory default.
+     */
+    static String stockCurve(Prefs prefs) {
+        String override = prefs == null ? null : prefs.fanStockCurve();
+        if (override != null && !override.isEmpty()) return ensureTerminal(override);
+        return systemStockCurveCache;
+    }
+
+    static String systemStockCurve() {
+        return systemStockCurveCache;
+    }
+
+    /**
+     * Reads Odin Settings > Fan speed control curve through PServer. Returns
+     * true when the curve changed. Runs on a worker thread; throttled so the
+     * fan screen can call it from its poll loop.
+     */
+    static boolean refreshSystemStockCurve(Context context) {
+        long now = SystemClock.uptimeMillis();
+        if (systemStockLoaded && now - systemStockCheckedAt < 30_000L) return false;
+        systemStockCheckedAt = now;
+        if (!PServer.available()) return false;
+        String xml = PServer.exec(
+                "cat /data/user/0/com.odin.settings/shared_prefs/config.xml"
+                        + " 2>/dev/null", 1500L);
+        String parsed = vendorStockCurveFromXml(xml);
+        systemStockLoaded = true;
+        if (parsed == null) return false;
+        boolean changed = !parsed.equals(systemStockCurveCache);
+        if (changed) systemStockCurveCache = parsed;
+        return changed;
+    }
+
+    /** Parses the Gson curve JSON stored in Odin Settings' config.xml. */
+    static String vendorStockCurveFromXml(String xml) {
+        if (xml == null || xml.isEmpty()) return null;
+        Matcher m = Pattern.compile(
+                "<string[^>]*name=[\"']fan_temp_control_curve_point_key[\"'][^>]*>(.*?)</string>",
+                Pattern.DOTALL).matcher(xml);
+        if (!m.find()) return null;
+        String json = unescapeXml(m.group(1));
+        Matcher obj = Pattern.compile("\\{[^{}]*\\}").matcher(json);
+        List<int[]> points = new ArrayList<>();
+        Pattern a = Pattern.compile("\"a\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
+        Pattern b = Pattern.compile("\"b\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
+        while (obj.find()) {
+            String one = obj.group();
+            Matcher ma = a.matcher(one);
+            Matcher mb = b.matcher(one);
+            if (!ma.find() || !mb.find()) continue;
+            try {
+                float t = Float.parseFloat(ma.group(1));
+                int d = clamp(Math.round(Float.parseFloat(mb.group(1))), 0, 100);
+                points.add(new int[]{Math.round(t), d});
+            } catch (Throwable ignored) {
+            }
+        }
+        return sampleVendorPoints(points);
+    }
+
+    /** Samples Odin's multi-point stock curve into the 30-100 C editor grid. */
+    static String sampleVendorPoints(List<int[]> raw) {
+        if (raw == null || raw.size() < 2) return null;
+        int maxTemp = Integer.MIN_VALUE;
+        for (int[] p : raw) maxTemp = Math.max(maxTemp, p[0]);
+        boolean fahrenheit = maxTemp > 140;
+        TreeMap<Integer, Integer> byTemp = new TreeMap<>();
+        for (int[] p : raw) {
+            int t = p[0];
+            if (fahrenheit) t = Math.round((t - 32) * 5f / 9f);
+            int d = clamp(p[1], 0, 100);
+            Integer old = byTemp.get(t);
+            if (old == null || d > old) byTemp.put(t, d);
+        }
+        if (byTemp.size() < 2) return null;
+        List<int[]> points = new ArrayList<>();
+        for (Map.Entry<Integer, Integer> e : byTemp.entrySet()) {
+            points.add(new int[]{e.getKey(), e.getValue()});
+        }
+        StringBuilder out = new StringBuilder();
+        for (int t = 30; t <= 100; t += 5) {
+            if (out.length() > 0) out.append(',');
+            out.append(t).append(':').append(rawDutyAt(points, t));
+        }
+        return out.toString();
+    }
+
+    private static int rawDutyAt(List<int[]> points, float temp) {
+        if (temp <= points.get(0)[0]) return points.get(0)[1];
+        for (int i = 1; i < points.size(); i++) {
+            int[] a = points.get(i - 1);
+            int[] b = points.get(i);
+            if (temp <= b[0]) {
+                if (b[0] <= a[0]) return b[1];
+                float f = (temp - a[0]) / (float) (b[0] - a[0]);
+                return clamp(Math.round(a[1] + (b[1] - a[1]) * f), 0, 100);
+            }
+        }
+        return points.get(points.size() - 1)[1];
+    }
+
+    private static String unescapeXml(String value) {
+        if (value == null) return "";
+        return value.replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
     }
 
     /** Shift the factory curve so its 95 C anchor follows this device's trip. */

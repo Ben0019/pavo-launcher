@@ -96,8 +96,9 @@ final class FanEngine {
                 && !new Prefs(target).autoPerfEnabled()) {
             FanWatchdog.disarm(target);
         }
-        final int selected = new Prefs(target).fanAppMode();
-        if (!FanProfile.isLoopMode(selected)) return;
+        final Prefs stopPrefs = new Prefs(target);
+        final int selected = stopPrefs.fanAppMode();
+        if (!FanProfile.isLoopMode(stopPrefs, selected)) return;
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -160,13 +161,17 @@ final class FanEngine {
                 controller.reset();
             }
             int appMode = prefs.fanAppMode();
-            if (!FanProfile.isLoopMode(appMode)) {
+            if (!FanProfile.isLoopMode(prefs, appMode)) {
                 stop(app);
                 return;
             }
             boolean high = appMode == PerfTuner.FAN_HIGH;
             boolean hold = appMode == FanActivity.MODE_HOLD;
-            String preset = FanCurve.presetCurve(prefs, appMode);
+            String curve = FanCurve.managedCurve(prefs, appMode);
+            if (curve == null) {
+                stop(app);
+                return;
+            }
             if (!modeNormalized) {
                 modeNormalized = true;
                 // Leave the firmware on a sane preset. Our duty writes below
@@ -179,9 +184,6 @@ final class FanEngine {
             float temp = Math.max(source, 0f);
             boolean warmup = SystemClock.uptimeMillis() - startedAt < 3000L;
             temp = tempGuard.resolve(temp);
-            String curve = high ? FanCurve.flat(100)
-                    : hold ? FanCurve.holdServiceCurve(prefs, prefs.fanHoldTargetC(), prefs.fanHoldDuty())
-                    : preset;
             if (!curve.equals(lastCurve)) {
                 lastCurve = curve;
                 controller.reset();
